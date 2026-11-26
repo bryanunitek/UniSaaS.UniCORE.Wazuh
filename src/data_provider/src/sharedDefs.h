@@ -53,7 +53,12 @@ constexpr auto MAC_ADDRESS_COUNT_SEGMENTS
     6ull
 };
 
+// Routing socket messages pad each sockaddr to 4 bytes on Darwin and to sizeof(long) elsewhere
+#ifdef __APPLE__
+#define ROUNDUP(a) ((a) > 0 ? (1 + (((a)-1) | (sizeof(uint32_t) - 1))) : sizeof(uint32_t))
+#else
 #define ROUNDUP(a) ((a) > 0 ? (1 + (((a)-1) | (sizeof(long) - 1))) : sizeof(long))
+#endif
 
 enum OSPlatformType
 {
@@ -121,6 +126,8 @@ enum MacOSArchitecture
     ARM64
 };
 
+// In the per-user patterns below, the home directory level must be the first wildcard: it is the
+// only level the PyPI and npm collectors check for automount points that are not mounted yet
 static const std::set<std::string> UNIX_PYPI_DEFAULT_BASE_DIRS
 {
     "/usr/lib/python*/*-packages",

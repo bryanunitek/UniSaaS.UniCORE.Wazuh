@@ -660,17 +660,23 @@ float DirSize(const char *path) {
 int CreatePID(const char *name, int pid)
 {
     char file[256];
+    char pidfile[256];
     FILE *fp;
 
+    snprintf(pidfile, sizeof(pidfile), "%s-%d.pid", name, pid);
     snprintf(file, 255, "%s/%s-%d.pid", OS_PIDFILE, name, pid);
 
-    fp = wfopen(file, "a");
+    fp = w_fopen_nofollow(OS_PIDFILE, pidfile, "a");
     if (!fp) {
         return (-1);
     }
 
     fprintf(fp, "%d\n", pid);
+#ifndef WIN32
+    if (fchmod(fileno(fp), 0640) != 0) {
+#else
     if (chmod(file, 0640) != 0) {
+#endif
         merror(CHMOD_ERROR, file, errno, strerror(errno));
         fclose(fp);
         return (-1);
@@ -1306,10 +1312,11 @@ int checkBinaryFile(const char *f_name) {
     fpos_t fp_pos;
     int64_t offset;
     int64_t rbytes;
+    int64_t len;
 
     str[OS_MAXSTR] = '\0';
 
-    fp = wfopen(f_name, "r");
+    fp = wfopen(f_name, "rb");
 
      if (!fp) {
         merror("Unable to open file '%s' due to [(%d)-(%s)].", f_name, errno, strerror(errno));
@@ -1328,16 +1335,17 @@ int checkBinaryFile(const char *f_name) {
             return 1;
         }
 
-        /* Get the last occurrence of \n */
-        if (str[rbytes - 1] == '\n') {
-            str[rbytes - 1] = '\0';
+        /* A read without \n (last line or a line longer than OS_MAXSTR) must be checked too */
+        len = rbytes;
 
-            if ((long)strlen(str) != rbytes - 1)
-            {
-                mdebug2("Line contains some zero-bytes (valid=" FTELL_TT "/ total=" FTELL_TT ").", FTELL_INT64 strlen(str), FTELL_INT64 rbytes - 1);
-                fclose(fp);
-                return 1;
-            }
+        if (str[len - 1] == '\n') {
+            str[--len] = '\0';
+        }
+
+        if ((int64_t)strlen(str) != len) {
+            mdebug2("Line contains some zero-bytes (valid=" FTELL_TT "/ total=" FTELL_TT ").", FTELL_INT64 strlen(str), FTELL_INT64 len);
+            fclose(fp);
+            return 1;
         }
     }
     fclose(fp);
@@ -2145,6 +2153,26 @@ static int should_preserve_path(const char * relative_path, const char ** ignore
     return 0;
 }
 
+/* Builds the path of a directory entry and its path relative to the base directory, both in buffers of size
+ * bytes. Returns 0 if it does not fit. */
+static int cldir_entry_paths(const char * name, const char * base_dir, const char * entry, char * path,
+                             char * relative_path, size_t size) {
+    size_t base_len = strlen(base_dir);
+    int length = snprintf(path, size, "%s/%s", name, entry);
+
+    if (length < 0 || (size_t)length >= size) {
+        return 0;
+    }
+
+    if (strncmp(base_dir, path, base_len) == 0 && path[base_len] == '/') {
+        snprintf(relative_path, size, "%s", path + base_len + 1);
+    } else {
+        snprintf(relative_path, size, "%s", entry);
+    }
+
+    return 1;
+}
+
 /**
  * @brief Internal recursive implementation to clean a directory while preserving ignored paths
  *
@@ -2153,17 +2181,135 @@ static int should_preserve_path(const char * relative_path, const char ** ignore
  * to the original base directory throughout the recursion to correctly calculate relative
  * paths for matching against the ignore list.
  *
+ * On Windows the directory is listed with the wide-character API, so entry names are compared and removed
+ * as UTF-8, the encoding of the ignore list. readdir() would return them in the ANSI code page.
+ *
  * @param name The current directory to clean (changes during recursion)
  * @param base_dir The original base directory (remains constant during recursion)
  * @param ignore NULL-terminated array of relative paths to preserve (can be NULL)
  * @return 0 on success, -1 on error
  */
+#ifdef WIN32
+/* A path of MAX_PATH UTF-16 units takes up to three UTF-8 bytes per unit */
+#define CLDIR_WIN_PATH_SIZE (MAX_PATH * 3 + 1)
+
+static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore);
+static int w_win32_to_errno(DWORD error);
+bool w_win_reparse_tag_is_plain(DWORD tag);
+
+/* Sets errno from a Win32 error, since callers check it for ENOENT. Always returns -1. */
+static int cldir_win_error(DWORD error) {
+    errno = w_win32_to_errno(error);
+    return -1;
+}
+
+/* Junctions, symlinks and unknown reparse points are removed without following them. Plain ones, such as cloud
+ * file placeholders, hold their own content. */
+static int cldir_win_is_link(const WIN32_FIND_DATAW * fd) {
+    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !w_win_reparse_tag_is_plain(fd->dwReserved0);
+}
+
+/* Removes a file, or a directory and its content. */
+static int cldir_remove_entry(const char * path, const char * base_dir, const WIN32_FIND_DATAW * fd) {
+    if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return utf8_DeleteFile(path) ? 0 : cldir_win_error(GetLastError());
+    }
+
+    if (!cldir_win_is_link(fd) && cldir_ex_ignore_recursive(path, base_dir, NULL) < 0) {
+        return -1;
+    }
+
+    return utf8_RemoveDirectory(path) ? 0 : cldir_win_error(GetLastError());
+}
+
+static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+    DWORD error;
+    wchar_t *wpattern;
+    char *entry;
+    char path[CLDIR_WIN_PATH_SIZE];
+    char relative_path[CLDIR_WIN_PATH_SIZE];
+    int result = 0;
+
+    if (is_network_path(name)) {
+        errno = EACCES;
+        mwarn(NETWORK_PATH_EXECUTED, name);
+        return -1;
+    }
+
+    if (snprintf(path, sizeof(path), "%s\\*", name) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    if (wpattern = auto_to_wide(path), !wpattern) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    hFind = FindFirstFileW(wpattern, &fd);
+    error = GetLastError();
+    os_free(wpattern);
+
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return cldir_win_error(error);
+    }
+
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+
+        if (entry = wide_to_utf8(fd.cFileName), !entry) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        if (!cldir_entry_paths(name, base_dir, entry, path, relative_path, sizeof(path))) {
+            os_free(entry);
+            errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
+        os_free(entry);
+
+        if (should_preserve_path(relative_path, ignore)) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !cldir_win_is_link(&fd)) {
+                // Recursively clean the directory, preserving protected files
+                if (cldir_ex_ignore_recursive(path, base_dir, ignore) < 0) {
+                    result = -1;
+                    break;
+                }
+
+                // If it still contains protected files, the removal fails, which is fine
+                utf8_RemoveDirectory(path);
+            }
+            continue;
+        }
+
+        // Not in ignore list, remove it
+        if (cldir_remove_entry(path, base_dir, &fd) < 0) {
+            result = -1;
+            break;
+        }
+    } while (FindNextFileW(hFind, &fd));
+
+    // A listing that stops early must not read as a clean directory
+    if (result == 0 && (error = GetLastError()) != ERROR_NO_MORE_FILES) {
+        result = cldir_win_error(error);
+    }
+
+    FindClose(hFind);
+    return result;
+}
+#else
 static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore) {
     DIR *dir;
     struct dirent *dirent = NULL;
     char path[PATH_MAX + 1];
     char relative_path[PATH_MAX + 1];
-    size_t base_len = strlen(base_dir);
 
     dir = wopendir(name);
 
@@ -2177,15 +2323,9 @@ static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, c
             continue;
         }
 
-        if (snprintf(path, PATH_MAX + 1, "%s/%s", name, dirent->d_name) > PATH_MAX) {
+        if (!cldir_entry_paths(name, base_dir, dirent->d_name, path, relative_path, sizeof(path))) {
             closedir(dir);
             return -1;
-        }
-
-        if (strncmp(base_dir, path, base_len) == 0 && path[base_len] == '/') {
-            snprintf(relative_path, PATH_MAX + 1, "%s", path + base_len + 1);
-        } else {
-            snprintf(relative_path, PATH_MAX + 1, "%s", dirent->d_name);
         }
 
         if (should_preserve_path(relative_path, ignore)) {
@@ -2211,9 +2351,45 @@ static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, c
 
     return closedir(dir);
 }
+#endif
+
+#ifdef WIN32
+/* Converts the ignore list to the UTF-8 names the files get on disk. auto_to_utf8() reads a name that is not
+ * valid UTF-8 in the ANSI code page, as wfopen() does when it creates the file. */
+static char ** cldir_win_ignore_list(const char ** ignore) {
+    char **list = NULL;
+    size_t count = 0;
+
+    if (!ignore) {
+        return NULL;
+    }
+
+    while (ignore[count]) {
+        count++;
+    }
+
+    os_calloc(count + 1, sizeof(char *), list);
+
+    for (size_t i = 0; i < count; i++) {
+        if (list[i] = auto_to_utf8(ignore[i]), !list[i]) {
+            os_strdup(ignore[i], list[i]);
+        }
+    }
+
+    return list;
+}
+#endif
 
 int cldir_ex_ignore(const char * name, const char ** ignore) {
+#ifdef WIN32
+    char **list = cldir_win_ignore_list(ignore);
+    int result = cldir_ex_ignore_recursive(name, name, (const char **)list);
+
+    free_strarray(list);
+    return result;
+#else
     return cldir_ex_ignore_recursive(name, name, ignore);
+#endif
 }
 
 
@@ -2835,6 +3011,8 @@ static int w_win32_to_errno(DWORD error) {
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
         return EEXIST;
+    case ERROR_DIR_NOT_EMPTY:
+        return ENOTEMPTY;
     case ERROR_DISK_FULL:
         return ENOSPC;
     case ERROR_INVALID_NAME:
@@ -4077,10 +4255,25 @@ static int w_open_vetted_follow_fd(const char * path, bool follow_last) {
 #define W_VETTED_WIN_NT_MUP L"\\Device\\Mup\\"
 #define W_VETTED_WIN_NT_REDIRECTOR L"\\Device\\LanmanRedirector\\"
 
-#if _WIN32_WINNT < 0x0600
-// file_op.c also builds without -D_WIN32_WINNT=0x600 (file_op_proc.o), where MinGW hides this Vista API.
-WINBASEAPI DWORD WINAPI GetFinalPathNameByHandleW(HANDLE hFile, LPWSTR lpszFilePath, DWORD cchFilePath, DWORD dwFlags);
-#endif
+typedef DWORD (WINAPI * w_get_final_path_t)(HANDLE, LPWSTR, DWORD, DWORD);
+
+/**
+ * GetFinalPathNameByHandleW() needs Vista or later, so it is resolved at run time and the agent still loads on XP and
+ * Server 2003. Resolved once; a concurrent first call resolves the same address.
+ *
+ * @return The function, or NULL where the system does not provide it.
+ */
+static w_get_final_path_t w_win_get_final_path_fn(void) {
+    static w_get_final_path_t get_final_path = NULL;
+    HMODULE kernel32;
+
+    if (get_final_path == NULL) {
+        kernel32 = GetModuleHandleW(L"kernel32.dll");
+        get_final_path = kernel32 ? (w_get_final_path_t)(void (*)(void)) GetProcAddress(kernel32, "GetFinalPathNameByHandleW") : NULL;
+    }
+
+    return get_final_path;
+}
 
 /**
  * Maps a Win32 error to errno, reporting a vanished path as EAGAIN, not ENOENT: while a path is being
@@ -4107,11 +4300,19 @@ static bool w_win_same_path(const wchar_t * a, const wchar_t * b) {
  */
 static int w_win_final_path(HANDLE hFile, wchar_t * path) {
     char narrow[W_VETTED_WIN_PATH_MAX * 4];
-    DWORD len = GetFinalPathNameByHandleW(hFile, path, W_VETTED_WIN_PATH_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    w_get_final_path_t get_final_path = w_win_get_final_path_fn();
+    DWORD len;
+
+    if (get_final_path == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
+
+    len = get_final_path(hFile, path, W_VETTED_WIN_PATH_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
 
     if (len == 0 && GetLastError() == ERROR_PATH_NOT_FOUND) {
         // A folder-mounted volume has no DOS name; its NT name never matches the requested path, so the reparse walk vets it.
-        len = GetFinalPathNameByHandleW(hFile, path, W_VETTED_WIN_PATH_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
+        len = get_final_path(hFile, path, W_VETTED_WIN_PATH_MAX, FILE_NAME_NORMALIZED | VOLUME_NAME_NT);
 
         if (len > 0 && len < W_VETTED_WIN_PATH_MAX &&
             (!_wcsnicmp(path, W_VETTED_WIN_NT_MUP, wcslen(W_VETTED_WIN_NT_MUP)) ||
@@ -4865,13 +5066,13 @@ static HANDLE w_win_open_component(HANDLE parent, const wchar_t * full_path, con
  * the lookup. The final plain file is not held, to keep rotation working; it is matched against
  * @p file_info, the file already opened, instead. A component that vanishes, changes type or is in a
  * sharing violation means the path is changing: EAGAIN, not ENOENT. The caller releases @p held on every
- * path.
+ * path. When @p resolved is not NULL, it receives the path with every link replaced by its target.
  *
  * @return 0 if every reparse point is trusted, -1 on error or rejection (sets errno).
  */
 static int w_win_check_reparse_points(const wchar_t * full, const BY_HANDLE_FILE_INFORMATION * file_info,
                                       PSID file_owner, PSID trusted_sids[W_VETTED_WIN_TRUSTED_SIDS],
-                                      const w_win_admins_t * admins, w_win_held_t * held) {
+                                      const w_win_admins_t * admins, w_win_held_t * held, wchar_t * resolved) {
     wchar_t component[W_VETTED_WIN_PATH_MAX];
     wchar_t path[W_VETTED_WIN_PATH_MAX];
     const size_t prefix_len = wcslen(W_VETTED_WIN_EXTENDED_PREFIX);
@@ -5066,6 +5267,48 @@ static int w_win_check_reparse_points(const wchar_t * full, const BY_HANDLE_FILE
         }
     }
 
+    if (resolved != NULL) {
+        wcscpy(resolved, path);
+    }
+
+    return 0;
+}
+
+/**
+ * Rejects a path on network storage, as w_win_final_path() does for a final path. Used before Vista, where the walk's
+ * resolved path stands in for the final path: GetDriveTypeW() also catches a drive letter that redirects to a share.
+ *
+ * @return 0 if the path is local, -1 otherwise (sets errno).
+ */
+static int w_win_vet_resolved_path(const wchar_t * path) {
+    char narrow[W_VETTED_WIN_PATH_MAX * 4];
+    wchar_t root[64];
+    size_t root_len = w_win_root_len(path);
+
+    if (root_len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // A volume GUID root is only valid with the "\\?\" prefix.
+    wcscpy(root, root_len == 3 ? L"" : W_VETTED_WIN_EXTENDED_PREFIX);
+    wcsncat(root, path, root_len);
+
+    if (GetDriveTypeW(root) == DRIVE_REMOTE) {
+        errno = EPERM;
+        return -1;
+    }
+
+    if (!WideCharToMultiByte(CP_UTF8, 0, path, -1, narrow, sizeof(narrow), NULL, NULL)) {
+        errno = GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG : EINVAL;
+        return -1;
+    }
+
+    if (is_network_path(narrow)) {
+        errno = EPERM;
+        return -1;
+    }
+
     return 0;
 }
 
@@ -5160,6 +5403,8 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
     HANDLE hFile;
     HANDLE hAgain;
     w_win_held_t held = {0};
+    // Before Vista there is no final path to read: the walk then always runs and its resolved path is used instead.
+    const bool has_final_path = w_win_get_final_path_fn() != NULL;
     DWORD len;
     int saved_errno;
     int rc;
@@ -5205,12 +5450,14 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
         goto fail;
     }
 
-    if (w_win_final_path(hFile, final_path) < 0) {
-        goto fail;
-    }
+    if (has_final_path) {
+        if (w_win_final_path(hFile, final_path) < 0) {
+            goto fail;
+        }
 
-    if (info.nNumberOfLinks != 1 && !w_win_hard_link_dir_trusted(hFile, final_path)) {
-        goto fail;
+        if (info.nNumberOfLinks != 1 && !w_win_hard_link_dir_trusted(hFile, final_path)) {
+            goto fail;
+        }
     }
 
     len = GetFullPathNameW(wide, W_VETTED_WIN_PATH_MAX, full, NULL);
@@ -5241,7 +5488,7 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
     }
 
     // An identical path means no reparse point was traversed.
-    if (w_win_same_path(requested, final_path)) {
+    if (has_final_path && w_win_same_path(requested, final_path)) {
         return hFile;
     }
 
@@ -5250,13 +5497,20 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
     }
 
     w_win_admins_load(&admins);
-    rc = w_win_check_reparse_points(full, &info, file_owner, trusted_sids, &admins, &held);
+    rc = w_win_check_reparse_points(full, &info, file_owner, trusted_sids, &admins, &held,
+                                    has_final_path ? NULL : final_path);
     saved_errno = errno;
     w_win_admins_free(&admins);
     LocalFree(sd);
 
     if (rc < 0) {
         errno = saved_errno;
+        goto fail;
+    }
+
+    // The checks made above on the final path, now on the resolved one, while the walked path is still held.
+    if (!has_final_path && (w_win_vet_resolved_path(final_path) < 0 ||
+                            (info.nNumberOfLinks != 1 && !w_win_hard_link_dir_trusted(hFile, final_path)))) {
         goto fail;
     }
 
@@ -5269,8 +5523,9 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
         goto fail;
     }
 
-    // Same final path and same file identity: a delete-and-recreate at that path is caught too.
-    rc = w_win_final_path(hAgain, again);
+    // Same final path and same file identity: a delete-and-recreate at that path is caught too. Without a final path,
+    // the identity alone is compared.
+    rc = has_final_path ? w_win_final_path(hAgain, again) : 0;
     saved_errno = errno;
 
     if (rc == 0 && !GetFileInformationByHandle(hAgain, &info_again)) {
@@ -5285,7 +5540,8 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
         goto fail;
     }
 
-    if (!w_win_same_path(again, final_path) || info.dwVolumeSerialNumber != info_again.dwVolumeSerialNumber ||
+    if ((has_final_path && !w_win_same_path(again, final_path)) ||
+        info.dwVolumeSerialNumber != info_again.dwVolumeSerialNumber ||
         info.nFileIndexHigh != info_again.nFileIndexHigh || info.nFileIndexLow != info_again.nFileIndexLow) {
         errno = EAGAIN;
         goto fail;
@@ -5554,7 +5810,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
     fpos_t begin;
     FILE *fp;
 
-    fp = wfopen(file, "r");
+    fp = w_fopen_vetted_follow(file, "r");
 
     if (!fp) {
         mdebug1(OPEN_UNABLE, file);

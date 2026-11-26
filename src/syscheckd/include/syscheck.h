@@ -23,7 +23,8 @@
 
 /* Audit defs */
 #define WDATA_DEFAULT_INTERVAL_SCAN 300
-#define AUDIT_SOCKET                "queue/sockets/audit"
+// Root-owned directory; only root creates this socket and connects to it.
+#define AUDIT_SOCKET                "queue/audit"
 #define MAX_CONN_RETRIES            5          // Max retries to reconnect to Audit socket
 #define AUDIT_CONF_FILE             "tmp/af_wazuh.conf"
 #define AUDIT_HEALTHCHECK_DIR       "tmp"
@@ -612,10 +613,10 @@ void audit_parse(char *buffer);
 /**
  * @brief Generate the audit event that the healthcheck thread should read
  *
- * @param audit_socket The audit socket to read the events from
+ * @param audit_socket The audit socket to read the events from. Updated if the healthcheck reconnects
  * @return 0 on success, -1 on error
  */
-int audit_health_check(int audit_socket);
+int audit_health_check(int *audit_socket);
 
 /**
  * @brief Deletes all the existing audit rules added by FIM
@@ -946,6 +947,11 @@ bool fim_shutdown_process_on();
  * @brief Initializes eBPF and does the healthcheck to check availability.
  */
 void check_ebpf_availability();
+
+/**
+ * @brief Sends the whodata directories to the eBPF programs so they drop events for other paths.
+ */
+void fim_ebpf_update_dirs();
 #endif /* ENABLE_AUDIT */
 #endif
 #endif /* SYSCHECK_H */

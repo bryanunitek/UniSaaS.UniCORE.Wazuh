@@ -24,6 +24,7 @@
 #include "networkUnixHelper.h"
 #include "networkHelper.h"
 #include "network/networkLinuxWrapper.h"
+#include "network/networkLinuxAddressResolver.h"
 #include "network/networkFamilyDataAFactory.h"
 #include "ports/portLinuxWrapper.h"
 #include "ports/portImpl.h"
@@ -408,13 +409,27 @@ nlohmann::json SysInfo::getNetworks() const
     std::map<std::string, std::vector<ifaddrs*>> networkInterfaces;
     Utils::NetworkUnixHelper::getNetworks(interfacesAddress, networkInterfaces);
 
-    for (const auto& interface : networkInterfaces)
+    IPv4AddressLinks addressLinks;
+    const auto addressFlags { std::make_shared<IPv4AddressFlags>() };
+
+    try
+    {
+        addressLinks = NetworkLinuxAddressResolver::resolveLinks(NetworkLinuxAddressResolver::dumpIPv4Addresses(), interfacesAddress.get(), addressFlags.get());
+    }
+    catch (...)
+    {
+        // Without the dump, IPv4 entries keep being grouped by their label.
+    }
+
+    const auto gatewaysV6 { std::make_shared<const IPv6Gateways>(NetworkLinuxInterface::loadGatewaysV6(NetworkLinuxAddressResolver::dumpIPv6DefaultGateways)) };
+
+    for (const auto& interface : NetworkLinuxAddressResolver::groupByLink(interfacesAddress.get(), networkInterfaces, addressLinks))
     {
         nlohmann::json ifaddr {};
 
         for (auto addr : interface.second)
         {
-            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr)) };
+            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr, interface.first, addressFlags, gatewaysV6)) };
 
             if (networkInterfacePtr)
             {
@@ -422,7 +437,11 @@ nlohmann::json SysInfo::getNetworks() const
             }
         }
 
-        networks["iface"].push_back(ifaddr);
+        // Only the link entry carries the interface data; a group without it cannot be reported.
+        if (ifaddr.contains("name"))
+        {
+            networks["iface"].push_back(ifaddr);
+        }
     }
 
     return networks;
@@ -639,6 +658,15 @@ nlohmann::json SysInfo::getGroups() const
 
     auto collectedGroups = groupsProvider.collect({});
 
+    // Resolve the members of every group in one pass over the group and passwd databases.
+    // Asking per group cost a group lookup and a whole passwd enumeration for each group, and
+    // on a host whose accounts come from a network directory each of those went to it.
+    // An empty set means "every group" and always yields an object keyed by gid.
+    const auto usersByGid = collectedGroups.empty()
+                            ? nlohmann::json::object()
+                            : userGroupsProvider.getUserNamesByGid({});
+    const auto noMembers = nlohmann::json::array();
+
     for (auto& group : collectedGroups)
     {
         nlohmann::json groupItem {};
@@ -650,8 +678,9 @@ nlohmann::json SysInfo::getGroups() const
         groupItem["group_uuid"] = UNKNOWN_VALUE;
         groupItem["group_is_hidden"] = 0;
 
-        std::set<gid_t> gids {static_cast<gid_t>(group["gid"].get<int>())};
-        auto collectedUsersGroups = userGroupsProvider.getUserNamesByGid(gids);
+        // Keyed exactly as getUserNamesByGid() built it, from gid_t.
+        const auto entry = usersByGid.find(std::to_string(static_cast<gid_t>(group["gid"].get<int>())));
+        const auto& collectedUsersGroups = entry != usersByGid.end() ? *entry : noMembers;
 
         if (collectedUsersGroups.empty())
         {

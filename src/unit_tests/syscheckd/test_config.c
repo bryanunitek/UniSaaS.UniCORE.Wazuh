@@ -21,6 +21,7 @@
 #include "../wrappers/posix/pthread_wrappers.h"
 #include "../wrappers/wazuh/os_regex/os_regex_wrappers.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
+#include "../rootcheck/rootcheck.h"
 
 /* redefinitons/wrapping */
 typedef struct entry_struct_s {
@@ -53,6 +54,13 @@ static int restart_syscheck(void **state)
 }
 
 /* setup and teardown */
+
+// For tests that do not load the global syscheck configuration
+static int teardown_test_mode(void **state) {
+    test_mode = 1;
+
+    return 0;
+}
 
 static int setup_group(void **state) {
     test_mode = 1;
@@ -282,6 +290,92 @@ void test_Read_Syscheck_Config_unparsed(void **state)
     assert_int_equal(syscheck.file_size_limit, 50 * 1024);
     assert_int_equal(syscheck.diff_folder_size, 0);
 }
+
+void test_Read_Syscheck_Config_invalid_diff_limit(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_string(__wrap__mwarn, formatted_msg, "(1235): Invalid value for element 'limit': 1.5GB.");
+    expect_string(__wrap__mwarn, formatted_msg, "(1235): Invalid value for element 'limit': 50 MB.");
+
+    Read_Syscheck_Config("test_syscheck_invalid_diff_limit.conf");
+
+    assert_int_equal(syscheck.disk_quota_limit, 1024 * 1024);
+    assert_int_equal(syscheck.file_size_limit, 50 * 1024);
+    assert_non_null(syscheck.nodiff);
+    assert_string_equal(syscheck.nodiff[0], "/etc/secret.conf");
+}
+
+void test_Read_Syscheck_Config_diff_nodiff_mixed(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+
+    Read_Syscheck_Config("test_syscheck_diff_nodiff_mixed.conf");
+
+    assert_non_null(syscheck.nodiff);
+    assert_string_equal(syscheck.nodiff[0], "/etc/a.conf");
+    assert_string_equal(syscheck.nodiff[1], "/etc/b.conf");
+    assert_string_equal(syscheck.nodiff[2], "/etc/c.conf");
+    assert_null(syscheck.nodiff[3]);
+
+    assert_non_null(syscheck.nodiff_regex);
+    assert_non_null(syscheck.nodiff_regex[0]);
+    assert_non_null(syscheck.nodiff_regex[1]);
+    assert_non_null(syscheck.nodiff_regex[2]);
+    assert_null(syscheck.nodiff_regex[3]);
+}
+
+#ifdef TEST_WINAGENT
+void test_Read_Syscheck_Config_registry_wildcards(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+
+    assert_int_equal(Read_Syscheck_Config("test_syscheck_registry_wildcards.conf"), 0);
+
+    // The wildcard is kept as a pattern per arch, and only the explicit entry is in the registry list
+    assert_non_null(syscheck.registry_wildcards);
+    assert_string_equal(syscheck.registry_wildcards[0].entry, "HKEY_LOCAL_MACHINE\\Software\\fim17-w?ld\\*");
+    assert_int_equal(syscheck.registry_wildcards[0].arch, ARCH_64BIT);
+    assert_string_equal(syscheck.registry_wildcards[0].tag, "fim17");
+    assert_int_equal(syscheck.registry_wildcards[0].diff_size_limit, syscheck.file_size_limit);
+    assert_string_equal(syscheck.registry_wildcards[1].entry, "HKEY_LOCAL_MACHINE\\Software\\fim17-w?ld\\*");
+    assert_int_equal(syscheck.registry_wildcards[1].arch, ARCH_32BIT);
+    assert_null(syscheck.registry_wildcards[2].entry);
+
+    assert_string_equal(syscheck.registry[0].entry, "HKEY_LOCAL_MACHINE\\Software\\Explicit");
+    assert_int_equal(syscheck.registry[0].arch, ARCH_32BIT);
+    assert_int_equal(syscheck.registry[0].wildcard, 0);
+    assert_null(syscheck.registry[1].entry);
+}
+
+void test_Test_Syscheck_registry_wildcards(void **state)
+{
+    (void) state;
+
+    // Free_Syscheck() cleans the directories list
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    // Initializes and frees a configuration on the stack, as for a shared configuration pushed by the manager
+    assert_int_equal(Test_Syscheck("test_syscheck_registry_wildcards.conf"), 0);
+}
+#endif
 
 void test_read_data_unit_short_values(void **state)
 {
@@ -691,6 +785,9 @@ void test_getSyscheckInternalOptions(void **state)
     expect_any_always(__wrap__mdebug1, formatted_msg);
 
     Read_Syscheck_Config("test_syscheck.conf");
+#ifdef __linux__
+    rootcheck.max_pid = 65536;
+#endif
 
     ret = getSyscheckInternalOptions();
     *state = ret;
@@ -702,7 +799,12 @@ void test_getSyscheckInternalOptions(void **state)
     cJSON *sys_items = cJSON_GetObjectItem(items, "syscheck");
     assert_int_equal(cJSON_GetArraySize(sys_items), 6);
     cJSON *root_items = cJSON_GetObjectItem(items, "rootcheck");
+#ifdef __linux__
+    assert_int_equal(cJSON_GetArraySize(root_items), 2);
+    assert_int_equal(cJSON_GetObjectItem(root_items, "max_pid")->valueint, 65536);
+#else
     assert_int_equal(cJSON_GetArraySize(root_items), 1);
+#endif
 }
 
 void test_fim_create_directory_add_new_entry(void **state) {
@@ -920,6 +1022,12 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_undefined, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_unparsed, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid_diff_limit, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_diff_nodiff_mixed, setup_read_config, restart_syscheck),
+#ifdef TEST_WINAGENT
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_wildcards, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Test_Syscheck_registry_wildcards, setup_read_config, teardown_test_mode),
+#endif
         cmocka_unit_test(test_read_data_unit_short_values),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig_no_audit, setup_read_config, restart_syscheck),

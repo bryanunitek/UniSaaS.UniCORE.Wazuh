@@ -61,6 +61,17 @@ STATIC void w_initialize_file_status();
  */
 STATIC void w_save_file_status();
 
+/* Serializes the periodic status save of the main loop with the one of the shutdown thread: both write the same temporary file */
+static pthread_mutex_t file_status_save_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+#ifndef WIN32
+/**
+ * @brief Run the atexit work (release the macOS log processes, save the files status) on a termination signal,
+ * which skips the atexit handlers
+ */
+STATIC void w_logcollector_shutdown(void);
+#endif
+
 /**
  * @brief Load files_status data to hash
  * @param global_json json wich contains the previous files_status hash
@@ -212,6 +223,10 @@ void LogCollectorStart()
     if (atexit(w_save_file_status)) {
         merror(ATEXIT_ERROR);
     }
+
+#ifndef WIN32
+    SetSIGShutdownFunc(w_logcollector_shutdown);
+#endif
 
     /* Initialize state component */
     if (state_interval == 0) {
@@ -1002,7 +1017,9 @@ void LogCollectorStart()
             }
 
             //Save status localfiles to disk
+            w_mutex_lock(&file_status_save_mutex);
             w_save_file_status();
+            w_mutex_unlock(&file_status_save_mutex);
 
             f_check = 0;
 
@@ -2722,6 +2739,17 @@ STATIC void w_initialize_file_status() {
     fclose(fd);
 }
 
+#ifndef WIN32
+STATIC void w_logcollector_shutdown(void) {
+#if defined(Darwin) || (defined(__linux__) && defined(WAZUH_UNIT_TESTING))
+    w_macos_release_log_execution();
+#endif
+    w_mutex_lock(&file_status_save_mutex);
+    w_save_file_status();
+    w_mutex_unlock(&file_status_save_mutex);
+}
+#endif
+
 STATIC void w_save_file_status() {
 
     char * str = w_save_files_status_to_cJSON();
@@ -2751,14 +2779,16 @@ STATIC void w_save_file_status() {
         written = false;
     }
 
-    if (!written) {
-        remove(LOCALFILE_STATUS_TMP);
-    } else if (rename_ex(LOCALFILE_STATUS_TMP, LOCALFILE_STATUS) != 0) {
+    if (written && rename_ex(LOCALFILE_STATUS_TMP, LOCALFILE_STATUS) != 0) {
 #ifdef WIN32
         DWORD error = GetLastError();
         merror(RENAME_ERROR, LOCALFILE_STATUS_TMP, LOCALFILE_STATUS, (int) error, win_strerror(error));
 #endif
-        remove(LOCALFILE_STATUS_TMP);
+        written = false;
+    }
+
+    if (!written && remove(LOCALFILE_STATUS_TMP) != 0) {
+        mdebug1(DELETE_ERROR, LOCALFILE_STATUS_TMP, errno, strerror(errno));
     }
 
     os_free(str);
