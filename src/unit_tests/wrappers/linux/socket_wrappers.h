@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,6 +14,11 @@
 #include <sys/socket.h>
 #include <netdb.h>
 
+/* When non-zero, __wrap_send sets errno to this value on a failing (mock < 0)
+ * call. Lets a test drive OS_SendUnix's ENOBUFS backpressure retry. Default 0
+ * leaves errno untouched (historical behaviour). Reset it in test teardown. */
+extern int test_wrap_send_errno;
+
 int __wrap_socket(__attribute__((unused))int __domain,__attribute__((unused))int __type,__attribute__((unused))int __protocol);
 
 int __wrap_bind(__attribute__((unused))int __fd, __attribute__((unused))__CONST_SOCKADDR_ARG __addr, __attribute__((unused))socklen_t __len);
@@ -27,9 +32,6 @@ int __wrap_listen(__attribute__((unused))int __fd, __attribute__((unused))int __
 int __wrap_connect(__attribute__((unused))int __fd, __attribute__((unused))__CONST_SOCKADDR_ARG __addr, __attribute__((unused))socklen_t __len);
 
 int __wrap_accept(__attribute__((unused))int __fd, struct sockaddr * __addr, __attribute__((unused))socklen_t *__restrict __addr_len);
-
-/* When not 0, the next __wrap_send() calls set errno to this value before returning */
-extern int wrap_send_errno;
 
 ssize_t __wrap_send(__attribute__((unused))int __fd, __attribute__((unused))const void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags);
 

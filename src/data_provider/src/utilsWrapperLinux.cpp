@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * December 22, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -11,7 +10,7 @@
 
 #include "utilsWrapperLinux.hpp"
 #include "cmdHelper.h"
-#include "filesystemHelper.h"
+#include <filesystem_wrapper.hpp>
 
 std::string UtilsWrapperLinux::exec(const std::string& cmd, const size_t bufferSize)
 {
@@ -20,5 +19,7 @@ std::string UtilsWrapperLinux::exec(const std::string& cmd, const size_t bufferS
 
 bool UtilsWrapperLinux::existsRegular(const std::string& path)
 {
-    return Utils::existsRegular(path);
+    const file_system::FileSystemWrapper fs;
+
+    return fs.is_regular_file(path);
 }

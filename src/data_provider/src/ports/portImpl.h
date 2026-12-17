@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * November 3, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -29,17 +28,17 @@ class PortImpl final : public IOSPort
         // LCOV_EXCL_STOP
         void buildPortData(nlohmann::json& port) override
         {
-            port["protocol"] = m_portRawData.protocol();
-            port["local_ip"] = m_portRawData.localIp();
-            port["local_port"] = m_portRawData.localPort();
-            port["remote_ip"] = m_portRawData.remoteIP();
-            port["remote_port"] = m_portRawData.remotePort();
-            port["tx_queue"] = m_portRawData.txQueue();
-            port["rx_queue"] = m_portRawData.rxQueue();
-            port["inode"] = m_portRawData.inode();
-            port["state"] = m_portRawData.state();
-            port["pid"] = m_portRawData.pid();
-            port["process"] = m_portRawData.processName();
+            port["network_transport"] = m_portRawData.protocol();
+            port["source_ip"] = m_portRawData.localIp();
+            port["source_port"] = m_portRawData.localPort();
+            port["destination_ip"] = m_portRawData.remoteIP();
+            port["destination_port"] = m_portRawData.remotePort();
+            port["host_network_egress_queue"] = m_portRawData.txQueue();
+            port["host_network_ingress_queue"] = m_portRawData.rxQueue();
+            port["file_inode"] = m_portRawData.inode();
+            port["interface_state"] = m_portRawData.state();
+            port["process_pid"] = m_portRawData.pid();
+            port["process_name"] = m_portRawData.processName();
         }
 };
 #endif // _PORT_IMPL_H

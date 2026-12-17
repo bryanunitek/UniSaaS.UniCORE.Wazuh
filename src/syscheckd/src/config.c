@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -10,13 +10,24 @@
 
 #include "shared.h"
 #include "syscheck.h"
-#include "../config/config.h"
-#include "../rootcheck/rootcheck.h"
+#include "config.h"
+#include "rootcheck.h"
+
 
 #ifdef WIN32
-static registry_t REGISTRY_EMPTY[] = { { NULL, 0, 0, 512, 0, NULL, NULL, NULL} };
+/**
+ * @brief Applies the global diff file size limit to the registry entries that do not set their own
+ *
+ * @param registry NULL-entry terminated array, it can be NULL
+ */
+static void set_registry_diff_size_limit(registry_t *registry) {
+    for (int it = 0; registry && registry[it].entry; it++) {
+        if (registry[it].diff_size_limit == -1) {
+            registry[it].diff_size_limit = syscheck.file_size_limit;
+        }
+    }
+}
 #endif
-
 
 int Read_Syscheck_Config(const char *cfgfile)
 {
@@ -37,13 +48,11 @@ int Read_Syscheck_Config(const char *cfgfile)
         return (OS_INVALID);
     }
 
-#ifdef CLIENT
     mdebug1(FIM_CLIENT_CONFIGURATION, cfgfile);
 
     /* Read shared config */
     modules |= CAGENT_CONFIG;
     ReadConfig(modules, AGENTCONFIG, &syscheck, NULL);
-#endif
 
     OSList_foreach(node_it, syscheck.directories) {
         dir_it = node_it->data;
@@ -77,17 +86,13 @@ int Read_Syscheck_Config(const char *cfgfile)
        syscheck.registry though... That's a different story.
      */
     if (!syscheck.registry) {
-            syscheck.registry = REGISTRY_EMPTY;
-    } else {
-        int it = 0;
-        while (syscheck.registry[it].entry) {
-            if (syscheck.registry[it].diff_size_limit == -1) {
-                syscheck.registry[it].diff_size_limit = syscheck.file_size_limit;
-            }
-            it++;
-        }
+        // Heap allocated: wildcard expansion can grow it during the scans
+        os_calloc(1, sizeof(registry_t), syscheck.registry);
     }
-    if ((OSList_GetFirstNode(syscheck.directories) == NULL) && (syscheck.registry[0].entry == NULL && syscheck.wildcards == NULL)) {
+    set_registry_diff_size_limit(syscheck.registry);
+    set_registry_diff_size_limit(syscheck.registry_wildcards);
+    if ((OSList_GetFirstNode(syscheck.directories) == NULL) && (syscheck.registry[0].entry == NULL && syscheck.wildcards == NULL &&
+                                                               syscheck.registry_wildcards == NULL)) {
         return (1);
     }
     syscheck.max_fd_win_rt = (unsigned int) getDefine_Int("syscheck", "max_fd_win_rt", 1, 1024);
@@ -103,8 +108,8 @@ void free_whodata_event(whodata_evt *w_evt) {
     if (w_evt->cwd) free(w_evt->cwd);
     if (w_evt->audit_name) free(w_evt->audit_name);
     if (w_evt->audit_uid) free(w_evt->audit_uid);
-    if (w_evt->audit_gid) free(w_evt->audit_gid);
     if (w_evt->audit_group_name) free(w_evt->audit_group_name);
+    if (w_evt->audit_gid) free(w_evt->audit_gid);
     if (w_evt->effective_name) free(w_evt->effective_name);
     if (w_evt->effective_uid) free(w_evt->effective_uid);
     if (w_evt->group_id) free(w_evt->group_id);
@@ -122,7 +127,21 @@ void free_whodata_event(whodata_evt *w_evt) {
     free(w_evt);
 }
 
+/* Valid from program start: getSyscheckConfig() can run on another thread
+ * before fim_initialize() has touched anything (see the declaration in
+ * syscheck-config.h for why it cannot live in the zero-initialized struct). */
+int syscheck_directories_lock_ready = 0;
+
 cJSON *getSyscheckConfig(void) {
+    /* directories_lock is only pthread_rwlock_init'd partway through
+     * Start_Syscheck(). A caller reaching here first -- e.g. the Windows
+     * in-process report dispatch (agent_report.c), which runs on its own
+     * thread with no socket to make it wait its turn -- would otherwise lock
+     * memory nothing has initialized yet. */
+    if (!syscheck_directories_lock_is_ready()) {
+        return NULL;
+    }
+
 #ifndef WIN32
     w_rwlock_rdlock(&syscheck.directories_lock);
     if (OSList_GetFirstNode(syscheck.directories) == NULL) {
@@ -142,9 +161,8 @@ cJSON *getSyscheckConfig(void) {
     cJSON_AddStringToObject(syscfg, "skip_dev", syscheck.skip_fs.dev ? "yes" : "no");
     cJSON_AddStringToObject(syscfg, "skip_sys", syscheck.skip_fs.sys ? "yes" : "no");
     cJSON_AddStringToObject(syscfg, "skip_proc", syscheck.skip_fs.proc ? "yes" : "no");
-    if (syscheck.scan_on_start) cJSON_AddStringToObject(syscfg,"scan_on_start","yes"); else cJSON_AddStringToObject(syscfg,"scan_on_start","no");
-    if (syscheck.scan_day_str) cJSON_AddStringToObject(syscfg,"scan_day",syscheck.scan_day_str);
-    if (syscheck.scan_time_str) cJSON_AddStringToObject(syscfg,"scan_time",syscheck.scan_time_str);
+    if (syscheck.scan_day) cJSON_AddStringToObject(syscfg,"scan_day",syscheck.scan_day);
+    if (syscheck.scan_time) cJSON_AddStringToObject(syscfg,"scan_time",syscheck.scan_time);
     cJSON_AddNumberToObject(syscfg, "max_files_per_second", syscheck.max_files_per_second);
 
     cJSON * file_limit = cJSON_CreateObject();
@@ -205,6 +223,9 @@ cJSON *getSyscheckConfig(void) {
             }
             if (dir_it->options & CHECK_INODE) {
                 cJSON_AddItemToArray(opts, cJSON_CreateString("check_inode"));
+            }
+            if (dir_it->options & CHECK_DEVICE) {
+                cJSON_AddItemToArray(opts, cJSON_CreateString("check_device"));
             }
             if (dir_it->options & REALTIME_ACTIVE) {
                 cJSON_AddItemToArray(opts, cJSON_CreateString("realtime"));
@@ -304,6 +325,7 @@ cJSON *getSyscheckConfig(void) {
 #ifdef WIN32
     cJSON_AddNumberToObject(syscfg, "windows_audit_interval", syscheck.wdata.interval_scan);
 
+    w_rwlock_rdlock(&syscheck.registry_lock);
     if (syscheck.registry) {
         cJSON *rg = cJSON_CreateArray();
 
@@ -352,6 +374,7 @@ cJSON *getSyscheckConfig(void) {
         }
         cJSON_AddItemToObject(syscfg, "registry", rg);
     }
+    w_rwlock_unlock(&syscheck.registry_lock);
 
     if (syscheck.key_ignore) {
         cJSON *rgi = cJSON_CreateArray();
@@ -468,39 +491,16 @@ cJSON *getSyscheckConfig(void) {
     }
 #endif
 
-    cJSON_AddStringToObject(syscfg, "allow_remote_prefilter_cmd", syscheck.allow_remote_prefilter_cmd ? "yes" : "no");
-
-    if (syscheck.prefilter_cmd) {
-        char *full_command;
-        os_strdup(syscheck.prefilter_cmd[0], full_command);
-        for (int i = 1; syscheck.prefilter_cmd[i]; i++) {
-            wm_strcat(&full_command, syscheck.prefilter_cmd[i], ' ');
-        }
-        cJSON_AddStringToObject(syscfg,"prefilter_cmd", full_command);
-        os_free(full_command);
-    }
-
     cJSON * synchronization = cJSON_CreateObject();
     cJSON_AddStringToObject(synchronization, "enabled", syscheck.enable_synchronization ? "yes" : "no");
-#ifdef WIN32
-    cJSON_AddStringToObject(synchronization, "registry_enabled",
-                            syscheck.enable_registry_synchronization ? "yes" : "no");
-#endif
-    cJSON_AddNumberToObject(synchronization, "queue_size", syscheck.sync_queue_size);
     cJSON_AddNumberToObject(synchronization, "interval", syscheck.sync_interval);
-    cJSON_AddNumberToObject(synchronization, "max_eps", syscheck.sync_max_eps);
-    cJSON_AddNumberToObject(synchronization, "response_timeout", syscheck.sync_response_timeout);
-    cJSON_AddNumberToObject(synchronization, "max_interval", syscheck.sync_max_interval);
-    cJSON_AddNumberToObject(synchronization, "thread_pool", syscheck.sync_thread_pool);
+    cJSON_AddNumberToObject(synchronization, "integrity_interval", syscheck.integrity_interval);
 
     cJSON_AddItemToObject(syscfg, "synchronization", synchronization);
 
     cJSON_AddNumberToObject(syscfg, "max_eps", syscheck.max_eps);
+    cJSON_AddStringToObject(syscfg, "notify_first_scan", syscheck.notify_first_scan ? "yes" : "no");
     cJSON_AddNumberToObject(syscfg, "process_priority", syscheck.process_priority);
-
-    // Add sql database information
-    cJSON_AddStringToObject(syscfg, "database", syscheck.database_store ? "memory" : "disk");
-
 
     cJSON_AddItemToObject(root,"syscheck",syscfg);
 
@@ -519,6 +519,9 @@ cJSON *getSyscheckInternalOptions(void) {
     cJSON_AddNumberToObject(syscheckd,"symlink_scan_interval",syscheck.sym_checker_interval);
     cJSON_AddNumberToObject(syscheckd,"debug",sys_debug_level);
     cJSON_AddNumberToObject(syscheckd,"file_max_size",syscheck.file_max_size);
+    cJSON_AddNumberToObject(syscheckd,"sync_flush_batch_size",syscheck.sync_flush_batch_size);
+    cJSON_AddNumberToObject(syscheckd,"sync_flush_interval_ms",syscheck.sync_flush_interval_ms);
+    cJSON_AddNumberToObject(syscheckd,"sync_wal_autocheckpoint_pages",syscheck.sync_wal_autocheckpoint_pages);
 #ifdef WIN32
     cJSON_AddNumberToObject(syscheckd,"max_fd_win_rt",syscheck.max_fd_win_rt);
 #else
@@ -530,6 +533,9 @@ cJSON *getSyscheckInternalOptions(void) {
     cJSON *rootcheckd = cJSON_CreateObject();
 
     cJSON_AddNumberToObject(rootcheckd,"sleep",rootcheck.tsleep);
+#ifdef __linux__
+    cJSON_AddNumberToObject(rootcheckd,"max_pid",rootcheck.max_pid);
+#endif
     cJSON_AddItemToObject(internals,"rootcheck",rootcheckd);
     cJSON_AddItemToObject(root,"internal",internals);
 

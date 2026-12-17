@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <stdbool.h>
 #include <cmocka.h>
 
 int __wrap_fim_db_get_count_file_entry(){
@@ -38,47 +39,22 @@ void expect_fim_db_get_path(const char* path, int ret_val) {
 }
 
 FIMDBErrorCode __wrap_fim_db_init(int storage,
-                                  int sync_interval,
-                                  uint32_t sync_max_interval,
-                                  uint32_t sync_response_timeout,
-                                  __attribute__((unused)) fim_sync_callback_t sync_callback,
                                   __attribute__((unused)) logging_callback_t log_callback,
                                   int file_limit,
-                                  int value_limit,
-                                  int sync_registry_enable,
-                                  int sync_thread_pool,
-                                  int sync_queue_size) {
+                                  int value_limit) {
     check_expected(storage);
-    check_expected(sync_interval);
-    check_expected(sync_max_interval);
-    check_expected(sync_response_timeout);
     check_expected(file_limit);
     check_expected(value_limit);
-    check_expected(sync_registry_enable);
-    check_expected(sync_thread_pool);
-    check_expected(sync_queue_size);
 
     return mock_type(int);
 }
 
 void expect_wrapper_fim_db_init(int storage,
-                                int sync_interval,
-                                uint32_t sync_max_interval,
-                                uint32_t sync_response_timeout,
                                 int file_limit,
-                                int value_limit,
-                                int sync_registry_enable,
-                                int sync_thread_pool,
-                                int sync_queue_size) {
+                                int value_limit) {
     expect_value(__wrap_fim_db_init, storage, storage);
-    expect_value(__wrap_fim_db_init, sync_interval, sync_interval);
     expect_value(__wrap_fim_db_init, file_limit, file_limit);
-    expect_value(__wrap_fim_db_init, sync_response_timeout, sync_response_timeout);
-    expect_value(__wrap_fim_db_init, sync_max_interval, sync_max_interval);
     expect_value(__wrap_fim_db_init, value_limit, value_limit);
-    expect_value(__wrap_fim_db_init, sync_registry_enable, sync_registry_enable);
-    expect_value(__wrap_fim_db_init, sync_thread_pool, sync_thread_pool);
-    expect_value(__wrap_fim_db_init, sync_queue_size, sync_queue_size);
 
     will_return(__wrap_fim_db_init, FIMDB_OK);
 }
@@ -87,21 +63,6 @@ FIMDBErrorCode __wrap_fim_db_remove_path(const char *path) {
     check_expected(path);
 
     return mock_type(int);
-}
-
-int __wrap_fim_db_read_line_from_file(fim_tmp_file *file, int storage, int it, char **buffer) {
-    check_expected_ptr(file);
-    check_expected(storage);
-    check_expected(it);
-
-    *buffer = mock_type(char *);
-
-    return mock();
-}
-
-void __wrap_fim_db_clean_file(fim_tmp_file **file, int storage) {
-    check_expected_ptr(file);
-    check_expected(storage);
 }
 
 void expect_wrapper_fim_db_get_count_file_entry(int ret) {
@@ -113,10 +74,29 @@ void expect_fim_db_remove_path(const char *path, int ret_val) {
     will_return(__wrap_fim_db_remove_path, ret_val);
 }
 
+static bool drive_fim_db_file_update_callback = false;
+
+void expect_fim_db_file_update_invoking_callback(void) {
+    drive_fim_db_file_update_callback = true;
+}
+
+void reset_fim_db_file_update_invoking_callback(void) {
+    drive_fim_db_file_update_callback = false;
+}
+
 FIMDBErrorCode __wrap_fim_db_file_update(__attribute__((unused)) fim_entry* new,
-                              __attribute__((unused)) callback_context_t callback)
+                              callback_context_t callback)
 {
-    return mock_type(int);
+    FIMDBErrorCode ret = mock_type(int);
+
+    if (drive_fim_db_file_update_callback) {
+        drive_fim_db_file_update_callback = false;
+        ReturnTypeCallback result_type = mock_type(int);
+        cJSON* result_json = mock_ptr_type(cJSON*);
+        callback.callback_txn(result_type, result_json, callback.context);
+    }
+
+    return ret;
 }
 
 FIMDBErrorCode __wrap_fim_db_file_pattern_search(const char* pattern,
@@ -167,6 +147,58 @@ void __wrap__imp__dbsync_initialize() {
     function_called();
 }
 
-void __wrap__imp__rsync_initialize() {
+void __wrap_fim_db_close_and_delete_database() {
     function_called();
+}
+
+void __wrap_fim_db_clean_file_table() {
+    function_called();
+}
+
+int __wrap_fim_db_get_max_version_file() {
+    return mock_type(int);
+}
+
+int __wrap_fim_db_set_version_file() {
+    return mock_type(int);
+}
+
+FIMDBErrorCode __wrap_fim_db_file_delete(const char *path) {
+    check_expected(path);
+    return mock_type(int);
+}
+
+cJSON* __wrap_fim_db_get_documents_to_promote(char* table_name, int count) {
+    check_expected(table_name);
+    check_expected(count);
+    return mock_ptr_type(cJSON*);
+}
+
+cJSON* __wrap_fim_db_get_documents_to_demote(char* table_name, int count) {
+    check_expected(table_name);
+    check_expected(count);
+    return mock_ptr_type(cJSON*);
+}
+
+int __wrap_fim_db_count_synced_docs(char* table_name) {
+    check_expected(table_name);
+    return mock_type(int);
+}
+
+int __wrap_fim_db_set_sync_flag(char* table_name, pending_sync_item_t* item, int sync_value) {
+    check_expected_ptr(table_name);
+    check_expected_ptr(item);
+    check_expected(sync_value);
+    return mock_type(int);
+}
+
+int __wrap_fim_db_increase_each_entry_version(const char* table_name) {
+    check_expected(table_name);
+    return mock_type(int);
+}
+
+cJSON* __wrap_fim_db_get_every_element(const char* table_name, const char* row_filter) {
+    check_expected(table_name);
+    check_expected(row_filter);
+    return mock_ptr_type(cJSON*);
 }

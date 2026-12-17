@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,8 +14,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../headers/defs.h"
-#include "../headers/buffer_op.h"
+#include "defs.h"
+#include "buffer_op.h"
 
 /* setup / teardown */
 int test_setup_ok(void **state)

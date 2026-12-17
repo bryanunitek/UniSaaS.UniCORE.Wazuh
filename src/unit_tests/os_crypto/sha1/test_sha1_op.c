@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,8 +12,8 @@
 #include <setjmp.h>
 #include <cmocka.h>
 
-#include "../headers/shared.h"
-#include "../../os_crypto/sha1/sha1_op.h"
+#include "shared.h"
+#include "sha1_op.h"
 #include "../../wrappers/libc/stdio_wrappers.h"
 #include "../../wrappers/common.h"
 #include "../../wrappers/wazuh/shared/file_op_wrappers.h"
@@ -56,7 +56,14 @@ void OS_SHA1_File_Nbytes_unable_open_file (void **state)
 
     int mode = OS_BINARY;
 
+#ifdef TEST_WINAGENT
+    // On winagent OS_SHA1_File_Nbytes uses w_fopen_r (3-arg) instead of wfopen.
+    expect_string(__wrap_w_fopen_r, file, path);
+    expect_string(__wrap_w_fopen_r, mode, "rb");
+    will_return(__wrap_w_fopen_r, NULL);
+#else
     expect_w_fopen_vetted_follow(path, "rb", (FILE *) NULL);
+#endif
 
     assert_int_equal(OS_SHA1_File_Nbytes(path, &context, output, mode, nbytes), -1);
 
@@ -72,7 +79,13 @@ void OS_SHA1_File_Nbytes_ok (void **state)
 
     int mode = OS_BINARY;
 
+#ifdef TEST_WINAGENT
+    expect_string(__wrap_w_fopen_r, file, path);
+    expect_string(__wrap_w_fopen_r, mode, "rb");
+    will_return(__wrap_w_fopen_r, 1);
+#else
     expect_w_fopen_vetted_follow(path, "rb", (FILE *) 1);
+#endif
 
     will_return(__wrap_fread, "test");
     will_return(__wrap_fread, 0);
@@ -97,7 +110,13 @@ void OS_SHA1_File_Nbytes_num_bytes_exceded (void **state)
 
     int mode = OS_BINARY;
 
+#ifdef TEST_WINAGENT
+    expect_string(__wrap_w_fopen_r, file, path);
+    expect_string(__wrap_w_fopen_r, mode, "rb");
+    will_return(__wrap_w_fopen_r, 1);
+#else
     expect_w_fopen_vetted_follow(path, "rb", (FILE *) 1);
+#endif
 
     will_return(__wrap_fread, "test");
     will_return(__wrap_fread, 0);

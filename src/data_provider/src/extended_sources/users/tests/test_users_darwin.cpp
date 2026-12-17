@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -20,6 +20,7 @@ class MockUUIDWrapper : public IUUIDWrapper
 {
     public:
         MOCK_METHOD(void, uidToUUID, (uid_t uid, uuid_t& uuid), (override));
+        MOCK_METHOD(void, gidToUUID, (gid_t gid, uuid_t& uuid), (override));
         MOCK_METHOD(void, uuidToString, (const uuid_t& uuid, uuid_string_t& str), (override));
 };
 
@@ -35,6 +36,9 @@ class MockPasswdWrapper : public IPasswdWrapperDarwin
 
 class MockODUtilsWrapper : public IODUtilsWrapper
 {
+        using GroupMembersMap = std::map<std::string, ODGroupMembers>;
+        using UserGuidMap = std::map<std::string, std::string>;
+
         using StringBoolMap = std::map<std::string, bool>;
         using StringJsonMap = std::map<std::string, nlohmann::json>;
     public:
@@ -53,6 +57,8 @@ class MockODUtilsWrapper : public IODUtilsWrapper
         MOCK_METHOD(bool, genDisabledUsers,
                     (std::set<std::string>& disabledUsers),
                     (override));
+        MOCK_METHOD(bool, genGroupMembers, (GroupMembersMap& membersByGroup), (override));
+        MOCK_METHOD(bool, genUserGuids, (UserGuidMap&), (override));
 };
 
 /// Sets up the OpenDirectory password lookups with an account that has a password set and no

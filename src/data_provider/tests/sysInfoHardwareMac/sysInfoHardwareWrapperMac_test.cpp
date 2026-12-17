@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * May 18, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -180,7 +179,7 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_RamTotal_Succeed)
     });
     uint64_t ret = 0;
     EXPECT_NO_THROW(ret = wrapper->ramTotal());
-    EXPECT_EQ(ret, (uint64_t)17179869184 / 1024);
+    EXPECT_EQ(ret, (uint64_t)17179869184);
 }
 
 TEST_F(SysInfoHardwareWrapperMacTest, Test_RamTotal_Failed_Sysctlbyname)
@@ -209,7 +208,7 @@ namespace
     constexpr uint64_t TEST_SPECULATIVE_COUNT{1200};
     constexpr uint64_t TEST_PURGEABLE_COUNT{3557};
     constexpr uint64_t TEST_EXTERNAL_PAGE_COUNT{79412};
-    constexpr uint64_t TEST_AVAILABLE_KB{(TEST_FREE_COUNT + TEST_ACTIVE_COUNT + TEST_INACTIVE_COUNT)* TEST_PAGE_SIZE / 1024};
+    constexpr uint64_t TEST_AVAILABLE_RAM{(TEST_FREE_COUNT + TEST_ACTIVE_COUNT + TEST_INACTIVE_COUNT)* TEST_PAGE_SIZE};
 
     void expectPageSize(OsPrimitivesMacMock& mock, u_int pageSize)
     {
@@ -261,7 +260,7 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_RamFree_Succeed)
 
     uint64_t ret = 0;
     EXPECT_NO_THROW(ret = wrapper->ramFree());
-    EXPECT_EQ(ret, TEST_AVAILABLE_KB);
+    EXPECT_EQ(ret, TEST_AVAILABLE_RAM);
 }
 
 TEST_F(SysInfoHardwareWrapperMacTest, Test_RamFree_SpeculativeAlreadyInFreeCount_DoesNotChangeResult)
@@ -274,7 +273,7 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_RamFree_SpeculativeAlreadyInFreeCount
 
     uint64_t ret = 0;
     EXPECT_NO_THROW(ret = wrapper->ramFree());
-    EXPECT_EQ(ret, TEST_AVAILABLE_KB);
+    EXPECT_EQ(ret, TEST_AVAILABLE_RAM);
 }
 
 TEST_F(SysInfoHardwareWrapperMacTest, Test_RamFree_PurgeableAndExternalCounts_AreIgnored)
@@ -286,7 +285,7 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_RamFree_PurgeableAndExternalCounts_Ar
 
     uint64_t ret = 0;
     EXPECT_NO_THROW(ret = wrapper->ramFree());
-    EXPECT_EQ(ret, TEST_AVAILABLE_KB);
+    EXPECT_EQ(ret, TEST_AVAILABLE_RAM);
 }
 
 TEST_F(SysInfoHardwareWrapperMacTest, Test_RamFree_Failed_Sysctlbyname1)
@@ -338,8 +337,7 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_RamUsage_Succeed)
 
     uint64_t ret = 0;
     EXPECT_NO_THROW(ret = wrapper->ramUsage());
-    const uint64_t ramTotalKB{TEST_RAM_TOTAL / 1024};
-    const uint64_t expected{100 - (100 * TEST_AVAILABLE_KB / ramTotalKB)};
+    const uint64_t expected{TEST_RAM_TOTAL - TEST_AVAILABLE_RAM};
     EXPECT_EQ(ret, expected);
 }
 
@@ -358,7 +356,7 @@ TEST_F(SysInfoHardwareWrapperMacTest, Test_RamUsage_Succeed_TotalRamZero)
     });
     uint64_t ret = 0;
     EXPECT_NO_THROW(ret = wrapper->ramUsage());
-    EXPECT_EQ(ret, (uint64_t)0);
+    EXPECT_EQ(ret, 0ULL);
 }
 
 TEST_F(SysInfoHardwareWrapperMacTest, Test_RamUsage_Failed_Sysctlbyname1)

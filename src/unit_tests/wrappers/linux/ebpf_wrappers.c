@@ -1,4 +1,4 @@
-/* Copyright (C) 2025, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All right reserved.
  *
  * This program is free software; you can redistribute it
@@ -7,7 +7,7 @@
  * Foundation
  */
 
-#include "../../../syscheckd/include/syscheck.h"
+#include "syscheck.h"
 #include "ebpf_wrappers.h"
 #include <setjmp.h>
 #include <cmocka.h>

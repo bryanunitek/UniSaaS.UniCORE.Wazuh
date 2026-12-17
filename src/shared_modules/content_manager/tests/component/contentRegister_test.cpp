@@ -1,7 +1,6 @@
 /*
  * Wazuh content manager - Component Tests
- * Copyright (C) 2015, Wazuh Inc.
- * July 26, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -27,7 +26,7 @@ TEST_F(ContentRegisterTest, TestInstantiation)
     EXPECT_NO_THROW(contentModule.start(nullptr));
 
     EXPECT_NO_THROW(std::make_shared<ContentRegister>(
-        topicName, m_parameters, [](const std::string& msg) -> FileProcessingResult { return {0, "", false}; }));
+        topicName, m_parameters, [](nlohmann::json msg) -> FileProcessingResult { return {0, "", false}; }));
 
     EXPECT_NO_THROW(contentModule.stop());
 }
@@ -48,7 +47,7 @@ TEST_F(ContentRegisterTest, TestInstantiationWithOnDemandEnabled)
     EXPECT_NO_THROW(contentModule.start(nullptr));
 
     EXPECT_NO_THROW(std::make_shared<ContentRegister>(
-        topicName, m_parameters, [](const std::string& msg) -> FileProcessingResult { return {0, "", false}; }));
+        topicName, m_parameters, [](nlohmann::json msg) -> FileProcessingResult { return {0, "", false}; }));
 
     EXPECT_NO_THROW(contentModule.stop());
 }
@@ -68,7 +67,7 @@ TEST_F(ContentRegisterTest, TestInstantiationAndChangeSchedulerInterval)
     EXPECT_NO_THROW(contentModule.start(nullptr));
 
     auto contentRegister {std::make_shared<ContentRegister>(
-        topicName, m_parameters, [](const std::string& msg) -> FileProcessingResult { return {0, "", false}; })};
+        topicName, m_parameters, [](nlohmann::json msg) -> FileProcessingResult { return {0, "", false}; })};
 
     EXPECT_NO_THROW(contentRegister->changeSchedulerInterval(interval + 1));
 

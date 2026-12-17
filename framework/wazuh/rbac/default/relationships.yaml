@@ -6,7 +6,7 @@ relationships:
       role_ids:
         - administrator
 
-    wazuh-wui:
+    wazuh-internal-client:
       role_ids:
         - administrator
 
@@ -14,21 +14,10 @@ relationships:
     administrator:
       policy_ids:
         - agents_all
-        - agents_commands
         - security_all
         - cluster_all
-        - ciscat_read
-        - decoders_all
-        - lists_all
-        - rootcheck_all
-        - rules_all
         - mitre_read
-        - sca_read
-        - syscheck_all
-        - syscollector_read
-        - logtest_all
-        - task_status
-        - events_ingest
+        - secrets_read
       rule_ids:
         - wui_elastic_admin
         - wui_opensearch_admin
@@ -36,17 +25,20 @@ relationships:
     readonly:
       policy_ids:
         - agents_read
-        - ciscat_read
         - cluster_read
-        - decoders_read
-        - lists_read
-        - rootcheck_read
-        - rules_read
         - mitre_read
-        - sca_read
-        - syscheck_read
-        - syscollector_read
-      rule_ids: []
+      rule_ids:
+        - wazuh_indexer_readonly
+        - wazuh_indexer_demo
+
+    wazuh_indexer_admin:
+      policy_ids:
+        - agents_all
+        - security_read
+        - cluster_all
+        - mitre_read
+      rule_ids:
+        - wazuh_indexer_admin
 
     users_admin:
       policy_ids:

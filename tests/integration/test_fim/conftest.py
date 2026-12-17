@@ -1,5 +1,5 @@
 """
-Copyright (C) 2015-2024, Wazuh Inc.
+Copyright (C) Wazuh Inc.
 Created by Wazuh, Inc. <info@wazuh.com>.
 This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 """
@@ -8,7 +8,6 @@ import os
 from time import sleep
 import distro
 import pytest
-import re
 import subprocess
 import sys
 
@@ -18,17 +17,15 @@ if sys.platform == "win32":
 from typing import Any
 from pathlib import Path
 
+from wazuh_testing.constants.paths.databases import FIM_DB_PATH, FIM_SYNC_DB_DIR, FIM_SYNC_DB_FILES
 from wazuh_testing.constants.paths.logs import WAZUH_LOG_PATH
-from wazuh_testing.constants.platforms import WINDOWS, MACOS, CENTOS, UBUNTU, DEBIAN
-from wazuh_testing.modules.fim.patterns import MONITORING_PATH, EVENT_TYPE_SCAN_END
+from wazuh_testing.constants.platforms import WINDOWS, MACOS, LINUX, CENTOS, UBUNTU, DEBIAN
+from wazuh_testing.logger import logger
+from wazuh_testing.modules.fim.patterns import MONITORING_PATH, FIM_SCAN_END, REALTIME_WHODATA_ENGINE_STARTED
 from wazuh_testing.modules.fim.utils import create_registry, delete_registry
 from wazuh_testing.tools.monitors.file_monitor import FileMonitor
-from wazuh_testing.tools.simulators.authd_simulator import AuthdSimulator
-from wazuh_testing.tools.simulators.remoted_simulator import RemotedSimulator
-from wazuh_testing.utils import file
+from wazuh_testing.utils import file, services
 from wazuh_testing.utils.callbacks import generate_callback
-from wazuh_testing.utils.services import get_service
-
 
 @pytest.fixture()
 def file_to_monitor(test_metadata: dict) -> Any:
@@ -44,11 +41,27 @@ def file_to_monitor(test_metadata: dict) -> Any:
 
     yield path
 
-    file.remove_file(path)
+    if sys.platform == WINDOWS:
+        max_retries = 15
+        retry_delay = 1
+        for attempt in range(max_retries):
+            try:
+                file.remove_file(path)
+                break
+            except OSError as exception:
+                if attempt == max_retries - 1:
+                    raise
+                logger.debug(f"Retrying deletion of {path}: {exception}")
+                sleep(retry_delay)
+    else:
+        file.remove_file(path)
 
 
 @pytest.fixture()
 def folder_to_monitor(test_metadata: dict) -> None:
+    # test_files/test_report_changes/test_large_changes.py depends on this fixture too, so the
+    # retry below also covers its intermittent Windows teardown failure reported in #38675 --
+    # that failure's traceback was never captured, but it shares this same teardown call.
     path = test_metadata.get("folder_to_monitor")
     path = os.path.abspath(path)
 
@@ -56,7 +69,20 @@ def folder_to_monitor(test_metadata: dict) -> None:
 
     yield path
 
-    file.delete_path_recursively(path)
+    if sys.platform == WINDOWS:
+        max_retries = 15
+        retry_delay = 1
+        for attempt in range(max_retries):
+            try:
+                file.delete_path_recursively(path)
+                break
+            except OSError as exception:
+                if attempt == max_retries - 1:
+                    raise
+                logger.debug(f"Retrying deletion of {path}: {exception}")
+                sleep(retry_delay)
+    else:
+        file.delete_path_recursively(path)
 
 
 @pytest.fixture()
@@ -64,8 +90,6 @@ def fill_folder_to_monitor(test_metadata: dict) -> None:
     path = test_metadata.get("folder_to_monitor")
     amount = test_metadata.get("files_amount")
     amount = 2 if not amount else amount
-    max_retries = 3
-    retry_delay = 1
 
     if not file.exists(path):
         file.recursive_directory_creation(path)
@@ -75,25 +99,27 @@ def fill_folder_to_monitor(test_metadata: dict) -> None:
     yield
 
     for i in range(amount):
-        retry_count = 0
-        while retry_count < max_retries:
-            try:
-                file.remove_file(Path(path, f"test{i}.log"))
-                break
-            except Exception as e:
-                print(f"Error deleting file {i}: {e}")
-                retry_count += 1
-                if retry_count == max_retries:
-                    print(f"Failed to delete file {i} after {max_retries} attempts.")
+        target = Path(path, f"test{i}.log")
+        if sys.platform == WINDOWS:
+            max_retries = 15
+            retry_delay = 1
+            for attempt in range(max_retries):
+                try:
+                    file.remove_file(target)
                     break
-                else:
-                    print(f"Retrying in {retry_delay} seconds...")
+                except OSError as exception:
+                    if attempt == max_retries - 1:
+                        raise
+                    logger.debug(f"Retrying deletion of {target}: {exception}")
                     sleep(retry_delay)
+        else:
+            file.remove_file(target)
 
 
 @pytest.fixture()
 def start_monitoring() -> None:
     FileMonitor(WAZUH_LOG_PATH).start(generate_callback(MONITORING_PATH))
+    FileMonitor(WAZUH_LOG_PATH).start(generate_callback(FIM_SCAN_END), timeout=60)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -102,18 +128,30 @@ def set_agent_config(request: pytest.FixtureRequest):
         return
 
     configurations = getattr(request.module, "test_configuration")
+    # <agent> is the 5.x name for what 4.x spelled <client> (#38103). <endpoint> carries the
+    # whole target -- host, port and path (#38624) -- which is why <address> and <port> are no
+    # longer written here: they are the deprecated spelling and are ignored outright whenever
+    # <endpoint> is present.
     agent_conf = {
-        "section": "client",
+        "section": "agent",
         "elements": [
             {
-                "server": {
+                "manager": {
                     "elements": [
-                        {"address": {"value": "127.0.0.1"}},
-                        {"port": {"value": 1514}},
-                        {"protocol": {"value": "tcp"}},
+                        {"endpoint": {"value": "127.0.0.1:1517"}},
                     ]
                 }
-            }
+            },
+            {
+                # The agent's default verification_mode is now 'system', which
+                # RemotedSimulator's self-signed cert fails -- opt out explicitly since this
+                # suite is not testing TLS trust.
+                "ssl": {
+                    "elements": [
+                        {"verification_mode": {"value": "none"}},
+                    ]
+                }
+            },
         ],
     }
 
@@ -191,8 +229,13 @@ def create_registry_key(test_metadata: dict) -> None:
 @pytest.fixture()
 def detect_end_scan(test_metadata: dict) -> None:
     wazuh_log_monitor = FileMonitor(WAZUH_LOG_PATH)
-    wazuh_log_monitor.start(timeout=60, callback=generate_callback(EVENT_TYPE_SCAN_END))
+    wazuh_log_monitor.start(timeout=60, callback=generate_callback(FIM_SCAN_END))
     assert wazuh_log_monitor.callback_result
+
+    # Linux whodata (audit) only sees changes once its engine is up, after the baseline scan.
+    if sys.platform == LINUX and test_metadata.get('fim_mode') == 'whodata':
+        wazuh_log_monitor.start(timeout=60, callback=generate_callback(REALTIME_WHODATA_ENGINE_STARTED))
+        assert wazuh_log_monitor.callback_result
 
 
 @pytest.fixture()
@@ -225,3 +268,36 @@ def create_paths_files(test_metadata: dict) -> str:
     for item in to_edit:
         item_path = Path(item)
         file.delete_path_recursively(item_path)
+
+
+@pytest.fixture()
+def clean_fim_db():
+    """
+    Fixture to delete the persistent FIM DB file (fim.db) before each test.
+    Works on both Linux and Windows agents.
+    """
+    try:
+        if os.path.exists(FIM_DB_PATH):
+            os.remove(FIM_DB_PATH)
+    except Exception as e:
+        pytest.fail(f"Failed to delete FIM DB file at {FIM_DB_PATH}: {e}")
+
+@pytest.fixture()
+def clean_fim_sync_db():
+    """
+    Fixture to delete the FIM synchronization DB files (fim_sync)
+    before each test.
+    Works on both Linux and Windows agents.
+    """
+
+    # Stop wazuh-service and ensure all daemons are stopped
+    services.control_service('stop')
+    services.wait_expected_daemon_status(running_condition=False, timeout=180)
+
+    for filename in FIM_SYNC_DB_FILES:
+        file_path = os.path.join(FIM_SYNC_DB_DIR, filename)
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+        except Exception as e:
+            pytest.fail(f"Failed to delete FIM SYNC DB file at {file_path}: {e}")

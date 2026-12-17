@@ -1,7 +1,6 @@
 /*
  * Wazuh content manager
- * Copyright (C) 2015, Wazuh Inc.
- * May 06, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -57,6 +56,11 @@ struct UpdaterBaseContext
     FileProcessingCallback fileProcessingCallback;
 
     /**
+     * @brief Callbacks that report the lifecycle of a content update attempt.
+     */
+    ContentUpdateCallbacks updateCallbacks;
+
+    /**
      * @brief Pointer to the RocksDB instance.
      *
      */
@@ -100,8 +104,11 @@ struct UpdaterBaseContext
      *
      */
     explicit UpdaterBaseContext(std::shared_ptr<ConditionSync> spStopCondition,
-                                FileProcessingCallback fileProcessingCallback)
-        : spStopCondition(std::move(spStopCondition)), fileProcessingCallback(std::move(fileProcessingCallback))
+                                FileProcessingCallback fileProcessingCallback,
+                                ContentUpdateCallbacks updateCallbacks = {})
+        : spStopCondition(std::move(spStopCondition))
+        , fileProcessingCallback(std::move(fileProcessingCallback))
+        , updateCallbacks(std::move(updateCallbacks))
     {
     }
 };

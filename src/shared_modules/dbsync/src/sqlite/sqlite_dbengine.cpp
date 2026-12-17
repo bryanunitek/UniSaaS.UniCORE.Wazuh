@@ -1,7 +1,6 @@
 /*
  * Wazuh DBSYNC
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -161,6 +160,7 @@ void SQLiteDBEngine::syncTableRowData(const nlohmann::json& jsInput,
 
     auto it { jsInput.find("options") };
     auto returnOldData { false };
+    auto updateOnly { false };
     nlohmann::json ignoredColumns { };
 
     if (jsInput.end() != it)
@@ -177,6 +177,13 @@ void SQLiteDBEngine::syncTableRowData(const nlohmann::json& jsInput,
         if (it->end() != itIgnoredFields)
         {
             ignoredColumns = itIgnoredFields->is_array() ? itIgnoredFields.value() : ignoredColumns;
+        }
+
+        auto itUpdateOnly { it->find("update_only") };
+
+        if (it->end() != itUpdateOnly)
+        {
+            updateOnly = itUpdateOnly->is_boolean() ? itUpdateOnly.value().get<bool>() : updateOnly;
         }
     }
 
@@ -260,7 +267,10 @@ void SQLiteDBEngine::syncTableRowData(const nlohmann::json& jsInput,
                         }
                     }
                 }
-                else
+                // diffExist is false for a missing row, so the upsert would insert `entry`.
+                // Callers passing only some columns must not do that: the omitted ones may
+                // be NOT NULL. update_only makes the absent row a no-op.
+                else if (!updateOnly)
                 {
                     insertElement(table, m_tableFields[table], entry,
                                   [&]()
@@ -268,8 +278,22 @@ void SQLiteDBEngine::syncTableRowData(const nlohmann::json& jsInput,
                         // LCOV_EXCL_START
                         if (callback)
                         {
+                            // Add version field if table has it and entry doesn't
+                            nlohmann::json entryWithVersion = entry;
+                            const auto& tableFields = m_tableFields[table];
+                            const bool hasVersion = std::any_of(tableFields.begin(), tableFields.end(),
+                                                                [](const ColumnData & column)
+                            {
+                                return std::get<TableHeader::Name>(column) == "version";
+                            });
+
+                            if (hasVersion && !entryWithVersion.contains("version"))
+                            {
+                                entryWithVersion["version"] = 1;  // Default value from schema
+                            }
+
                             lock.unlock();
-                            callback(INSERTED, entry);
+                            callback(INSERTED, entryWithVersion);
                             lock.lock();
                         }
 
@@ -377,7 +401,11 @@ void SQLiteDBEngine::returnRowsMarkedForDelete(const nlohmann::json& tableNames,
                                                const DbSync::ResultCallback callback,
                                                std::unique_lock<std::shared_timed_mutex>& lock)
 {
-    m_transaction->commit();
+    if (m_transaction)
+    {
+        m_transaction->commit();
+    }
+
     m_transaction = m_sqliteFactory->createTransaction(m_sqliteConnection);
 
     for (const auto& tableValue : tableNames)
@@ -590,7 +618,6 @@ void SQLiteDBEngine::initialize(const std::string&              path,
         m_sqliteConnection->execute("PRAGMA temp_store = memory;");
         m_sqliteConnection->execute("PRAGMA journal_mode = truncate;");
         m_sqliteConnection->execute("PRAGMA synchronous = OFF;");
-        m_sqliteConnection->execute("PRAGMA user_version = " + std::to_string(currentDbsyncVersion) + ";");
 
         for (const auto& query : createDBQueryList)
         {
@@ -601,6 +628,10 @@ void SQLiteDBEngine::initialize(const std::string&              path,
                 throw dbengine_error {STEP_ERROR_CREATE_STMT};
             }
         }
+
+        // Only once every table exists: a database left half created stays at version 0, so the
+        // next start creates it again instead of using it with tables missing.
+        m_sqliteConnection->execute("PRAGMA user_version = " + std::to_string(currentDbsyncVersion) + ";");
 
         m_transaction = m_sqliteFactory->createTransaction(m_sqliteConnection);
     };
@@ -620,20 +651,76 @@ void SQLiteDBEngine::initialize(const std::string&              path,
 
         else if (dbVersion < currentDbsyncVersion)
         {
-            for (size_t i = dbVersion - 1; i < upgradeStatements.size(); ++i)
+            try
             {
-                auto transaction = m_sqliteFactory->createTransaction(m_sqliteConnection);
-                const auto stmt {m_sqliteFactory->createStatement(m_sqliteConnection, upgradeStatements[i])};
-
-                if (SQLITE_DONE != stmt->step())
+                for (size_t i = dbVersion - 1; i < upgradeStatements.size(); ++i)
                 {
-                    throw dbengine_error {STEP_ERROR_UPDATE_STMT};
+                    auto transaction = m_sqliteFactory->createTransaction(m_sqliteConnection);
+                    const auto stmt {m_sqliteFactory->createStatement(m_sqliteConnection, upgradeStatements[i])};
+
+                    if (SQLITE_DONE != stmt->step())
+                    {
+                        throw dbengine_error {STEP_ERROR_UPDATE_STMT};
+                    }
+
+                    // Inside the transaction, so a restart between the upgrade and the version bump
+                    // cannot leave an upgraded schema at the old version, which would run the same
+                    // upgrade again on the next start.
+                    m_sqliteConnection->execute("PRAGMA user_version = " + std::to_string(i + 2) + ";");
+                    transaction->commit();
+                }
+            }
+            catch (const SQLite::sqlite_error& e)
+            {
+                // Only a statement SQLite rejects (SQLITE_ERROR: no such column, no such table) means
+                // the schema is not the one the upgrade expects. A busy or locked database, a full
+                // disk or an I/O error is transient: rethrow it instead of deleting a database the
+                // next start can still upgrade. Masked, in case extended result codes are enabled.
+                if (SQLITE_ERROR != (e.id() & 0xff))
+                {
+                    throw;
                 }
 
-                transaction->commit();
-                m_sqliteConnection->execute("PRAGMA user_version = " + std::to_string(i + 2) + ";");
+                // A schema the upgrade cannot handle would fail the same way on every start. The
+                // database only holds what its owner collects again, so start over instead.
+                m_sqliteConnection.reset();
+                reCreateDbLambda();
+                m_recreateReason = "Database '" + path + "' could not be upgraded from version " +
+                                   std::to_string(dbVersion) + " and was created again: " + e.what();
+            }
+            catch (const dbengine_error& e)
+            {
+                if (STEP_ERROR_UPDATE_STMT.first != e.id())
+                {
+                    throw;
+                }
+
+                m_sqliteConnection.reset();
+                reCreateDbLambda();
+                m_recreateReason = "Database '" + path + "' could not be upgraded from version " +
+                                   std::to_string(dbVersion) + " and was created again: " + e.what();
             }
 
+            // Outside the try: once the upgrades are committed, a failure here is not a schema
+            // problem, so it must not delete the upgraded database.
+            if (!m_transaction)
+            {
+                m_transaction = m_sqliteFactory->createTransaction(m_sqliteConnection);
+            }
+        }
+
+        // Written by a newer version, so its schema is unknown to this one (e.g. after a downgrade).
+        else if (dbVersion > currentDbsyncVersion)
+        {
+            m_sqliteConnection.reset();
+            reCreateDbLambda();
+            m_recreateReason = "Database '" + path + "' was written by a newer version (" +
+                               std::to_string(dbVersion) + ", this one is " +
+                               std::to_string(currentDbsyncVersion) + ") and was created again.";
+        }
+
+        else
+        {
             m_transaction = m_sqliteFactory->createTransaction(m_sqliteConnection);
         }
     }
@@ -641,6 +728,11 @@ void SQLiteDBEngine::initialize(const std::string&              path,
     {
         reCreateDbLambda();
     }
+}
+
+std::string SQLiteDBEngine::recreateReason() const
+{
+    return m_recreateReason;
 }
 
 bool SQLiteDBEngine::cleanDB(const std::string& path)
@@ -651,31 +743,43 @@ bool SQLiteDBEngine::cleanDB(const std::string& path)
 
     if (path.compare(":memory") != 0)
     {
-        if (std::ifstream(path))
+        // List of database files to remove (main db + auxiliary files)
+        const std::vector<std::string> filesToRemove =
         {
-            isRemoved = std::remove(path.c_str());
-            lastErrno = errno;
+            path,
+            path + "-journal",
+            path + "-wal",
+            path + "-shm"
+        };
 
-            for (uint8_t amountTries = 0; amountTries < MAX_TRIES && isRemoved; amountTries++)
+        for (const auto& file : filesToRemove)
+        {
+            if (std::ifstream(file))
             {
-                std::this_thread::sleep_for(1s); //< Sleep for 1s
-                std::cerr << "Failed to delete database file '" << path
-                          << "' (errno: " << lastErrno << "). Retry attempt "
-                          << static_cast<int>(amountTries + 1) << "/" << MAX_TRIES << ".\n";
-                isRemoved = std::remove(path.c_str());
+                isRemoved = std::remove(file.c_str());
                 lastErrno = errno;
-            }
 
-            if (isRemoved)
-            {
-                std::cerr << "Failed to delete database file '" << path
-                          << "' after " << MAX_TRIES << " attempts (errno: " << lastErrno << ").\n";
+                for (uint8_t amountTries = 0; amountTries < MAX_TRIES && isRemoved; amountTries++)
+                {
+                    std::this_thread::sleep_for(1s); //< Sleep for 1s
+                    std::cerr << "Failed to delete database file '" << file
+                              << "' (errno: " << lastErrno << "). Retry attempt "
+                              << static_cast<int>(amountTries + 1) << "/" << MAX_TRIES << ".\n";
+                    isRemoved = std::remove(file.c_str());
+                    lastErrno = errno;
+                }
 
-                // Store detailed error message for exception
-                m_lastCleanDBError = "Error deleting old db file '" + path +
-                                     "' after " + std::to_string(MAX_TRIES) +
-                                     " attempts (errno: " + std::to_string(lastErrno) + ")";
-                ret = false;
+                if (isRemoved)
+                {
+                    std::cerr << "Failed to delete database file '" << file
+                              << "' after " << MAX_TRIES << " attempts (errno: " << lastErrno << ").\n";
+
+                    // Store detailed error message for exception
+                    m_lastCleanDBError = "Error deleting old db file '" + file +
+                                         "' after " + std::to_string(MAX_TRIES) +
+                                         " attempts (errno: " + std::to_string(lastErrno) + ")";
+                    ret = false;
+                }
             }
         }
     }
@@ -766,6 +870,12 @@ std::string SQLiteDBEngine::buildInsertDataSqlQuery(const std::string& table,
         for (const auto& field : tableFields)
         {
             const auto& fieldName { std::get<TableHeader::Name>(field) };
+
+            // Skip version field if not in data, to use DEFAULT value (1 for new entries)
+            if (fieldName == "version" && !data.empty() && data.find(fieldName) == data.end())
+            {
+                continue;
+            }
 
             if (data.empty() || data.find(fieldName) != data.end())
             {
@@ -1466,11 +1576,24 @@ bool SQLiteDBEngine::getRowDiff(const std::vector<std::string>& primaryKeyList,
 
                     updatedData[value.first] = *it;
                 }
+                else if (value.first == "version")
+                {
+                    // Always include version field in updatedData (will be incremented by DB)
+                    // The DB does version=version+1, so we add 1 to the current value
+                    updatedData["version"] = object["version"].get<int>() + 1;
+                    oldData["version"] = object["version"];
+                }
+                else if (value.first == "sync" && object.contains("sync"))
+                {
+                    // Always include sync field if it exists in the database
+                    // This field is used by FIM for document limit tracking
+                    updatedData["sync"] = object["sync"];
+                    oldData["sync"] = object["sync"];
+                }
             }
         }
     }
 
-    // If the row is not modified, we clear the result to update the status field value only.
     if (!isModified)
     {
         updatedData.clear();
@@ -1482,14 +1605,27 @@ bool SQLiteDBEngine::getRowDiff(const std::vector<std::string>& primaryKeyList,
         {
             auto haveDiffOnNonIgnored
             {
-                [&ignoredColumns, primaryKeyList](const nlohmann::json & rowToBeUpdated) -> bool
+                [&ignoredColumns, primaryKeyList, &data](const nlohmann::json & rowToBeUpdated) -> bool
                 {
                     bool haveDiff { false };
 
                     for (const auto& fieldToBeUpdated : rowToBeUpdated.items())
                     {
-                        if (std::find(ignoredColumns.begin(), ignoredColumns.end(),
-                                      fieldToBeUpdated.key()) == ignoredColumns.end())
+                        // "version"/"sync" are DB-managed bookkeeping fields normally always present
+                        // in oldData/updatedData regardless of whether any real column changed, so
+                        // they must be excluded here too or the ignore list can never suppress a diff.
+                        // But if the caller's own data explicitly set one of them (e.g. the
+                        // syscollector set_version command rewriting only "version"), that's a real,
+                        // intentional change and must still count.
+                        const bool isBookkeepingOnly
+                        {
+                            (fieldToBeUpdated.key() == "version" || fieldToBeUpdated.key() == "sync")
+                            && data.find(fieldToBeUpdated.key()) == data.end()
+                        };
+
+                        if (!isBookkeepingOnly
+                                && std::find(ignoredColumns.begin(), ignoredColumns.end(),
+                                             fieldToBeUpdated.key()) == ignoredColumns.end())
                         {
                             if (std::find(primaryKeyList.begin(), primaryKeyList.end(),
                                           fieldToBeUpdated.key()) == primaryKeyList.end())
@@ -1637,6 +1773,23 @@ std::string SQLiteDBEngine::buildUpdatePartialDataSqlQuery(const std::string& ta
             }
         }
 
+        // Auto-increment version if table has version column and actual data changed
+        // Don't increment if only status field is being updated (status-only updates during scans)
+        const auto& tableFields = m_tableFields[table];
+        const bool hasVersion = std::any_of(tableFields.begin(), tableFields.end(),
+                                            [](const auto & field)
+        {
+            return std::get<TableHeader::Name>(field) == "version";
+        });
+
+        const bool onlyStatusUpdate = (data.size() == primaryKeyList.size() + 1) &&
+                                      data.find(STATUS_FIELD_NAME) != data.end();
+
+        if (hasVersion && data.find("version") == data.end() && !onlyStatusUpdate)
+        {
+            sql += "version=version+1,";
+        }
+
         sql = sql.substr(0, sql.size() - 1); // Remove the last " , "
         sql.append(" WHERE ");
 
@@ -1695,25 +1848,22 @@ std::string SQLiteDBEngine::buildUpdateDataSqlQuery(const std::string& table,
                                                     const Row& row,
                                                     const std::pair<const std::string, TableField>& field)
 {
+    // Values are bound by updateRows(), never pasted into the SQL text: they come from the
+    // collected data, and a quote in one of them must not be able to change the statement.
     std::string sql{ "UPDATE " };
     sql.append(table);
     sql.append(" SET ");
     sql.append(field.first);
-    sql.append("=");
-    getFieldValueFromTuple(field, sql, true);
-    sql.append(" WHERE ");
+    sql.append("=? WHERE ");
 
     if (0 != primaryKeyList.size())
     {
         for (const auto& value : primaryKeyList)
         {
-            const auto it { row.find("PK_" + value) };
-
-            if (it != row.end())
+            if (row.find("PK_" + value) != row.end())
             {
                 sql.append(value);
-                sql.append("=");
-                getFieldValueFromTuple((*it), sql, true);
+                sql.append("=?");
             }
             else
             {
@@ -1945,7 +2095,32 @@ bool SQLiteDBEngine::updateRows(const std::string& table,
                                             row,
                                             field)
                 };
-                m_sqliteConnection->execute(sql);
+
+                if (sql.empty())
+                {
+                    continue;
+                }
+
+                const auto stmt { getStatement(sql) };
+                int32_t index { 1l };
+
+                bindFieldData(stmt, index, field.second);
+                ++index;
+
+                for (const auto& value : primaryKeyList)
+                {
+                    bindFieldData(stmt, index, row.at("PK_" + value));
+                    ++index;
+                }
+
+                // LCOV_EXCL_START
+                if (SQLITE_ERROR == stmt->step())
+                {
+                    throw dbengine_error{ BIND_FIELDS_DOES_NOT_MATCH };
+                }
+
+                // LCOV_EXCL_STOP
+                stmt->reset();
             }
         }
     }
@@ -1977,45 +2152,6 @@ void SQLiteDBEngine::getFieldValueFromTuple(const Field& value,
     else if (ColumnType::Double == rowType)
     {
         object[value.first] = std::get<ColumnType::Double>(value.second);
-    }
-    else
-    {
-        throw dbengine_error { DATATYPE_NOT_IMPLEMENTED };
-    }
-}
-
-void SQLiteDBEngine::getFieldValueFromTuple(const Field& value,
-                                            std::string& resultValue,
-                                            const bool quotationMarks)
-{
-    const auto rowType { std::get<GenericTupleIndex::GenType>(value.second) };
-
-    if (ColumnType::BigInt == rowType)
-    {
-        resultValue.append(std::to_string(std::get<ColumnType::BigInt>(value.second)));
-    }
-    else if (ColumnType::UnsignedBigInt == rowType)
-    {
-        resultValue.append(std::to_string(std::get<ColumnType::UnsignedBigInt>(value.second)));
-    }
-    else if (ColumnType::Integer == rowType)
-    {
-        resultValue.append(std::to_string(std::get<ColumnType::Integer>(value.second)));
-    }
-    else if (ColumnType::Text == rowType)
-    {
-        if (quotationMarks)
-        {
-            resultValue.append("'" + std::get<ColumnType::Text>(value.second) + "'");
-        }
-        else
-        {
-            resultValue.append(std::get<ColumnType::Text>(value.second));
-        }
-    }
-    else if (ColumnType::Double == rowType)
-    {
-        resultValue.append(std::to_string(std::get<ColumnType::Double>(value.second)));
     }
     else
     {
@@ -2189,5 +2325,34 @@ void SQLiteDBEngine::updateTableRowCounter(const std::string& table, const long 
             it->second.currentRows = 0;
             throw dbengine_error { ERROR_COUNT_MAX_ROWS };
         }
+    }
+}
+
+void SQLiteDBEngine::closeAndDeleteDatabase(const std::string& path)
+{
+    {
+        std::lock_guard<std::mutex> lock(m_stmtMutex);
+
+        // Clear the statement cache
+        m_statementsCache.clear();
+
+        // Commit and release the transaction
+        if (m_transaction)
+        {
+            m_transaction->commit();
+            m_transaction.reset();
+        }
+
+        // Close the SQLite connection
+        if (m_sqliteConnection)
+        {
+            m_sqliteConnection.reset();
+        }
+    }
+
+    // Delete the database file
+    if (!cleanDB(path))
+    {
+        throw dbengine_error {DELETE_OLD_DB_ERROR};
     }
 }

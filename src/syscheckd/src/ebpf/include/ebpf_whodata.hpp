@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,7 +14,9 @@
 #include "dynamic_library_wrapper.h"
 #include <memory>
 
+// Defined in src/ebpf_whodata.cpp
 extern volatile bool event_received;
+volatile bool ebpf_hc_created = false;
 
 class fimebpf
 {
@@ -71,10 +73,11 @@ public:
     free_whodata_event_t m_free_whodata_event = nullptr;
     loggingFunction_t m_loggingFunction = nullptr;
     abspath_t m_abspath = nullptr;
-    unsigned int m_queue_size = 0;
-    fimShutdownProcessOn_t m_fim_shutdown_process_on = nullptr;
+    unsigned int m_queue_size;
+    fimShutdownProcessOn_t m_fim_shutdown_process_on;
 };
 
 int init_libbpf(std::unique_ptr<DynamicLibraryWrapper> sym_load);
+
 
 #endif // EBPF_WHODATA_HPP

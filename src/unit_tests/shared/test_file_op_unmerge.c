@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -19,7 +19,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "../../headers/shared.h"
+#include "shared.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 
 /* Exercise file replacement against a temporary filesystem with selected I/O failures. */

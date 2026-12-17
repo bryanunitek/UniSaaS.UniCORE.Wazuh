@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 7, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -9,9 +8,10 @@
  * Foundation.
  */
 #include "sysInfo.hpp"
+#include <optional>
 #include "cmdHelper.h"
 #include "stringHelper.h"
-#include "filesystemHelper.h"
+#include <filesystem_wrapper.hpp>
 #include "processInfoMac.h"
 #include "osinfo/sysOsParsers.h"
 #include <libproc.h>
@@ -31,6 +31,7 @@
 #include "processesWrapperImplMac.h"
 #include "sqliteWrapperTemp.h"
 #include "packages/modernPackageDataRetriever.hpp"
+#include "timeHelper.h"
 #include "groups_darwin.hpp"
 #include "user_groups_darwin.hpp"
 #include "logged_in_users_darwin.hpp"
@@ -77,33 +78,17 @@ static nlohmann::json getProcessInfo(const ProcessTaskInfo& taskInfo, const pid_
     jsProcessInfo["pid"]        = std::to_string(pid);
     jsProcessInfo["name"]       = resolveProcessName(pid, taskInfo.pbsd.pbi_name);
     jsProcessInfo["state"]      = UNKNOWN_VALUE;
-    jsProcessInfo["ppid"]       = taskInfo.pbsd.pbi_ppid;
+    jsProcessInfo["parent_pid"] = taskInfo.pbsd.pbi_ppid;
+    jsProcessInfo["start"]      = Utils::rawTimestampToISO8601(static_cast<uint32_t>(taskInfo.pbsd.pbi_start_tvsec));
 
-    const auto eUser { getpwuid(taskInfo.pbsd.pbi_uid) };
-
-    if (eUser)
+    char pathBuffer[PROC_PIDPATHINFO_MAXSIZE] = {0};
+    const auto pathLen
     {
-        jsProcessInfo["euser"]  = eUser->pw_name;
-    }
+        proc_pidpath(pid, pathBuffer, sizeof(pathBuffer))
+    };
 
-    const auto rUser { getpwuid(taskInfo.pbsd.pbi_ruid) };
+    jsProcessInfo["command_line"] = pathLen > 0 ? std::string(pathBuffer) : "";
 
-    if (rUser)
-    {
-        jsProcessInfo["ruser"]  = rUser->pw_name;
-    }
-
-    const auto rGroup { getgrgid(taskInfo.pbsd.pbi_rgid) };
-
-    if (rGroup)
-    {
-        jsProcessInfo["rgroup"] = rGroup->gr_name;
-    }
-
-    jsProcessInfo["priority"]   = taskInfo.ptinfo.pti_priority;
-    jsProcessInfo["nice"]       = taskInfo.pbsd.pbi_nice;
-    jsProcessInfo["vm_size"]    = taskInfo.ptinfo.pti_virtual_size / KByte;
-    jsProcessInfo["start_time"] = taskInfo.pbsd.pbi_start_tvsec;
     return jsProcessInfo;
 }
 
@@ -116,9 +101,11 @@ nlohmann::json SysInfo::getHardware() const
 
 static void getPackagesFromPath(const std::string& pkgDirectory, const int pkgType, std::function<void(nlohmann::json&)> callback)
 {
+    const file_system::FileSystemWrapper fs;
+
     if (MACPORTS == pkgType)
     {
-        if (Utils::existsRegular(pkgDirectory + "/" + MACPORTS_DB_NAME))
+        if (fs.is_regular_file(pkgDirectory + "/" + MACPORTS_DB_NAME))
         {
             try
             {
@@ -159,7 +146,7 @@ static void getPackagesFromPath(const std::string& pkgDirectory, const int pkgTy
     }
     else
     {
-        const auto packages { Utils::enumerateDir(pkgDirectory) };
+        const auto packages { fs.list_directory(pkgDirectory) };
 
         for (const auto& package : packages)
         {
@@ -169,7 +156,7 @@ static void getPackagesFromPath(const std::string& pkgDirectory, const int pkgTy
                 try
                 {
                     nlohmann::json jsPackage;
-                    FactoryPackageFamilyCreator<OSPlatformType::BSDBASED>::create(std::make_pair(PackageContext{pkgDirectory, package, ""}, pkgType))->buildPackageData(jsPackage);
+                    FactoryPackageFamilyCreator<OSPlatformType::BSDBASED>::create(std::make_pair(PackageContext{pkgDirectory, package.filename().string(), ""}, pkgType))->buildPackageData(jsPackage);
 
                     if (!jsPackage.at("name").get_ref<const std::string&>().empty())
                     {
@@ -184,18 +171,21 @@ static void getPackagesFromPath(const std::string& pkgDirectory, const int pkgTy
             }
             else if (BREW == pkgType)
             {
-                if (!Utils::startsWith(package, "."))
-                {
-                    const auto packageVersions { Utils::enumerateDir(pkgDirectory + "/" + package) };
+                if (fs.is_directory(package) && !Utils::startsWith(package.filename().string(), "."))
 
-                    for (const auto& version : packageVersions)
+                {
+                    const auto packageVersions { fs.list_directory(package) };
+
+                    for (const auto& versionPath : packageVersions)
                     {
+                        const std::string version = versionPath.filename().string();
+
                         if (!Utils::startsWith(version, "."))
                         {
                             try
                             {
                                 nlohmann::json jsPackage;
-                                FactoryPackageFamilyCreator<OSPlatformType::BSDBASED>::create(std::make_pair(PackageContext{pkgDirectory, package, version}, pkgType))->buildPackageData(jsPackage);
+                                FactoryPackageFamilyCreator<OSPlatformType::BSDBASED>::create(std::make_pair(PackageContext{pkgDirectory, package.filename().string(), version}, pkgType))->buildPackageData(jsPackage);
 
                                 if (!jsPackage.at("name").get_ref<const std::string&>().empty())
                                 {
@@ -294,17 +284,20 @@ nlohmann::json SysInfo::getOsInfo() const
 
     if (uname(&uts) >= 0)
     {
-        ret["sysname"] = uts.sysname;
+        ret["os_kernel_name"] = uts.sysname;
         ret["hostname"] = uts.nodename;
-        ret["version"] = uts.version;
+        ret["os_kernel_version"] = uts.version;
         ret["architecture"] = uts.machine;
-        ret["release"] = uts.release;
+        ret["os_kernel_release"] = uts.release;
     }
 
     if (isRunningOnRosetta())
     {
         ret["architecture"] = MAC_ROSETTA_DEFAULT_ARCH;
     }
+
+    // ECS-compliant os.type field (values: linux, macos, unix, windows)
+    ret["os_type"] = "macos";
 
     return ret;
 }
@@ -410,11 +403,13 @@ void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)> callback) co
 
 void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
 {
+    const file_system::FileSystemWrapper fs;
+
     for (const auto& packageDirectory : s_mapPackagesDirectories)
     {
         const auto pkgDirectory { packageDirectory.first };
 
-        if (Utils::existsDir(pkgDirectory))
+        if (fs.is_directory(pkgDirectory))
         {
             getPackagesFromPath(pkgDirectory, packageDirectory.second, callback);
         }
@@ -442,7 +437,7 @@ void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
         {"PYPI", pypyMacOSPaths},
         {"NPM", UNIX_NPM_DEFAULT_BASE_DIRS}
     };
-    ModernFactoryPackagesCreator<HAS_STDFILESYSTEM>::getPackages(searchPaths, callback);
+    ModernFactoryPackagesCreator::getPackages(searchPaths, callback);
 }
 
 nlohmann::json SysInfo::getHotfixes() const
@@ -464,7 +459,10 @@ nlohmann::json SysInfo::getGroups() const
 
     for (auto& group : collectedGroups)
     {
-        allGids.insert(static_cast<gid_t>(group["gid"].get<int>()));
+        if (group.contains("gid"))
+        {
+            allGids.insert(static_cast<gid_t>(group["gid"].get<int>()));
+        }
     }
 
     // Single call to getUserNamesByGid with all GIDs
@@ -474,19 +472,34 @@ nlohmann::json SysInfo::getGroups() const
     for (auto& group : collectedGroups)
     {
         nlohmann::json groupItem {};
-        gid_t currentGid = static_cast<gid_t>(group["gid"].get<int>());
+        const bool hasGid { group.contains("gid") };
 
-        groupItem["group_id"] = group["gid"];
+        // A group resolvable only via OpenDirectory (see GroupsProvider::collect()) carries no
+        // real GID. group_id/group_id_signed are BIGINT columns downstream (dbsync's
+        // bindJsonData): a JSON null there still binds the literal integer 0, colliding with the
+        // real gid-0 group ("wheel"). Omitting the keys entirely is the only representation that
+        // reaches a genuine SQL NULL (buildInsertDataSqlQuery skips columns absent from the
+        // source JSON), so the fields are only set here when a real GID is known.
+        if (hasGid)
+        {
+            groupItem["group_id"] = group["gid"];
+            groupItem["group_id_signed"] = group["gid_signed"];
+        }
+
         groupItem["group_name"] = (group.contains("groupname") && !group["groupname"].get<std::string>().empty()) ? group["groupname"] : UNKNOWN_VALUE;
-        groupItem["group_description"] = group["comment"];
-        groupItem["group_id_signed"] = group["gid_signed"];
-        groupItem["group_uuid"] = UNKNOWN_VALUE;
+        groupItem["group_description"] = (group.contains("comment") && !group["comment"].get<std::string>().empty()) ? group["comment"] : UNKNOWN_VALUE;
+        groupItem["group_uuid"] = (group.contains("uuid") && !group["uuid"].get<std::string>().empty()) ? group["uuid"] : UNKNOWN_VALUE;
         groupItem["group_is_hidden"] = group["is_hidden"];
 
-        // Obtain the users for this specific GID
-        auto gidStr = std::to_string(currentGid);
-        nlohmann::json collectedUsersGroups = allUsersGroups.contains(gidStr) ?
-                                              allUsersGroups[gidStr] : nlohmann::json::array();
+        // Obtain the users for this specific GID, when one is known
+        nlohmann::json collectedUsersGroups = nlohmann::json::array();
+
+        if (hasGid)
+        {
+            auto gidStr = std::to_string(static_cast<gid_t>(group["gid"].get<int>()));
+            collectedUsersGroups = allUsersGroups.contains(gidStr) ?
+                                   allUsersGroups[gidStr] : nlohmann::json::array();
+        }
 
         if (collectedUsersGroups.empty())
         {
@@ -500,7 +513,7 @@ nlohmann::json SysInfo::getGroups() const
             {
                 if (!usersConcatenated.empty())
                 {
-                    usersConcatenated += secondaryArraySeparator;
+                    usersConcatenated += arraySeparator;
                 }
 
                 usersConcatenated += user.get<std::string>();
@@ -552,9 +565,6 @@ nlohmann::json SysInfo::getUsers() const
         std::set<uid_t> uid {static_cast<uid_t>(user["uid"].get<int>())};
         auto collectedUsersGroups = userGroupsProvider.getGroupNamesByUid(uid);
 
-        // The sudoers lookup needs the group names one by one, not concatenated.
-        std::set<std::string> userGroupNames;
-
         if (collectedUsersGroups.empty())
         {
             userItem["user_groups"] = UNKNOWN_VALUE;
@@ -567,23 +577,25 @@ nlohmann::json SysInfo::getUsers() const
             {
                 if (!accumGroups.empty())
                 {
-                    accumGroups += secondaryArraySeparator;
+                    accumGroups += arraySeparator;
                 }
 
                 const auto groupName = group.get<std::string>();
                 accumGroups += groupName;
-                userGroupNames.insert(groupName);
             }
 
             userItem["user_groups"] = accumGroups;
         }
 
         // Macos
-        userItem["user_password_last_change"] = user["password_last_set_time"];
+        auto passwordLastChange = user["password_last_set_time"].get<int64_t>();
+        auto creationTime = user["creation_time"].get<double>();
+        auto failedLoginTimestamp = user["failed_login_timestamp"].get<double>();
+        userItem["user_password_last_change"] = passwordLastChange > 0 ? passwordLastChange : 0;
         userItem["user_is_hidden"] = user["is_hidden"];
-        userItem["user_created"] = user["creation_time"];
+        userItem["user_created"] = creationTime > 0 ? Utils::rawTimestampToISO8601(creationTime) : UNKNOWN_VALUE;
         userItem["user_auth_failed_count"] = user["failed_login_count"];
-        userItem["user_auth_failed_timestamp"] = user["failed_login_timestamp"];
+        userItem["user_auth_failed_timestamp"] = failedLoginTimestamp > 0 ? Utils::rawTimestampToISO8601(failedLoginTimestamp) : UNKNOWN_VALUE;
         // Macos or windows
         userItem["user_uuid"] = user["uuid"];
 
@@ -612,7 +624,7 @@ nlohmann::json SysInfo::getUsers() const
                 if (newDate > lastLogin)
                 {
                     lastLogin = newDate;
-                    userItem["user_last_login"] = newDate;
+                    userItem["user_last_login"] = Utils::rawTimestampToISO8601(static_cast<uint32_t>(newDate));
                     userItem["login_tty"] = item["tty"].get<std::string>();
                     userItem["login_type"] = item["type"].get<std::string>();
                     userItem["process_pid"] = item["pid"].get<int32_t>();
@@ -624,7 +636,7 @@ nlohmann::json SysInfo::getUsers() const
                 {
                     userItem["host_ip"] = userItem["host_ip"].get<std::string>() == UNKNOWN_VALUE
                                           ? hostStr
-                                          : (userItem["host_ip"].get<std::string>() + primaryArraySeparator + hostStr);
+                                          : (userItem["host_ip"].get<std::string>() + arraySeparator + hostStr);
                 }
             }
         }
@@ -635,18 +647,30 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
             userItem["process_pid"] = 0;
-            userItem["user_last_login"] = 0;
+            userItem["user_last_login"] = UNKNOWN_VALUE;
         }
 
         userItem["user_password_hash_algorithm"] = user["password_hash_algorithm"];
         userItem["user_password_status"] = user["password_status"];
         // macOS has no shadow file. The only aging policy it can hold is a pwpolicy/MDM-imposed
-        // change interval, which is where expiration_date and max_days_between_changes come from
-        // when present. macOS has no equivalent of a minimum password age or of a warning period
-        // before expiration, so those two stay not collected rather than a guessed zero.
-        userItem["user_password_expiration_date"] = user.contains("password_expiration_date")
-                                                    ? user["password_expiration_date"]
-                                                    : nlohmann::json(NOT_COLLECTED_VALUE);
+        // change interval, which is where the expiration date and max_days_between_changes come
+        // from when present. macOS has no equivalent of a minimum password age or of a warning
+        // period before expiration, so those two stay not collected rather than a guessed zero.
+        // The provider reports the expiration as a UNIX timestamp, and -1 when its arithmetic
+        // would overflow; this schema stores the date as text.
+        userItem["user_password_expiration_date"] = UNKNOWN_VALUE;
+
+        if (user.contains("password_expiration_date"))
+        {
+            const auto expirationTimestamp{user["password_expiration_date"].get<int64_t>()};
+
+            if (expirationTimestamp > 0)
+            {
+                userItem["user_password_expiration_date"] =
+                    Utils::rawTimestampToISO8601(static_cast<uint32_t>(expirationTimestamp));
+            }
+        }
+
         userItem["user_password_inactive_days"] = NOT_COLLECTED_VALUE;
         userItem["user_password_max_days_between_changes"] = user.contains("password_max_days_between_changes")
                                                              ? user["password_max_days_between_changes"]
@@ -656,7 +680,11 @@ nlohmann::json SysInfo::getUsers() const
 
         userItem["user_roles"] = UNKNOWN_VALUE;
 
-        if (SudoersProvider::isUserSudoer(collectedSudoers, username, userGroupNames, sudoersUserAliases))
+        // sudo matches a %group rule against the effective groups, nested ones included, while the
+        // groups reported for the account leave out the local groups it reaches only through nesting.
+        const auto sudoGroupNames = userGroupsProvider.getEffectiveGroupNamesByUid(*uid.begin());
+
+        if (SudoersProvider::isUserSudoer(collectedSudoers, username, sudoGroupNames, sudoersUserAliases))
         {
             //TODO: user_roles_sudo_sudo_rule_details has more detailed information.
             userItem["user_roles"] = "sudo";
@@ -672,7 +700,7 @@ nlohmann::json SysInfo::getServices() const
 {
     nlohmann::json result = nlohmann::json::array();
 
-    LaunchdProvider servicesProvider;
+    LaunchdProvider servicesProvider{nullptr};
     auto collectedServices = servicesProvider.collect();
 
     for (auto& svc : collectedServices)
@@ -698,6 +726,30 @@ nlohmann::json SysInfo::getServices() const
             return 0;
         };
 
+        auto field = [&svc](const std::string & fieldName)
+        {
+            return svc.value(fieldName, std::string{});
+        };
+
+        // The provider renders plist booleans as the words "true"/"false", and as "0"/"1" when the
+        // plist spells them as numbers. std::stoi parses neither vocabulary, so boolean-backed
+        // fields go through this one normalization. An unrecognised spelling has no boolean
+        // meaning, which includes LAUNCHD_UNEVALUATED_VALUE.
+        auto launchdBool = [](const std::string & value) -> std::optional<bool>
+        {
+            if (value == "true" || value == "1")
+            {
+                return true;
+            }
+
+            if (value == "false" || value == "0")
+            {
+                return false;
+            }
+
+            return std::nullopt;
+        };
+
         // ECS mapping based on the provided table
         serviceItem["service_id"]           = (svc.contains("label") && !svc["label"].get<std::string>().empty()) ? svc["label"] : UNKNOWN_VALUE;
         serviceItem["service_name"]         = svc.value("name",         UNKNOWN_VALUE);
@@ -706,22 +758,19 @@ nlohmann::json SysInfo::getServices() const
         serviceItem["service_state"]        = UNKNOWN_VALUE;
         serviceItem["service_sub_state"]    = UNKNOWN_VALUE;
 
-        if (svc.contains("disabled"))
-        {
-            auto disabledValue = svc["disabled"].get<std::string>();
+        // An unset Disabled key means enabled, which is the launchd default. Anything the
+        // normalization above cannot read as a boolean, such as a feature flag conditional, is a
+        // form we cannot evaluate and must not report either way.
+        const auto disabledValue = field("disabled");
+        const auto disabled = launchdBool(disabledValue);
 
-            if (disabledValue == "0")
-            {
-                serviceItem["service_enabled"] = "1";
-            }
-            else if (disabledValue == "1")
-            {
-                serviceItem["service_enabled"] = "0";
-            }
-            else
-            {
-                serviceItem["service_enabled"] = UNKNOWN_VALUE;
-            }
+        if (disabled.has_value())
+        {
+            serviceItem["service_enabled"] = disabled.value() ? "0" : "1";
+        }
+        else if (disabledValue.empty())
+        {
+            serviceItem["service_enabled"] = "1";
         }
         else
         {
@@ -731,10 +780,10 @@ nlohmann::json SysInfo::getServices() const
         serviceItem["service_start_type"]                    = svc.value("run_at_load",         UNKNOWN_VALUE);
         serviceItem["service_restart"]                       = svc.value("keep_alive",          UNKNOWN_VALUE);
         serviceItem["service_frequency"]                     = stringToInt("start_interval");
-        serviceItem["service_starts_on_mount"]               = stringToInt("start_on_mount");
+        serviceItem["service_starts_on_mount"]               = launchdBool(field("start_on_mount")).value_or(false) ? 1 : 0;
         serviceItem["service_starts_on_path_modified"]       = svc.value("watch_paths",         UNKNOWN_VALUE);
         serviceItem["service_starts_on_not_empty_directory"] = svc.value("queue_directories",   UNKNOWN_VALUE);
-        serviceItem["service_inetd_compatibility"]           = stringToInt("inetd_compatibility");
+        serviceItem["service_inetd_compatibility"]           = launchdBool(field("inetd_compatibility")).value_or(false) ? 1 : 0;
         serviceItem["process_pid"]                           = 0;
         serviceItem["process_executable"]                    = svc.value("program",             UNKNOWN_VALUE);
         serviceItem["process_args"]                          = svc.value("program_arguments",   UNKNOWN_VALUE);
@@ -797,7 +846,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
             extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
             extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
             extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+            extensionItem["package_version_"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
             extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
             extensionItem["package_vendor"]            = ext.value("author",              UNKNOWN_VALUE);
             extensionItem["package_build_version"]     = UNKNOWN_VALUE;
@@ -838,7 +887,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
             extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
             extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
             extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+            extensionItem["package_version_"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
             extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
             extensionItem["package_vendor"]            = ext.value("copyright",           UNKNOWN_VALUE);
             extensionItem["package_build_version"]     = ext.value("bundle_version",      UNKNOWN_VALUE);
@@ -879,7 +928,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
             extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
             extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
             extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+            extensionItem["package_version_"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
             extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
             extensionItem["package_vendor"]            = ext.value("creator",             UNKNOWN_VALUE);
             extensionItem["package_build_version"]     = UNKNOWN_VALUE;

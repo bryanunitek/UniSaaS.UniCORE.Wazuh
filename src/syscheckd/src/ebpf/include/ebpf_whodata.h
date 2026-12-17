@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -36,6 +36,13 @@ void fimebpf_initialize(bool (*fim_conf)(const char *),
                         char *(*abspathFn)(const char *, char *, size_t),
                         bool (*fimShutdownProcessOn)(),
                         unsigned int syscheckQueueSize);
+
+/**
+ * @brief Sets the directories the BPF programs report events for. Has no effect before the healthcheck loads them.
+ *
+ * @param paths NULL-terminated array of directory paths (may be NULL).
+ */
+void fimebpf_set_monitored_dirs(char **paths);
 
 /**
  * @brief eBPF whodata healthcheck

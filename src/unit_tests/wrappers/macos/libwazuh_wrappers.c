@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,7 +12,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 #include "../common.h"
-#include "headers/defs.h"
+#include "defs.h"
 
 void wrap_mterror(const char *tag, const char *msg, ...) {
     char formatted_msg[OS_MAXSTR];

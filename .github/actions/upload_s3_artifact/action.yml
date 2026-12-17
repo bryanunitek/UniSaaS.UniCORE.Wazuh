@@ -8,8 +8,8 @@ description: >
   AWS credentials are configured by the action itself via OIDC, so the calling
   job only needs `permissions: id-token: write`. Pass the region via the
   `aws_region` input (set it to the CI_AWS_REGION secret at the call site).
-  Requires `7z` and the AWS CLI on the runner (present on the CodeBuild and
-  GitHub-hosted windows-2025 images used by these workflows).
+  Requires an archiver (`7z`, `zip`, or python3 as a fallback) and the AWS CLI
+  on the runner; all runner images used by these workflows provide them.
 
 inputs:
   name:
@@ -30,6 +30,13 @@ inputs:
     description: "Fallback AWS region, used only when the AWS_REGION environment variable is not set."
     required: false
     default: "us-east-1"
+  if_no_files_found:
+    description: >
+      What to do when `path` matches nothing (or name/path is empty): "warn" (default) prints a
+      warning and succeeds, "error" fails the step. Use "error" for an artifact a later job downloads,
+      so the producer fails instead of the consumer.
+    required: false
+    default: "warn"
 
 runs:
   using: "composite"
@@ -38,6 +45,10 @@ runs:
       if: ${{ inputs.name == '' || inputs.path == '' }}
       shell: bash
       run: |
+        if [ "${{ inputs.if_no_files_found }}" = "error" ]; then
+          echo "::error::S3 artifact upload has an empty name or path."
+          exit 1
+        fi
         echo "::warning::Skipping S3 artifact upload because name or path is empty."
 
     - name: "Resolve S3 key for ${{ inputs.name }}"
@@ -74,6 +85,7 @@ runs:
         ARTIFACT_NAME: ${{ inputs.name }}
         ARTIFACT_PATH: ${{ inputs.path }}
         S3_URI: ${{ steps.key.outputs.s3_uri }}
+        IF_NO_FILES_FOUND: ${{ inputs.if_no_files_found }}
       run: |
         set -euo pipefail
         shopt -s nullglob globstar 2>/dev/null || true
@@ -105,20 +117,29 @@ runs:
         if [ -d "$p" ]; then
           ( cd "$p" && mkzip . )
         elif [ -f "$p" ]; then
-          mkzip "$p"
+          ( cd "$(dirname "$p")" && mkzip "$(basename "$p")" )
         else
-          # Wildcard: stage the matching files into a tree (preserving relative
-          # paths) and archive that, so 7-Zip does not flatten them to basenames
-          # (which collides when several dirs contain the same filename).
+          # Wildcard / multi-path: stage each matched file by basename and each
+          # matched directory by its own name, then archive the stage. This
+          # mirrors actions/upload-artifact (which stores paths relative to their
+          # common ancestor), so a consumer extracts them straight into its target
+          # directory instead of a rebuilt src/build/... subtree.
           stage="$(mktemp -d)"
           found=0
           for m in $p; do
             if [ -f "$m" ]; then
-              mkdir -p "${stage}/$(dirname "$m")"
-              cp "$m" "${stage}/${m}"
+              cp "$m" "${stage}/$(basename "$m")"
+              found=1
+            elif [ -d "$m" ]; then
+              mkdir -p "${stage}/$(basename "$m")"
+              cp -R "$m"/. "${stage}/$(basename "$m")/"
               found=1
             fi
           done
+          if [ "$found" -eq 0 ] && [ "$IF_NO_FILES_FOUND" = "error" ]; then
+            echo "::error::No files found for path '${p}'; artifact '${ARTIFACT_NAME}' was not uploaded."
+            exit 1
+          fi
           if [ "$found" -eq 0 ]; then
             echo "::warning::No files found for path '${p}'; skipping upload of artifact '${ARTIFACT_NAME}'."
             exit 0
@@ -135,6 +156,7 @@ runs:
         ARTIFACT_NAME: ${{ inputs.name }}
         ARTIFACT_PATH: ${{ inputs.path }}
         S3_URI: ${{ steps.key.outputs.s3_uri }}
+        IF_NO_FILES_FOUND: ${{ inputs.if_no_files_found }}
       run: |
         $ErrorActionPreference = "Stop"
         $tmp = Join-Path $env:RUNNER_TEMP ([System.Guid]::NewGuid().ToString())
@@ -149,13 +171,19 @@ runs:
           else { Compress-Archive -Path (Join-Path $p '*') -DestinationPath $zip -Force }
         }
         elseif (Test-Path -PathType Leaf -LiteralPath $p) {
-          if ($have7z) { 7z a -tzip -y $zip $p | Out-Null }
+          # Archive by basename (cd into the file's dir) so the consumer extracts
+          # it straight into the destination instead of a rebuilt src/win32/... path.
+          if ($have7z) { Push-Location (Split-Path -Parent $p); 7z a -tzip -y $zip (Split-Path -Leaf $p) | Out-Null; Pop-Location }
           else { Compress-Archive -Path $p -DestinationPath $zip -Force }
         }
         else {
           # Treat as a wildcard
           if ($have7z) { 7z a -tzip -y $zip $p | Out-Null }
           else { Compress-Archive -Path $p -DestinationPath $zip -Force -ErrorAction SilentlyContinue }
+          if (-not (Test-Path -LiteralPath $zip) -and $env:IF_NO_FILES_FOUND -eq "error") {
+            Write-Host "::error::No files found for path '$p'; artifact '$env:ARTIFACT_NAME' was not uploaded."
+            exit 1
+          }
           if (-not (Test-Path -LiteralPath $zip)) {
             Write-Warning "No files found for path '$p'; skipping upload of artifact '$env:ARTIFACT_NAME'."
             exit 0

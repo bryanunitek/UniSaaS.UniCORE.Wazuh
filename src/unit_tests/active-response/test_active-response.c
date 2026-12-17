@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,8 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../headers/shared.h"
-#include "../../active-response/active_responses.h"
+#include "shared.h"
+#include "active_responses.h"
 
 #include "../wrappers/common.h"
 
@@ -112,6 +112,58 @@ void test_get_ip_version_success_invalid_ip(void **state) {
     assert_int_equal(ret, -1);    //OS_INVALID
 }
 
+// validate_srcip: strict numeric-IP whitelist
+
+void test_validate_srcip_ipv4(void **state) {
+    (void)state;
+    assert_int_equal(validate_srcip("192.168.1.100"), 4);
+    assert_int_equal(validate_srcip("10.0.0.1"), 4);
+}
+
+void test_validate_srcip_ipv6(void **state) {
+    (void)state;
+    assert_int_equal(validate_srcip("2001:db8::1"), 6);
+    assert_int_equal(validate_srcip("::1"), 6);
+    assert_int_equal(validate_srcip("fe80::a1b2:c3d4"), 6);
+}
+
+void test_validate_srcip_ipv4_mapped_ipv6(void **state) {
+    (void)state;
+    // IPv4-mapped IPv6 contains both ':' and '.', classified as IPv6
+    assert_int_equal(validate_srcip("::ffff:1.2.3.4"), 6);
+}
+
+void test_validate_srcip_null_and_empty(void **state) {
+    (void)state;
+    assert_int_equal(validate_srcip(NULL), OS_INVALID);
+    assert_int_equal(validate_srcip(""), OS_INVALID);
+    assert_int_equal(validate_srcip("a"), OS_INVALID);    // shorter than minimum length
+}
+
+void test_validate_srcip_rejects_cidr(void **state) {
+    (void)state;
+    // A '/' would let a CIDR prefix (or extra path) reach the command line
+    assert_int_equal(validate_srcip("192.168.1.100/32"), OS_INVALID);
+    assert_int_equal(validate_srcip("2001:db8::1/128"), OS_INVALID);
+}
+
+void test_validate_srcip_rejects_argument_injection(void **state) {
+    (void)state;
+    // wpopenv does not quote arguments on Windows; whitespace/metacharacters must be rejected
+    // so a crafted source.ip cannot inject extra tokens into the netsh/route command line.
+    assert_int_equal(validate_srcip("1.2.3.4 action=allow"), OS_INVALID);
+    assert_int_equal(validate_srcip("1.2.3.4 enable=no"), OS_INVALID);
+    assert_int_equal(validate_srcip("::1 remoteip=any"), OS_INVALID);
+    assert_int_equal(validate_srcip("1.2.3.4&calc"), OS_INVALID);
+    assert_int_equal(validate_srcip("1.2.3.4;rm"), OS_INVALID);
+    assert_int_equal(validate_srcip("1.2.3.4\""), OS_INVALID);
+}
+
+void test_validate_srcip_rejects_hostname(void **state) {
+    (void)state;
+    assert_int_equal(validate_srcip("google.com"), OS_INVALID);
+}
+
 // Tests for is_valid_username
 
 void test_is_valid_username_valid_simple(void **state) {
@@ -122,7 +174,7 @@ void test_is_valid_username_valid_simple(void **state) {
 void test_is_valid_username_valid_with_numbers(void **state) {
     (void) state;
     assert_int_equal(is_valid_username("user123"), 1);
-    assert_int_equal(is_valid_username("1testuser"), 1);  // Now valid
+    assert_int_equal(is_valid_username("1testuser"), 1);
 }
 
 void test_is_valid_username_valid_with_underscore(void **state) {
@@ -139,18 +191,18 @@ void test_is_valid_username_valid_with_hyphen(void **state) {
 void test_is_valid_username_valid_with_dollar(void **state) {
     (void) state;
     assert_int_equal(is_valid_username("machine$"), 1);
-    assert_int_equal(is_valid_username("test$user"), 1);  // Now valid
+    assert_int_equal(is_valid_username("test$user"), 1);
 }
 
 void test_is_valid_username_valid_uppercase(void **state) {
     (void) state;
-    assert_int_equal(is_valid_username("TestUser"), 1);  // Now valid
-    assert_int_equal(is_valid_username("TESTUSER"), 1);  // Now valid
+    assert_int_equal(is_valid_username("TestUser"), 1);
+    assert_int_equal(is_valid_username("TESTUSER"), 1);
 }
 
 void test_is_valid_username_valid_with_dot(void **state) {
     (void) state;
-    assert_int_equal(is_valid_username("test.user"), 1);  // Now valid
+    assert_int_equal(is_valid_username("test.user"), 1);
 }
 
 void test_is_valid_username_invalid_root(void **state) {
@@ -185,12 +237,12 @@ void test_is_valid_username_invalid_starts_with_tilde(void **state) {
 
 void test_is_valid_username_invalid_with_colon(void **state) {
     (void) state;
-    assert_int_equal(is_valid_username("test:user"), 0);  // Field separator
+    assert_int_equal(is_valid_username("test:user"), 0);
 }
 
 void test_is_valid_username_invalid_with_comma(void **state) {
     (void) state;
-    assert_int_equal(is_valid_username("test,user"), 0);  // GECOS separator
+    assert_int_equal(is_valid_username("test,user"), 0);
 }
 
 void test_is_valid_username_invalid_with_whitespace(void **state) {
@@ -280,7 +332,7 @@ void test_is_valid_username_invalid_non_ascii(void **state) {
 
 void test_get_username_from_json_accepts_valid(void **state) {
     (void) state;
-    cJSON *input = cJSON_Parse("{\"parameters\":{\"alert\":{\"data\":{\"dstuser\":\"alice\"}}}}");
+    cJSON *input = cJSON_Parse("{\"user\":{\"name\":\"alice\"}}");
     assert_non_null(input);
     const char *username = get_username_from_json(input);
     assert_non_null(username);
@@ -290,7 +342,7 @@ void test_get_username_from_json_accepts_valid(void **state) {
 
 void test_get_username_from_json_rejects_invalid(void **state) {
     (void) state;
-    cJSON *input = cJSON_Parse("{\"parameters\":{\"alert\":{\"data\":{\"dstuser\":\"--help\"}}}}");
+    cJSON *input = cJSON_Parse("{\"user\":{\"name\":\"--help\"}}");
     assert_non_null(input);
     assert_null(get_username_from_json(input));
     cJSON_Delete(input);
@@ -298,7 +350,7 @@ void test_get_username_from_json_rejects_invalid(void **state) {
 
 void test_get_username_from_json_accepts_consecutive_dots(void **state) {
     (void) state;
-    cJSON *input = cJSON_Parse("{\"parameters\":{\"alert\":{\"data\":{\"dstuser\":\"john..doe\"}}}}");
+    cJSON *input = cJSON_Parse("{\"user\":{\"name\":\"john..doe\"}}");
     assert_non_null(input);
     const char *username = get_username_from_json(input);
     assert_non_null(username);
@@ -308,7 +360,7 @@ void test_get_username_from_json_accepts_consecutive_dots(void **state) {
 
 void test_get_username_from_json_rejects_root(void **state) {
     (void) state;
-    cJSON *input = cJSON_Parse("{\"parameters\":{\"alert\":{\"data\":{\"dstuser\":\"root\"}}}}");
+    cJSON *input = cJSON_Parse("{\"user\":{\"name\":\"root\"}}");
     assert_non_null(input);
     assert_null(get_username_from_json(input));
     cJSON_Delete(input);
@@ -391,6 +443,84 @@ void test_write_debug_file_hard_link_not_followed(void **state) {
     assert_int_equal(ar_log_size("other"), 14);
 }
 
+// Tests for execute_command_with_retry
+static char *test_command[] = { "/usr/sbin/iptables", "-I", "INPUT", "-s", "10.0.0.1", "-j", "DROP", NULL };
+static wfd_t test_wfd[AR_COMMAND_ATTEMPTS];
+
+// Queue one attempt: the command starts, prints output and ends with status
+static void expect_attempt(int i, const char *output, int status) {
+    test_wfd[i].file_out = tmpfile();
+    assert_non_null(test_wfd[i].file_out);
+    fputs(output, test_wfd[i].file_out);
+    rewind(test_wfd[i].file_out);
+    will_return(__wrap_wpopenv, &test_wfd[i]);
+    will_return(__wrap_wpclose, status);
+}
+
+static void close_attempts(int count) {
+    for (int i = 0; i < count; i++) {
+        // The output is drained before waiting for the command
+        assert_int_equal(fgetc(test_wfd[i].file_out), EOF);
+        fclose(test_wfd[i].file_out);
+    }
+}
+
+void test_execute_command_with_retry_success(void **state) {
+    expect_attempt(0, "output\n", 0);
+
+    assert_int_equal(execute_command_with_retry("ar-name", test_command[0], test_command), OS_SUCCESS);
+
+    close_attempts(1);
+    assert_int_not_equal(access(LOG_FILE_PATH, F_OK), 0);
+}
+
+void test_execute_command_with_retry_succeeds_after_failures(void **state) {
+    will_return(__wrap_wpopenv, NULL);
+    expect_value(__wrap_sleep, seconds, 1);
+    expect_attempt(0, "Another app is currently holding the xtables lock.\n", 4 << 8);
+    expect_value(__wrap_sleep, seconds, 2);
+    expect_attempt(1, "", 0);
+
+    assert_int_equal(execute_command_with_retry("ar-name", test_command[0], test_command), OS_SUCCESS);
+
+    close_attempts(2);
+    assert_int_not_equal(access(LOG_FILE_PATH, F_OK), 0);
+}
+
+void test_execute_command_with_retry_fails_after_all_attempts(void **state) {
+    char line[OS_MAXSTR] = {0};
+
+    for (int i = 0; i < AR_COMMAND_ATTEMPTS - 1; i++) {
+        expect_attempt(i, "Another app is currently holding the xtables lock.\n", 4 << 8);
+        expect_value(__wrap_sleep, seconds, i + 1);
+    }
+    will_return(__wrap_wpopenv, NULL);
+
+    assert_int_equal(execute_command_with_retry("ar-name", test_command[0], test_command), OS_INVALID);
+
+    close_attempts(AR_COMMAND_ATTEMPTS - 1);
+    FILE *fp = fopen(LOG_FILE_PATH, "r");
+    assert_non_null(fp);
+    assert_non_null(fgets(line, sizeof(line), fp));
+    fclose(fp);
+    assert_non_null(strstr(line, "ar-name: Command failed (exit code -1): /usr/sbin/iptables -I INPUT -s 10.0.0.1 -j DROP\n"));
+}
+
+void test_execute_command_with_retry_other_error_not_retried(void **state) {
+    char line[OS_MAXSTR] = {0};
+
+    expect_attempt(0, "iptables: Bad rule (does a matching rule exist in that chain?).\n", 1 << 8);
+
+    assert_int_equal(execute_command_with_retry("ar-name", test_command[0], test_command), OS_INVALID);
+
+    close_attempts(1);
+    FILE *fp = fopen(LOG_FILE_PATH, "r");
+    assert_non_null(fp);
+    assert_non_null(fgets(line, sizeof(line), fp));
+    fclose(fp);
+    assert_non_null(strstr(line, "ar-name: Command failed (exit code 1): /usr/sbin/iptables -I INPUT -s 10.0.0.1 -j DROP\n"));
+}
+
 // Tests for canonicalize_ip
 void test_canonicalize_ip_ipv4_canonical(void **state) {
     (void)state;
@@ -450,11 +580,17 @@ void test_hosts_deny_rule_matches_null(void **state) {
 
 int main(void) {
     const struct CMUnitTest tests[] = {
-        // get_ip_version tests
         cmocka_unit_test_setup_teardown(test_get_ip_version_success_ipv4, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_ip_version_success_ipv6, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_ip_version_no_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_ip_version_success_invalid_ip, test_setup, test_teardown),
+        cmocka_unit_test(test_validate_srcip_ipv4),
+        cmocka_unit_test(test_validate_srcip_ipv6),
+        cmocka_unit_test(test_validate_srcip_ipv4_mapped_ipv6),
+        cmocka_unit_test(test_validate_srcip_null_and_empty),
+        cmocka_unit_test(test_validate_srcip_rejects_cidr),
+        cmocka_unit_test(test_validate_srcip_rejects_argument_injection),
+        cmocka_unit_test(test_validate_srcip_rejects_hostname),
 
         // canonicalize_ip tests
         cmocka_unit_test(test_canonicalize_ip_ipv4_canonical),
@@ -504,6 +640,12 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_write_debug_file_appends, setup_ar_log, teardown_ar_log),
         cmocka_unit_test_setup_teardown(test_write_debug_file_symlink_not_followed, setup_ar_log, teardown_ar_log),
         cmocka_unit_test_setup_teardown(test_write_debug_file_hard_link_not_followed, setup_ar_log, teardown_ar_log),
+
+        // execute_command_with_retry tests
+        cmocka_unit_test_setup_teardown(test_execute_command_with_retry_success, setup_ar_log, teardown_ar_log),
+        cmocka_unit_test_setup_teardown(test_execute_command_with_retry_succeeds_after_failures, setup_ar_log, teardown_ar_log),
+        cmocka_unit_test_setup_teardown(test_execute_command_with_retry_fails_after_all_attempts, setup_ar_log, teardown_ar_log),
+        cmocka_unit_test_setup_teardown(test_execute_command_with_retry_other_error_not_retried, setup_ar_log, teardown_ar_log),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -93,3 +93,132 @@ def test_main_type_ko(args: list[str], error_code: int):
             pytest.raises(SystemExit) as e:
         aws_s3.main(args)
     assert e.value.code == error_code
+
+
+@pytest.mark.parametrize('args', [
+    ['main', '--bucket', 'bucket-name', '--type', 'cloudtrail'],
+    ['main', '--service', 'cloudwatchlogs'],
+    ['main', '--subscriber', 'buckets', '--queue', utils.TEST_SQS_NAME],
+    ['main', '--subscriber', 'security_hub', '--queue', utils.TEST_SQS_NAME],
+])
+def test_main_does_not_load_pyarrow_for_other_integrations(args: list[str]):
+    """Test 'main' does not ask for pyarrow, which only Amazon Security Lake needs."""
+    with patch("sys.argv", args), \
+            patch("configparser.RawConfigParser.has_option", return_value=False), \
+            patch('buckets_s3.cloudtrail.AWSCloudTrailBucket'), \
+            patch('services.cloudwatchlogs.AWSCloudWatchLogs'), \
+            patch('subscribers.sqs_queue.AWSSQSQueue'), \
+            patch('subscribers.s3_log_handler.load_parquet') as mock_load_parquet:
+        aws_s3.main(args)
+    mock_load_parquet.assert_not_called()
+
+
+def test_main_exits_10_for_security_lake_without_pyarrow():
+    """Test 'main' exits with code 10 before reaching AWS when Amazon Security Lake runs without pyarrow."""
+    args = ['main', '--subscriber', 'security_lake', '--iam_role_arn', utils.TEST_IAM_ROLE_ARN,
+            '--external_id', utils.TEST_EXTERNAL_ID, '--queue', utils.TEST_SQS_NAME]
+    with patch("sys.argv", args), \
+            patch('subscribers.s3_log_handler.pq', None), \
+            patch.dict(sys.modules, {'pyarrow': None, 'pyarrow.parquet': None}), \
+            patch('subscribers.sqs_queue.AWSSQSQueue') as mock_queue, \
+            pytest.raises(SystemExit) as e:
+        aws_s3.main(args)
+    assert e.value.code == 10
+    mock_queue.assert_not_called()
+
+
+def test_main_sets_debug_level_when_debug_flag_provided():
+    """main() sets aws_tools.debug_level and logs a debug message when --debug > 0."""
+    args = ['main', '--bucket', 'bucket-name', '--type', 'cloudtrail', '--debug', '2']
+    instance = MagicMock()
+    original_debug_level = aws_tools.debug_level
+    try:
+        with patch("sys.argv", args), \
+                patch("configparser.RawConfigParser.has_option", return_value=False), \
+                patch('buckets_s3.cloudtrail.AWSCloudTrailBucket') as mocked_class, \
+                patch.object(aws_tools, 'debug') as mock_debug:
+            mocked_class.return_value = instance
+            aws_s3.main(args)
+        assert aws_tools.debug_level == 2
+        mock_debug.assert_any_call('+++ Debug mode on - Level: 2', 1)
+    finally:
+        aws_tools.debug_level = original_debug_level
+
+
+def test_main_exits_22_on_invalid_bucket_region():
+    """main() exits with code 22 when a region passes format validation but is not in ALL_REGIONS."""
+    # zz-fake-1 matches the regex in arg_valid_regions but is not in aws_tools.ALL_REGIONS
+    args = ['main', '--bucket', 'bucket-name', '--type', 'cloudtrail', '--regions', 'zz-fake-1']
+    with patch("sys.argv", args), \
+            pytest.raises(SystemExit) as e:
+        aws_s3.main(args)
+    assert e.value.code == 22
+
+
+def test_main_appends_region_from_aws_config_when_no_regions_specified():
+    """main() appends the region from the AWS config profile when no --regions are given."""
+    args = ['main', '--service', 'cloudwatchlogs']
+    instance = MagicMock()
+    with patch("sys.argv", args), \
+            patch("configparser.RawConfigParser.has_option", return_value=True), \
+            patch("configparser.RawConfigParser.get", return_value="us-east-1"), \
+            patch('services.cloudwatchlogs.AWSCloudWatchLogs') as mocked_class:
+        mocked_class.return_value = instance
+        aws_s3.main(args)
+    mocked_class.assert_called_once()
+    assert mocked_class.call_args.kwargs['region'] == 'us-east-1'
+
+
+def test_main_reraises_exception_in_debug_mode():
+    """main() re-raises exceptions inside the except block when debug_level > 0."""
+    args = ['main', '--bucket', 'bucket-name', '--type', 'cloudtrail', '--debug', '1']
+    aws_tools.debug_level = 1
+    instance = MagicMock()
+    instance.check_bucket.side_effect = RuntimeError("forced error")
+    with patch("sys.argv", args), \
+            patch("configparser.RawConfigParser.has_option", return_value=False), \
+            patch('buckets_s3.cloudtrail.AWSCloudTrailBucket') as mocked_class:
+        mocked_class.return_value = instance
+        with pytest.raises(RuntimeError, match="forced error"):
+            aws_s3.main(args)
+    aws_tools.debug_level = 0
+
+
+def test_main_block_success():
+    """__main__ block registers SIGINT handler and exits 0 on success."""
+    import runpy
+    import signal as signal_mod
+    aws_s3_path = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', 'aws_s3.py'))
+    mock_opts = MagicMock(debug='0', logBucket=None, service=None, subscriber=None)
+    with patch('aws_tools.get_script_arguments', return_value=mock_opts), \
+            patch('signal.signal') as mock_signal, \
+            pytest.raises(SystemExit) as e:
+        runpy.run_path(aws_s3_path, run_name='__main__')
+    assert e.value.code == 0
+    mock_signal.assert_called_once_with(signal_mod.SIGINT, aws_tools.handler)
+
+
+def test_main_block_exits_1_on_exception():
+    """__main__ block calls aws_tools.error and exits 1 on unhandled exception."""
+    import runpy
+    aws_s3_path = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', 'aws_s3.py'))
+    with patch('aws_tools.get_script_arguments', side_effect=Exception("boom")), \
+            patch('aws_tools.error') as mock_error, \
+            pytest.raises(SystemExit) as e:
+        runpy.run_path(aws_s3_path, run_name='__main__')
+    assert e.value.code == 1
+    mock_error.assert_called_once_with("Unknown error: boom")
+
+
+def test_main_block_reraises_when_debug_level_gt_0():
+    """__main__ block re-raises the exception when aws_tools.debug_level > 0."""
+    import runpy
+    aws_s3_path = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', 'aws_s3.py'))
+    aws_tools.debug_level = 1
+    try:
+        with patch('aws_tools.get_script_arguments', side_effect=Exception("boom")), \
+                patch('aws_tools.error'), \
+                pytest.raises(Exception, match="boom"):
+            runpy.run_path(aws_s3_path, run_name='__main__')
+    finally:
+        aws_tools.debug_level = 0

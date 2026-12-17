@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -8,17 +8,24 @@
  */
 
 #include "socket_wrappers.h"
+#include "os_net.h"
 #include <stddef.h>
 #include <stdarg.h>
 #include <setjmp.h>
 #include <cmocka.h>
 #include <string.h>
-#include <errno.h>
 #include <stdlib.h>
+#include <errno.h>
 #include "../common.h"
 
 #define BUFFERSIZE 1024
 #define SENDSTRING "Hello World!\n"
+
+/* Opt-in errno for __wrap_send: cmocka's mock() may clobber errno, so a test
+ * that needs send() to fail with a specific errno (e.g. ENOBUFS to exercise the
+ * OS_SendUnix backpressure retry) sets this and the wrapper applies it on every
+ * failing call. Default 0 keeps the historical behaviour (errno untouched). */
+int test_wrap_send_errno = 0;
 
 int __wrap_socket(__attribute__((unused))int __domain, __attribute__((unused))int __type, __attribute__((unused))int __protocol) {
     return mock();
@@ -54,14 +61,12 @@ int __wrap_accept(__attribute__((unused))int __fd, struct sockaddr * __addr, __a
     return mock();
 }
 
-int wrap_send_errno = 0;
-
 ssize_t __wrap_send(__attribute__((unused))int __fd, __attribute__((unused))const void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags) {
-    if (wrap_send_errno) {
-        errno = wrap_send_errno;
+    ssize_t ret = mock();
+    if (ret < 0 && test_wrap_send_errno != 0) {
+        errno = test_wrap_send_errno;
     }
-
-    return mock();
+    return ret;
 }
 
 ssize_t __wrap_sendto(__attribute__((unused)) int __fd, __attribute__((unused)) const void *__buf, __attribute__((unused)) size_t __n, __attribute__((unused)) int __flags,

@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -80,8 +80,12 @@ def test_AbstractServerHandler_connection_made(event_loop):
             abstract_server_handler = AbstractServerHandler(server=server_mock, loop=event_loop,
                                                             fernet_key=fernet_key,
                                                             cluster_items={"test": "server"})
-            with patch.object(asyncio.Transport, "get_extra_info", get_extra_info):
+            with patch.object(asyncio.Transport, "get_extra_info", get_extra_info), \
+                    patch.object(asyncio.Transport, "write") as write_mock:
                 abstract_server_handler.connection_made(transport=transport)
+                # The accepted connection opens with the protocol preamble
+                write_mock.assert_called_once()
+                assert write_mock.call_args[0][0][:5] == c_common.PROTOCOL_MAGIC + b'\x01'
                 assert abstract_server_handler.ip == "peername"
                 assert abstract_server_handler.transport == transport
                 assert abstract_server_handler._counted_connection is True
@@ -102,7 +106,10 @@ def test_AbstractServerHandler_connection_made(event_loop):
         mock_transport.get_extra_info = lambda name: ["1.2.3.4", 9999]
         rejected_handler.connection_made(transport=mock_transport)
         mock_transport.close.assert_called_once()
+        # A rejected connection is not offered a session
+        mock_transport.write.assert_not_called()
         assert rejected_handler._counted_connection is False
+        assert rejected_handler.close_reason_logged is True
         # Count must not have been incremented for the rejected connection.
         assert server_mock2.connection_counts["1.2.3.4"] == MAX_CONNECTIONS_PER_IP
         assert server_mock2.total_connections == 0
@@ -127,6 +134,7 @@ def test_AbstractServerHandler_connection_made_total_limit(event_loop):
 
         transport.close.assert_called_once()
         assert handler._counted_connection is False
+        assert handler.close_reason_logged is True
         # A source IP under its own limit must not be counted when the global limit is reached.
         assert server_mock.connection_counts == {}
         assert server_mock.total_connections == MAX_TOTAL_CONNECTIONS
@@ -159,10 +167,12 @@ def test_AbstractServerHandler_handshake_deadline(event_loop):
                                                         handler._close_on_handshake_deadline)
         assert handler._handshake_deadline is not None
 
-        # A connection with no completed handshake is closed when the deadline expires.
+        # A connection with no completed handshake is closed when the deadline expires, and the reason is logged.
+        assert not handler.close_reason_logged
         handler._close_on_handshake_deadline()
         transport.close.assert_called_once()
         assert handler._handshake_deadline is None
+        assert handler.close_reason_logged
 
         # A connection that completed the handshake is not closed.
         handler.name = "worker1"
@@ -251,7 +261,8 @@ def test_AbstractServerHandler_hello(event_loop):
     abstract_server_handler = AbstractServerHandler(server="Test", loop=event_loop, fernet_key=fernet_key,
                                                     cluster_items={"test": "server"})
     abstract_server_handler.server = ServerMock()
-    abstract_server_handler.tag = "FixBehaviour"
+    abstract_server_handler.tag = "Unidentified"
+    abstract_server_handler.peer_tag = "FixBehaviour"
     abstract_server_handler.broadcast_reader = Mock()
 
     with patch("wazuh.core.cluster.server.context_tag", ContextVar("tag", default="")) as mock_contextvar:
@@ -312,10 +323,20 @@ async def test_AbstractServerHandler_connection_lost(event_loop):
     with patch("logging.getLogger", return_value=logger):
         abstract_server_handler = AbstractServerHandler(server="Test", loop=event_loop, fernet_key=fernet_key,
                                                         cluster_items={"test": "server"})
-        with patch.object(logger, "error") as mock_error_logger:
+        # A peer that closes before the handshake, with no reason logged by this side, is not an error.
+        abstract_server_handler.ip = "1.2.3.4"
+        with patch.object(logger, "error") as mock_error_logger, patch.object(logger, "info") as mock_info_logger:
             abstract_server_handler.connection_lost(exc=None)
-            mock_error_logger.assert_called_once_with("Error during handshake with incoming connection.",
-                                                      exc_info=False)
+            mock_error_logger.assert_not_called()
+            mock_info_logger.assert_called_once_with("Connection from 1.2.3.4 closed before the handshake completed.")
+
+        # When this side already logged why it closed the connection, nothing else is logged.
+        abstract_server_handler.close_reason_logged = True
+        with patch.object(logger, "error") as mock_error_logger, patch.object(logger, "info") as mock_info_logger:
+            abstract_server_handler.connection_lost(exc=None)
+            mock_error_logger.assert_not_called()
+            mock_info_logger.assert_not_called()
+        abstract_server_handler.close_reason_logged = False
 
         with patch.object(logger, "error") as mock_error_logger:
             abstract_server_handler.connection_lost(exc=Exception("Test_connection_lost"))
@@ -618,6 +639,7 @@ async def test_AbstractServer_check_clients_keepalive(sleep_mock):
                        return_value=logger):
                 abstract_server = AbstractServer(performance_test=1, concurrency_test=2, configuration={"test3": 3},
                                                  cluster_items={"test4": 4}, logger=logger)
+                abstract_server.tasks_event.set()
                 tester = "check_clients_keepalive"
                 abstract_server.cluster_items = {"intervals": {"master": {"check_worker_lastkeepalive": tester}}}
                 try:
@@ -635,7 +657,7 @@ async def test_AbstractServer_check_clients_keepalive(sleep_mock):
                 except IndexError:
                     pass
                 mock_error.assert_called_once_with("No keep alives have been received from "
-                                                   "worker_test in the last minute. Disconnecting", exc_info=False)
+                                                   "worker_test in the last 0 seconds. Disconnecting", exc_info=False)
 
 @pytest.mark.asyncio
 @freeze_time("2022-01-01")

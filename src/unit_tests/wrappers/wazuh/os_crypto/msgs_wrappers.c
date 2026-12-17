@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,8 +11,8 @@
 #include <stdarg.h>
 #include <setjmp.h>
 #include <cmocka.h>
-#include "headers/shared.h"
-#include "headers/sec.h"
+#include "shared.h"
+#include "sec.h"
 #include "msgs_wrappers.h"
 
 size_t __wrap_CreateSecMSG(__attribute__((unused)) keystore *keys, const char *msg, size_t msg_length, char *msg_encrypted, unsigned int id) {

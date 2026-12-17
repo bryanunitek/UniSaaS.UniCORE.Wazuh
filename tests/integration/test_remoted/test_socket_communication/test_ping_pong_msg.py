@@ -1,5 +1,5 @@
 """
- Copyright (C) 2015-2024, Wazuh Inc.
+ Copyright (C) Wazuh Inc.
  Created by Wazuh, Inc. <info@wazuh.com>.
  This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 """
@@ -38,7 +38,7 @@ def test_ping_pong_message(test_configuration, test_metadata, configure_local_in
                             set_wazuh_configuration, restart_wazuh_expect_error, protocols_list_to_str_upper_case):
 
     '''
-    description: Check if 'wazuh-remoted' sends the #pong message
+    description: Check if 'wazuh-manager-remoted' sends the #pong message
 
     parameters:
         - test_configuration

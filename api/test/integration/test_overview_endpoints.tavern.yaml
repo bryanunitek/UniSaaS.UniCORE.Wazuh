@@ -17,9 +17,6 @@ stages:
            agent_version:
              version: str
              count: int
-           nodes:
-             node: str
-             count: int
      status_code: 200
      json:
        error: 0
@@ -42,14 +39,10 @@ stages:
                version: !anystr
          agent_status:
            connection:
-             active: 8 
+             active: 8
              disconnected: 2
              never_connected: 2
              pending: 0
-             total: 12
-           configuration:
-             synced: 8
-             not_synced: 4
              total: 12
          agent_version: !anything
          groups:
@@ -70,26 +63,19 @@ stages:
              mergedSum: !anystr
              name: !anystr
          last_registered_agent:
-           - configSum: !anystr
-             dateAdd: !anystr
+           - dateAdd: !anystr
              group: !anything
              id: !anystr
              ip: !anystr
              lastKeepAlive: !anystr
-             manager: !anystr
-             mergedSum: !anystr
              name: !anystr
-             node_name: !anystr
              os:
                arch: !anystr
-               codename: !anystr
                major: !anystr
                minor: !anystr
                name: !anystr
                platform: !anystr
-               uname: !anystr
                version: !anystr
              registerIP: any
              status: disconnected
              version: !anystr
-         nodes: !anything

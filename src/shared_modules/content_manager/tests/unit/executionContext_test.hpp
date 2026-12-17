@@ -1,7 +1,6 @@
 /*
  * Wazuh content manager - Unit Tests
- * Copyright (C) 2015, Wazuh Inc.
- * Jun 07, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -51,7 +50,7 @@ protected:
         // Create a updater context
         m_spUpdaterContext = std::make_shared<UpdaterContext>();
         m_spUpdaterBaseContext = std::make_shared<UpdaterBaseContext>(
-            m_spStopActionCondition, [](const std::string& msg) -> FileProcessingResult { return {0, "", false}; });
+            m_spStopActionCondition, [](nlohmann::json msg) -> FileProcessingResult { return {0, "", false}; });
         m_spUpdaterBaseContext->configData["outputFolder"] = m_outputFolder.string();
         m_spUpdaterBaseContext->configData["consumerName"] = m_consumerName;
     }

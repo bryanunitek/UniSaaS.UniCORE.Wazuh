@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * October 24, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -17,7 +16,6 @@
 #include "networkInterfaceLinux.h"
 #include "networkInterfaceBSD.h"
 #include "networkInterfaceWindows.h"
-#include "networkInterfaceSolaris.h"
 #include "sharedDefs.h"
 
 template <OSPlatformType osType>
@@ -60,16 +58,6 @@ class FactoryNetworkFamilyCreator<OSPlatformType::WINDOWS> final
         static std::shared_ptr<IOSNetwork> create(const std::shared_ptr<INetworkInterfaceWrapper>& interfaceWrapper)
         {
             return FactoryWindowsNetwork::create(interfaceWrapper);
-        }
-};
-
-template <>
-class FactoryNetworkFamilyCreator<OSPlatformType::SOLARIS> final
-{
-    public:
-        static std::shared_ptr<IOSNetwork> create(const std::shared_ptr<INetworkInterfaceWrapper>& interfaceWrapper)
-        {
-            return FactorySolarisNetwork::create(interfaceWrapper);
         }
 };
 

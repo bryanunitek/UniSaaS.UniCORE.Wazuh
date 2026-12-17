@@ -1,8 +1,7 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-import json
 import logging
 import sys
 import asyncio
@@ -24,7 +23,8 @@ with patch('wazuh.common.wazuh_uid'):
         wazuh.rbac.decorators.expose_resources = RBAC_bypasser
         from wazuh.core.cluster.local_server import *
         from wazuh.core.cluster.dapi import dapi
-        from wazuh.core.exception import WazuhClusterError
+        from wazuh.core.exception import WazuhClusterError, WazuhError, WazuhInternalError, \
+            WazuhResourceNotFound
 
 async def wait_function_called(func_mock):
     while not func_mock.call_count:
@@ -122,20 +122,6 @@ async def test_LocalServerHandler_get_health(event_loop):
     lsh = LocalServerHandler(server=None, loop=event_loop, fernet_key=None, cluster_items={})
     with pytest.raises(NotImplementedError):
         lsh.get_health(filter_nodes=b"a")
-
-
-@pytest.mark.asyncio
-async def test_LocalServerHandler_get_ruleset_hashes(event_loop):
-    """Set the behavior of the get_ruleset_hashes function."""
-    class ServerMock:
-        def __init__(self):
-            self.node = MagicMock()
-
-    lsh = LocalServerHandler(server=ServerMock(), loop=event_loop, fernet_key=None, cluster_items={})
-    with patch("wazuh.core.cluster.local_server.cluster.get_ruleset_status",
-               return_value={'test_path': 'hash'}) as get_ruleset_status_mock:
-        assert lsh.get_ruleset_hashes() == (b'ok', json.dumps({'test_path': 'hash'}).encode())
-        get_ruleset_status_mock.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -318,6 +304,27 @@ async def test_LocalServerHandlerMaster_get_nodes(event_loop):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('error, level', [
+    (WazuhResourceNotFound(1730), 'debug'),
+    (WazuhError(1728), 'debug'),
+    (WazuhInternalError(1000), 'error'),
+    (WazuhClusterError(3022), 'error'),
+])
+async def test_LocalServerHandler_log_request_error(event_loop, error, level):
+    """A local caller's own mistake (a WazuhError, such as an unknown node) is not logged as an error of the node."""
+    logger = logging.getLogger('test_log_request_error')
+    lshm = LocalServerHandlerMaster(server=None, loop=event_loop, fernet_key=None, cluster_items={}, logger=logger)
+    with patch.object(logger, 'debug') as debug_mock, patch.object(logger, 'error') as error_mock:
+        lshm.log_request_error(b'get_nodes', error)
+
+    if level == 'debug':
+        debug_mock.assert_called_once_with(f"Request '{b'get_nodes'}' refused: {error}")
+        error_mock.assert_not_called()
+    else:
+        error_mock.assert_called_once_with(f"Internal error processing request '{b'get_nodes'}': {error}")
+
+
+@pytest.mark.asyncio
 async def test_LocalServerHandlerMaster_get_health(event_loop):
     """Set the behavior of the get_health function of the LocalServerHandlerMaster class."""
 
@@ -396,9 +403,6 @@ async def test_LocalServerHandlerWorker_process_request(process_request_mock, ev
         def debug2(self, msg):
             pass
 
-        def warning(self, msg):
-            pass
-
     class ClientMock:
         async def send_request(self, request):
             pass
@@ -421,9 +425,14 @@ async def test_LocalServerHandlerWorker_process_request(process_request_mock, ev
         assert mock_contextvar.get() == f"Local {lshw.name}"
         process_request_mock.assert_called_with(b"hello", b"bye")
 
-    expected_err = b'err', json.dumps(WazuhClusterError(3023), cls=c_common.WazuhJSONEncoder).encode()
-    for not_connected_command in (b"dapi", b"sendsync", b"sendasync", b"sendrreload"):
-        assert lshw.process_request(command=not_connected_command, data=b"bye") == expected_err
+    with pytest.raises(WazuhClusterError, match=".* 3023 .*"):
+        lshw.process_request(command=b"dapi", data=b"bye")
+
+    with pytest.raises(WazuhClusterError, match=".* 3023 .*"):
+        lshw.process_request(command=b"sendsync", data=b"bye")
+
+    with pytest.raises(WazuhClusterError, match=".* 3023 .*"):
+        lshw.process_request(command=b"sendasync", data=b"bye")
 
     server_mock.node.client = ClientMock()
     with patch.object(server_mock.node.client, "send_request", return_value='') as send_request_mock:
@@ -445,73 +454,158 @@ async def test_LocalServerHandlerWorker_process_request(process_request_mock, ev
         send_request_mock.assert_awaited_once_with(b"sendsync", b"test1 bye")
 
 
-@pytest.mark.asyncio
-async def test_LocalServerHandlerWorker_set_reload_ruleset_flag(event_loop):
-    """Test that set_reload_ruleset_flag acquires the lock and sets the flag."""
-    class ReloadFlagMock:
-        def __init__(self):
-            self.lock_acquired = False
-            self.set_called = False
-        async def __aenter__(self):
-            self.lock_acquired = True
-            return self
-        async def __aexit__(self, exc_type, exc, tb):
-            self.lock_acquired = False
-        def set(self):
-            self.set_called = True
+def _done_future(event_loop, result=None, exception=None, cancel=False):
+    """Auxiliary function: a finished future with the given outcome."""
+    future = asyncio.Future(loop=event_loop)
+    if cancel:
+        future.cancel()
+    elif exception is not None:
+        future.set_exception(exception)
+    else:
+        future.set_result(result)
+    return future
 
-    class ClientMock:
-        def __init__(self):
-            self.reload_ruleset_flag = ReloadFlagMock()
+
+@pytest.mark.asyncio
+async def test_LocalServerHandler_relay_error(event_loop):
+    """Check that the error of a relayed request is extracted whether the peer answered with it or it was raised."""
+    not_found = WazuhResourceNotFound(1730)
+    assert LocalServerHandler.relay_error(_done_future(event_loop, result=b'{"items": []}')) is None
+    assert LocalServerHandler.relay_error(_done_future(event_loop, result=not_found)) is not_found
+    assert LocalServerHandler.relay_error(_done_future(event_loop, exception=not_found)) is not_found
+
+    error = LocalServerHandler.relay_error(_done_future(event_loop, exception=ValueError('boom')))
+    assert isinstance(error, WazuhInternalError) and error.code == 1000
+
+    error = LocalServerHandler.relay_error(_done_future(event_loop, cancel=True))
+    assert isinstance(error, WazuhClusterError) and error.code == 3020
+
+
+@pytest.mark.asyncio
+@patch("wazuh.core.cluster.local_server.LocalServerHandler.send_request", return_value=b'ok')
+async def test_LocalServerHandler_send_error_to_local_client(send_request_mock, event_loop):
+    """Check that a relay error is sent to the local client as an `err` reply it can decode and raise."""
+    logger = logging.getLogger('test_send_error_to_local_client')
+    lsh = LocalServerHandler(server=None, loop=event_loop, fernet_key=None, cluster_items={}, logger=logger)
+    with patch.object(lsh, 'send_res_callback') as send_res_callback_mock, \
+            patch.object(logger, 'debug') as debug_mock:
+        lsh.send_error_to_local_client(b'get_nodes', WazuhResourceNotFound(1730))
+        await wait_function_called(send_res_callback_mock)
+
+    debug_mock.assert_called_once()
+    send_request_mock.assert_awaited_once()
+    assert send_request_mock.await_args.kwargs['command'] == b'err'
+    received = json.loads(send_request_mock.await_args.kwargs['data'], object_hook=c_common.as_wazuh_object)
+    assert isinstance(received, WazuhResourceNotFound) and received.code == 1730
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('in_command, res_command', [(b'get_nodes', b'control_res'), (b'get_health', b'control_res'),
+                                                     (b'dapi', b'dapi_res')])
+async def test_LocalServerHandlerWorker_get_api_response_ok(in_command, res_command, event_loop):
+    """Check that the master's answer is forwarded to the local client."""
+    lshw = LocalServerHandlerWorker(server=None, loop=event_loop, fernet_key=None, cluster_items={})
+    with patch.object(lshw, 'send_request', AsyncMock(return_value=b'ok')) as send_request_mock, \
+            patch.object(lshw, 'send_res_callback') as send_res_callback_mock, \
+            patch.object(lshw, 'send_error_to_local_client') as send_error_mock:
+        lshw.get_api_response(in_command, _done_future(event_loop, result=b'{"items": []}'))
+        await wait_function_called(send_res_callback_mock)
+
+    send_request_mock.assert_awaited_once_with(command=res_command, data=b'{"items": []}')
+    send_error_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', [
+    {'result': WazuhResourceNotFound(1730)},
+    {'exception': WazuhClusterError(3020)},
+    {'exception': WazuhClusterError(3023)},
+])
+async def test_LocalServerHandlerWorker_get_api_response_error(outcome, event_loop):
+    """Check that an error answered by the master, or raised by the relay, reaches the local client at once."""
+    lshw = LocalServerHandlerWorker(server=None, loop=event_loop, fernet_key=None, cluster_items={})
+    error = outcome.get('result') or outcome.get('exception')
+    with patch.object(lshw, 'send_request', AsyncMock()) as send_request_mock, \
+            patch.object(lshw, 'send_error_to_local_client') as send_error_mock:
+        lshw.get_api_response(b'get_nodes', _done_future(event_loop, **outcome))
+
+    send_error_mock.assert_called_once_with(b'get_nodes', error)
+    send_request_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_LocalServerHandlerWorker_send_request_to_master(event_loop):
+    """Check that a request is relayed to the master and its answer handed to get_api_response."""
 
     class NodeMock:
         def __init__(self):
-            self.client = ClientMock()
+            self.client = None
 
     class ServerMock:
         def __init__(self):
             self.node = NodeMock()
 
-    lshw = LocalServerHandlerWorker(server=ServerMock(), loop=event_loop, fernet_key=None, cluster_items={})
+    server_mock = ServerMock()
+    lshw = LocalServerHandlerWorker(server=server_mock, loop=event_loop, fernet_key=None, cluster_items={})
+    with pytest.raises(WazuhClusterError, match=".* 3023 .*"):
+        lshw.send_request_to_master(b'get_nodes', b'{}')
 
-    await lshw.set_reload_ruleset_flag()
-    reload_flag = lshw.server.node.client.reload_ruleset_flag
-    assert reload_flag.lock_acquired is False  # Should be released after context
-    assert reload_flag.set_called is True
+    not_found = WazuhResourceNotFound(1730)
+    server_mock.node.client = MagicMock()
+    server_mock.node.client.send_request = AsyncMock(return_value=not_found)
+    with patch.object(lshw, 'get_api_response') as get_api_response_mock:
+        assert lshw.send_request_to_master(b'get_nodes', b'{}') == (b'ok', b'Sent request to master node')
+        await wait_function_called(get_api_response_mock)
+
+    server_mock.node.client.send_request.assert_awaited_once_with(b'get_nodes', b'{}')
+    in_command, future = get_api_response_mock.call_args.args
+    assert in_command == b'get_nodes' and future.result() is not_found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome, expected', [
+    ({'result': b'Added request to API requests queue'}, None),
+    ({'result': WazuhClusterError(3022)}, WazuhClusterError),
+    ({'exception': WazuhClusterError(3020)}, WazuhClusterError),
+])
+async def test_LocalServerHandler_get_dapi_relay_response(outcome, expected, event_loop):
+    """Check that a DAPI request that could not be relayed is answered to the local client."""
+    lsh = LocalServerHandler(server=None, loop=event_loop, fernet_key=None, cluster_items={})
+    with patch.object(lsh, 'send_error_to_local_client') as send_error_mock:
+        lsh.get_dapi_relay_response(b'dapi', _done_future(event_loop, **outcome))
+
+    if expected is None:
+        send_error_mock.assert_not_called()
+    else:
+        send_error_mock.assert_called_once()
+        assert send_error_mock.call_args.args[0] == b'dapi'
+        assert isinstance(send_error_mock.call_args.args[1], expected)
 
 
 @pytest.mark.asyncio
-async def test_AsyncReloadRulesetFlag_initial_state():
-    """Test AsyncReloadRulesetFlag initial state is not set."""
-    from wazuh.core.cluster.worker import AsyncReloadRulesetFlag
-    flag = AsyncReloadRulesetFlag()
-    assert not flag.is_set()
+async def test_LocalServerHandlerWorker_dapi_relay_error(event_loop):
+    """Check that the worker answers the local client when the master refuses a relayed DAPI request."""
 
-@pytest.mark.asyncio
-async def test_AsyncReloadRulesetFlag_set():
-    """Test AsyncReloadRulesetFlag set() method."""
-    from wazuh.core.cluster.worker import AsyncReloadRulesetFlag
-    flag = AsyncReloadRulesetFlag()
-    flag.set()
-    assert flag.is_set()
+    class NodeMock:
+        def __init__(self):
+            self.client = MagicMock()
 
-@pytest.mark.asyncio
-async def test_AsyncReloadRulesetFlag_clear():
-    """Test AsyncReloadRulesetFlag clear() method."""
-    from wazuh.core.cluster.worker import AsyncReloadRulesetFlag
-    flag = AsyncReloadRulesetFlag()
-    flag.set()
-    flag.clear()
-    assert not flag.is_set()
+    class ServerMock:
+        def __init__(self):
+            self.node = NodeMock()
 
-@pytest.mark.asyncio
-async def test_AsyncReloadRulesetFlag_async_context_manager():
-    """Test AsyncReloadRulesetFlag async context manager acquires and releases lock."""
-    from wazuh.core.cluster.worker import AsyncReloadRulesetFlag
-    flag = AsyncReloadRulesetFlag()
-    async with flag as ctx:
-        assert ctx is flag
-        flag.set()
-        assert flag.is_set()
-    # After context, flag should still be set (lock is released, not flag)
-    assert flag.is_set()
+    class LoggerMock:
+        def debug2(self, msg):
+            pass
+
+    server_mock = ServerMock()
+    refused = WazuhClusterError(3020)
+    server_mock.node.client.send_request = AsyncMock(side_effect=refused)
+    lshw = LocalServerHandlerWorker(server=server_mock, loop=event_loop, fernet_key=None, cluster_items={},
+                                    logger=LoggerMock())
+    lshw.name = "test1"
+    with patch.object(lshw, 'send_error_to_local_client') as send_error_mock:
+        assert lshw.process_request(command=b"dapi", data=b"bye") == (b"ok", b"Added request to API requests queue")
+        await wait_function_called(send_error_mock)
+
+    send_error_mock.assert_called_once_with(b'dapi', refused)

@@ -49,6 +49,7 @@
     resource_type: bucket
     bucket_type: alb
     bucket_name: wazuh-alb-integration-tests
+    only_logs_after: 2022-NOV-20
 
 - name: clb_remove_from_bucket
   description: CLB remove from bucket configurations
@@ -61,6 +62,7 @@
     resource_type: bucket
     bucket_type: clb
     bucket_name: wazuh-clb-integration-tests
+    only_logs_after: 2022-NOV-20
 
 - name: nlb_remove_from_bucket
   description: NLB remove from bucket configurations
@@ -73,6 +75,7 @@
     resource_type: bucket
     bucket_type: nlb
     bucket_name: wazuh-nlb-integration-tests
+    only_logs_after: 2022-NOV-20
 
 - name: kms_remove_from_bucket
   description: KMS remove from bucket configurations
@@ -112,18 +115,6 @@
     bucket_type: custom
     bucket_name: wazuh-trusted-advisor-integration-tests
     only_logs_after: 2022-NOV-20
-
-- name: guardduty_remove_from_bucket
-  description: GuardDuty remove from bucket configurations
-  configuration_parameters:
-    BUCKET_TYPE: guardduty
-    BUCKET_NAME: wazuh-guardduty-integration-tests
-    ONLY_LOGS_AFTER: 2022-NOV-20
-    PATH: ''
-  metadata:
-    resource_type: bucket
-    bucket_type: guardduty
-    bucket_name: wazuh-guardduty-integration-tests
 
 - name: native_guardduty_remove_from_bucket
   description: Native GuardDuty remove from bucket configurations

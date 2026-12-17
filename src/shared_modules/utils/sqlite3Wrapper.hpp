@@ -1,21 +1,21 @@
 /*
  * Wazuh SQLITE3 wrapper
- * Copyright (C) 2015, Wazuh Inc.
- * May 1, 2025.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _SQLITE3_WRAPPER_HPP
 #define _SQLITE3_WRAPPER_HPP
 
 #include "external/sqlite/sqlite3.h"
-#include <iostream>
-#include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 
@@ -23,11 +23,20 @@ constexpr auto DB_DEFAULT_PATH {"temp.db"};
 constexpr auto DB_MEMORY {":memory:"};
 constexpr auto DB_PERMISSIONS {0640};
 
-namespace SQLite
+/// @brief How long a connection waits on a busy/locked database before giving up.
+///
+/// Without this, a transient lock (e.g. a previous process instance whose WAL
+/// handle hasn't been released yet across a fast restart) surfaces as an
+/// immediate SQLITE_BUSY "database is locked" instead of resolving once the
+/// lock clears.
+constexpr int DB_BUSY_TIMEOUT_MS {5000};
+
+namespace SQLite3Wrapper
 {
     class Sqlite3Error : public std::exception
     {
         const char* m_errorMessage;
+
     public:
         explicit Sqlite3Error(const char* errorMessage)
             : m_errorMessage(errorMessage)
@@ -44,7 +53,6 @@ namespace SQLite
     {
         static void connectionDeleter(sqlite3* p)
         {
-            std::cout << "SQLite connection deleter called." << std::endl;
             if (p == nullptr)
             {
                 return;
@@ -55,9 +63,21 @@ namespace SQLite
                                      const int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
         {
             sqlite3* pDb {nullptr};
-            if (const auto result {sqlite3_open_v2(path.c_str(), &pDb, flags, nullptr)}; SQLITE_OK != result)
+            const auto result {sqlite3_open_v2(path.c_str(), &pDb, flags, nullptr)};
+
+            if (SQLITE_OK != result)
             {
-                throw Sqlite3Error {"Unspecified type during initialization of SQLite."};
+                std::string errorMsg = "Failed to open SQLite database at path '" + path + "': ";
+                errorMsg += sqlite3_errstr(result);
+
+                // If pDb is not null, we can get a more detailed error message
+                if (pDb)
+                {
+                    errorMsg += " - " + std::string(sqlite3_errmsg(pDb));
+                    sqlite3_close_v2(pDb);
+                }
+
+                throw std::runtime_error(errorMsg);
             }
 
             return pDb;
@@ -81,11 +101,13 @@ namespace SQLite
             }
 
 #endif
+            sqlite3_busy_timeout(m_db.get(), DB_BUSY_TIMEOUT_MS);
         }
         explicit Connection(sqlite3* db)
             : m_db {nullptr, &connectionDeleter}
             , m_dbPtr {db}
         {
+            sqlite3_busy_timeout(m_dbPtr, DB_BUSY_TIMEOUT_MS);
         }
 
         void close()
@@ -246,6 +268,21 @@ namespace SQLite
             ++m_bindParametersIndex;
         }
 
+        /// @brief Bind SQL NULL to a nullable column.
+        ///
+        /// This must go through the wrapper rather than a bare sqlite3_bind_null() on get():
+        /// step() only executes once every parameter has been bound, counted by
+        /// m_bindParametersIndex, so binding outside the wrapper leaves the count short and step()
+        /// silently returns SQLITE_ERROR without running the statement.
+        void bindNull(const int32_t index)
+        {
+            if (const auto result {sqlite3_bind_null(m_stmt.get(), index)}; SQLITE_OK != result)
+            {
+                throw Sqlite3Error {sqlite3_errmsg(m_connection.db())};
+            }
+            ++m_bindParametersIndex;
+        }
+
         template<typename T>
         T value(const int32_t index) const
         {
@@ -296,6 +333,6 @@ namespace SQLite
         const int m_bindParametersCount;
         int m_bindParametersIndex {0};
     };
-} // namespace SQLite
+} // namespace SQLite3Wrapper
 
 #endif // _SQLITE3_WRAPPER_HPP

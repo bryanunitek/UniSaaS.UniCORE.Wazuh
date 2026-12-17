@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -7,7 +7,7 @@ copyright: Copyright (C) 2015-2024, Wazuh Inc.
 
 type: integration
 
-brief: This module verifies the correct behavior of the enrollment daemon 'wazuh-authd' under different messages.
+brief: This module verifies the correct behavior of the enrollment daemon 'wazuh-manager-authd' under different messages.
 
 components:
     - authd
@@ -16,9 +16,9 @@ targets:
     - manager
 
 daemons:
-    - wazuh-authd
-    - wazuh-db
-    - wazuh-modulesd
+    - wazuh-manager-authd
+    - wazuh-manager-db
+    - wazuh-manager-modulesd
 
 os_platform:
     - linux
@@ -63,8 +63,8 @@ test_configuration = load_configuration_template(test_configuration_path, test_c
 
 
 # Variables
-receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'SSL_TLSv1_2'), (WAZUH_DB_SOCKET_PATH, 'AF_UNIX', 'TCP')]
-monitored_sockets_params = [(MODULES_DAEMON, None, True), (WAZUH_DB_DAEMON, None, True), (AUTHD_DAEMON, None, True)]
+receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'ssl_tls'), (WAZUH_DB_SOCKET_PATH, 'AF_UNIX', 'TCP')]
+monitored_sockets_params = [(WAZUH_DB_DAEMON, None, True), (MODULES_DAEMON, None, True), (AUTHD_DAEMON, None, True)]
 receiver_sockets, monitored_sockets = None, None  # Set in the fixtures
 
 # Test daemons to restart.
@@ -81,7 +81,7 @@ def test_ossec_auth_messages_with_key_hash(test_configuration, test_metadata, se
         Checks that every input message in authd port generates the adequate output.
 
     wazuh_min_version:
-        4.2.0
+        5.0.0
 
     tier: 0
 

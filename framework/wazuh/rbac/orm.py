@@ -1,17 +1,19 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import copy
 import json
 import logging
 import os
 import re
+import secrets
+import string
 from datetime import datetime
 from enum import IntEnum
-from functools import partial
 from shutil import chown
 from time import perf_counter, sleep, time
-from typing import Union
+from typing import Optional, Union
 
 import regex
 import yaml
@@ -26,8 +28,8 @@ from sqlalchemy.sql.expression import select, delete
 from sqlalchemy.sql import text
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from api.configuration import security_conf
-from api.constants import SECURITY_PATH
+from api.configuration import default_security_configuration, read_yaml_config
+from api.constants import SECURITY_CONFIG_PATH, SECURITY_PATH
 from wazuh.core.common import wazuh_uid, wazuh_gid, DEFAULT_RBAC_RESOURCES
 from wazuh.core.utils import get_utc_now, safe_move
 from wazuh.rbac.utils import clear_tokens_cache
@@ -36,7 +38,7 @@ logger = logging.getLogger("wazuh-api")
 
 # Max reserved ID value
 WAZUH_USER_ID = 1
-WAZUH_WUI_USER_ID = 2
+WAZUH_INTERNAL_CLIENT_USER_ID = 2
 MAX_ID_RESERVED = 99
 CLOUD_RESERVED_RANGE = 89
 
@@ -72,6 +74,41 @@ def _failed_check_floor() -> float:
         _failed_check_seconds = 1.5 * max(costs)
     return _failed_check_seconds
 
+# Generated-password shape. This is the same alphabet and length as the credential resolver's
+# generator (src/init/credentials/wazuh-manager-resolve-credentials.py, whose tests check it against
+# this file), because the resolver and this module are two entry points to the same seeding and a
+# value from either must satisfy the same policy the Server API enforces in wazuh/security.py. The omitted punctuation (quotes, backslash, backtick, $, ! and
+# #) keeps a value safe to paste through shell, YAML, JSON and docker-compose interpolation without
+# escaping.
+_PASSWORD_SYMBOLS = '.,_+:@%^=~-'  # nosec B105 - the generator's symbol set, not a password
+_PASSWORD_ALPHABET = string.ascii_letters + string.digits + _PASSWORD_SYMBOLS
+_PASSWORD_LENGTH = 32
+
+
+def generate_password() -> str:
+    """Generate a random password that satisfies the Server API password policy.
+
+    One lowercase letter, one uppercase letter, one digit and one symbol are placed first and the
+    result is shuffled with a CSPRNG, so the policy is met by construction rather than by
+    generate-and-retry.
+
+    Returns
+    -------
+    str
+        A 32-character password.
+    """
+    rand = secrets.SystemRandom()
+    chars = [
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.ascii_uppercase),
+        secrets.choice(string.digits),
+        secrets.choice(_PASSWORD_SYMBOLS),
+    ]
+    chars += [secrets.choice(_PASSWORD_ALPHABET) for _ in range(_PASSWORD_LENGTH - len(chars))]
+    rand.shuffle(chars)
+
+    return ''.join(chars)
+
 # Start a session and set the default security elements
 DB_FILE = os.path.join(SECURITY_PATH, "rbac.db")
 DB_FILE_TMP = f"{DB_FILE}.tmp"
@@ -79,11 +116,6 @@ CURRENT_ORM_VERSION = 1
 _new_columns = {}
 _engine = create_engine(f"sqlite:///{DB_FILE}", pool_size=10, echo=False)
 _Base = declarative_base()
-
-# Required rules for role
-# Key: Role - Value: Rules
-REQUIRED_RULE_FOR_ROLE = {1: [1, 2]}
-required_rules = {required_rule for r in REQUIRED_RULE_FOR_ROLE.values() for required_rule in r}
 
 
 # Security error codes for each RBAC resource's manager
@@ -183,6 +215,25 @@ class UserRoles(_Base):
 
 # Blacklists
 
+def token_exp_timeout_ms() -> int:
+    """Return the token lifetime currently configured in security.yaml, in milliseconds.
+
+    A token rule has to last as long as the tokens it covers, so it is sized from the file rather
+    than from the `security_conf` object imported at start-up: `update_security_conf` only writes
+    the file, and the process that creates the rule (the API's local request pool, `rbac_control`)
+    is not the one that refreshes that object before signing tokens.
+
+    Returns
+    -------
+    int
+        Current `auth_token_exp_timeout`, in milliseconds.
+    """
+    # `read_yaml_config` merges the file into `default_conf` in place, so it gets a copy.
+    configuration = read_yaml_config(config_file=SECURITY_CONFIG_PATH,
+                                     default_conf=copy.deepcopy(default_security_configuration))
+    return configuration['auth_token_exp_timeout'] * 1000
+
+
 class RunAsTokenBlacklist(_Base):
     """Class that represents the table containing the tokens given through the run_as login endpoint that are considered
     invalid. An invalid token is an expired or revoked token.
@@ -197,8 +248,8 @@ class RunAsTokenBlacklist(_Base):
     __table_args__ = (UniqueConstraint('nbf_invalid_until', name='nbf_invalid_until_invalidation_rule'),)
 
     def __init__(self):
-        self.nbf_invalid_until = int(time())
-        self.is_valid_until = self.nbf_invalid_until + security_conf['auth_token_exp_timeout']
+        self.nbf_invalid_until = int(time() * 1000)
+        self.is_valid_until = self.nbf_invalid_until + token_exp_timeout_ms()
 
     def to_dict(self) -> dict:
         """Return the information of the RunAsTokenBlacklist object.
@@ -209,6 +260,40 @@ class RunAsTokenBlacklist(_Base):
             Dictionary with the object information.
         """
         return {'nbf_invalid_until': self.nbf_invalid_until, 'is_valid_until': self.is_valid_until}
+
+
+class RunAsContextTokenBlacklist(_Base):
+    """Class that represents the table containing the authorization contexts whose run_as tokens are invalid.
+    A run_as token's subject is the account that called the run_as login (the dashboard's), shared by
+    every end user it logs in, so revoking one end user's session by subject would end all of them.
+    The authorization context identifies the end user instead, and its hash travels in the token.
+    The information stored is:
+        hash_auth_context: Hash of the authorization context affected by the token
+        nbf_invalid_until: Time of the issue that caused the tokens to be invalidated
+        is_valid_until: Token's expiration date
+    """
+    __tablename__ = "runas_context_token_blacklist"
+
+    hash_auth_context = Column('hash_auth_context', String(64), primary_key=True)
+    nbf_invalid_until = Column('nbf_invalid_until', Integer, nullable=False)
+    is_valid_until = Column('is_valid_until', Integer, nullable=False)
+    __table_args__ = (UniqueConstraint('hash_auth_context', name='runas_context_invalidation_rule'),)
+
+    def __init__(self, hash_auth_context: str):
+        self.hash_auth_context = hash_auth_context
+        self.nbf_invalid_until = int(time() * 1000)
+        self.is_valid_until = self.nbf_invalid_until + token_exp_timeout_ms()
+
+    def to_dict(self) -> dict:
+        """Return the information of the token rule.
+
+        Returns
+        -------
+        dict
+            Dictionary with the object information.
+        """
+        return {'hash_auth_context': self.hash_auth_context, 'nbf_invalid_until': self.nbf_invalid_until,
+                'is_valid_until': self.is_valid_until}
 
 
 class UsersTokenBlacklist(_Base):
@@ -228,8 +313,8 @@ class UsersTokenBlacklist(_Base):
 
     def __init__(self, user_id):
         self.user_id = user_id
-        self.nbf_invalid_until = int(time())
-        self.is_valid_until = self.nbf_invalid_until + security_conf['auth_token_exp_timeout']
+        self.nbf_invalid_until = int(time() * 1000)
+        self.is_valid_until = self.nbf_invalid_until + token_exp_timeout_ms()
 
     def to_dict(self):
         """Return the information of the token rule
@@ -259,8 +344,8 @@ class RolesTokenBlacklist(_Base):
 
     def __init__(self, role_id):
         self.role_id = role_id
-        self.nbf_invalid_until = int(time())
-        self.is_valid_until = self.nbf_invalid_until + security_conf['auth_token_exp_timeout']
+        self.nbf_invalid_until = int(time() * 1000)
+        self.is_valid_until = self.nbf_invalid_until + token_exp_timeout_ms()
 
     def to_dict(self):
         """Return the information of the token rule
@@ -631,20 +716,32 @@ class TokenManager(RBACManager):
     This class provides all the methods needed for the administration of the TokenBlacklist objects.
     """
 
+    @staticmethod
+    def _normalize_timestamp(timestamp: int) -> int:
+        """Normalize persisted timestamps to milliseconds."""
+        return timestamp * 1000 if timestamp < 10_000_000_000 else timestamp
+
     def is_token_valid(self, token_nbf_time: int, user_id: int = None, role_id: int = None,
-                       run_as: bool = False) -> bool:
+                       run_as: bool = False, hash_auth_context: str = None) -> bool:
         """Check if the specified token is valid.
+
+        Every rule is looked up only when the argument selecting it is given, so a caller that
+        needs a subset of the checks pays for that subset alone.
 
         Parameters
         ----------
-        user_id : int
-            Current token's user id.
-        role_id : int
-            Current token's role id.
         token_nbf_time : int
             Token's issue timestamp.
+        user_id : int, optional
+            Current token's user id. The user rule is not read when it is omitted.
+        role_id : int, optional
+            Current token's role id. The role rule is not read when it is omitted.
         run_as : bool
-            Indicate if the token has been granted through run_as endpoint.
+            Indicate if the token has been granted through run_as endpoint. The run_as rule is
+            not read when it is False.
+        hash_auth_context : str, optional
+            Hash of the authorization context a run_as token was granted for. The context rule is
+            not read when it is omitted.
 
         Returns
         -------
@@ -652,45 +749,37 @@ class TokenManager(RBACManager):
             True if the token is valid, False otherwise.
         """
         try:
-            user_rule = self.session.scalars(select(UsersTokenBlacklist).filter_by(user_id=user_id).limit(1)).first()
-            role_rule = self.session.scalars(select(RolesTokenBlacklist).filter_by(role_id=role_id).limit(1)).first()
-            runas_rule = self.session.query(RunAsTokenBlacklist).first()
-            return (not user_rule or (token_nbf_time > user_rule.nbf_invalid_until)) and \
-                   (not role_rule or (token_nbf_time > role_rule.nbf_invalid_until)) and \
-                   (not run_as or (not runas_rule or (token_nbf_time > runas_rule.nbf_invalid_until)))
+            # One row is read per argument actually given. Both tables key on their id column, so
+            # querying them without one could never match anyway, and the run_as rule is not looked
+            # at unless `run_as` is set: skipping those keeps a caller that checks a token against
+            # several roles from re-reading the same user and run_as rows once per role.
+            user_rule = self.session.scalars(
+                select(UsersTokenBlacklist).filter_by(user_id=user_id).limit(1)).first() \
+                if user_id is not None else None
+            role_rule = self.session.scalars(
+                select(RolesTokenBlacklist).filter_by(role_id=role_id).limit(1)).first() \
+                if role_id is not None else None
+            runas_rule = self.session.query(RunAsTokenBlacklist).first() if run_as else None
+            context_rule = self.session.scalars(
+                select(RunAsContextTokenBlacklist).filter_by(hash_auth_context=hash_auth_context).limit(1)).first() \
+                if hash_auth_context is not None else None
+
+            user_nbf_invalid_until = self._normalize_timestamp(user_rule.nbf_invalid_until) if user_rule else None
+            role_nbf_invalid_until = self._normalize_timestamp(role_rule.nbf_invalid_until) if role_rule else None
+            runas_nbf_invalid_until = self._normalize_timestamp(runas_rule.nbf_invalid_until) if runas_rule else None
+            context_nbf_invalid_until = self._normalize_timestamp(context_rule.nbf_invalid_until) \
+                if context_rule else None
+
+            return (not user_rule or (token_nbf_time > user_nbf_invalid_until)) and \
+                   (not role_rule or (token_nbf_time > role_nbf_invalid_until)) and \
+                   (not run_as or (not runas_rule or (token_nbf_time > runas_nbf_invalid_until))) and \
+                   (not context_rule or (token_nbf_time > context_nbf_invalid_until))
         except IntegrityError:
             return True
 
-    def get_all_rules(self) -> Union[tuple, int]:
-        """Return two dictionaries where the keys are the role IDs and user IDs of each rule and the values are the
-        rule nbf_invalid_until value.
-        It also returns a dictionary with the nbf_invalid_until value of run_as.
-
-        Returns
-        -------
-        Union[tuple, int]
-            Dictionaries representing the nbf_invalid_until of each rule and the roles and users affected
-            or a SecurityError code.
-        """
-        try:
-            users_format_rules, roles_format_rules, runas_format_rule = dict(), dict(), dict()
-            users_rules = map(UsersTokenBlacklist.to_dict, self.session.scalars(select(UsersTokenBlacklist)).all())
-            roles_rules = map(RolesTokenBlacklist.to_dict, self.session.scalars(select(RolesTokenBlacklist)).all())
-            runas_rule = self.session.query(RunAsTokenBlacklist).first()
-            if runas_rule:
-                runas_rule = runas_rule.to_dict()
-                runas_format_rule['run_as'] = runas_rule['nbf_invalid_until']
-            for rule in list(users_rules):
-                users_format_rules[rule['user_id']] = rule['nbf_invalid_until']
-            for rule in list(roles_rules):
-                roles_format_rules[rule['role_id']] = rule['nbf_invalid_until']
-
-            return users_format_rules, roles_format_rules, runas_format_rule
-        except IntegrityError:
-            return SecurityError.TOKEN_RULE_NOT_EXIST
-
-    def add_user_roles_rules(self, users: set = None, roles: set = None, run_as: bool = False) -> Union[bool, int]:
-        """Add new rules for users-token or roles-token.
+    def add_user_roles_rules(self, users: set = None, roles: set = None, run_as: bool = False,
+                             contexts: set = None) -> Union[bool, int]:
+        """Add new rules for users-token, roles-token or run_as context-token.
         The values nbf_invalid_until and is_valid_until are generated automatically.
 
         Parameters
@@ -701,6 +790,8 @@ class TokenManager(RBACManager):
             Set with the affected roles.
         run_as : bool
             Indicate if the token has been granted through the run_as login endpoint.
+        contexts : set
+            Set with the hashes of the affected run_as authorization contexts.
 
         Returns
         -------
@@ -711,6 +802,8 @@ class TokenManager(RBACManager):
             users = set()
         if roles is None:
             roles = set()
+        if contexts is None:
+            contexts = set()
 
         try:
             self.delete_all_expired_rules()
@@ -726,6 +819,10 @@ class TokenManager(RBACManager):
                 self.delete_rule(run_as=run_as)
                 self.session.add(RunAsTokenBlacklist())
                 self.session.commit()
+            for hash_auth_context in contexts:
+                self.delete_rule(hash_auth_context=hash_auth_context)
+                self.session.add(RunAsContextTokenBlacklist(hash_auth_context=hash_auth_context))
+                self.session.commit()
 
             clear_tokens_cache()
             return True
@@ -733,8 +830,9 @@ class TokenManager(RBACManager):
             self.session.rollback()
             return SecurityError.ALREADY_EXIST
 
-    def delete_rule(self, user_id: int = None, role_id: int = None, run_as: bool = False) -> Union[bool, int]:
-        """Remove the rule for the specified role and user.
+    def delete_rule(self, user_id: int = None, role_id: int = None, run_as: bool = False,
+                    hash_auth_context: str = None) -> Union[bool, int]:
+        """Remove the rule for the specified role, user or run_as authorization context.
 
         Parameters
         ----------
@@ -744,6 +842,8 @@ class TokenManager(RBACManager):
             ID of the role for which the rule is going to be deleted.
         run_as : bool
             Indicate if the token has been granted through the run_as login endpoint.
+        hash_auth_context : str
+            Hash of the run_as authorization context for which the rule is going to be deleted.
 
         Returns
         -------
@@ -753,6 +853,9 @@ class TokenManager(RBACManager):
         try:
             self.session.execute(delete(UsersTokenBlacklist).filter_by(user_id=user_id))
             self.session.execute(delete(RolesTokenBlacklist).filter_by(role_id=role_id))
+            if hash_auth_context is not None:
+                self.session.execute(
+                    delete(RunAsContextTokenBlacklist).filter_by(hash_auth_context=hash_auth_context))
             if run_as:
                 run_as_rule = self.session.query(RunAsTokenBlacklist).first()
                 run_as_rule and self.session.delete(run_as_rule)
@@ -773,25 +876,34 @@ class TokenManager(RBACManager):
         """
         try:
             list_users, list_roles = list(), list()
-            current_time = int(time())
+            current_time = int(time() * 1000)
             users_tokens_in_blacklist = self.session.scalars(select(UsersTokenBlacklist)).all()
             for user_token in users_tokens_in_blacklist:
                 token_rule = self.session.query(UsersTokenBlacklist).filter_by(user_id=user_token.user_id)
-                if token_rule.first() and current_time > token_rule.first().is_valid_until:
+                rule = token_rule.first()
+                if rule and current_time > self._normalize_timestamp(rule.is_valid_until):
                     token_rule.delete()
                     self.session.commit()
                     list_users.append(user_token.user_id)
+
             roles_tokens_in_blacklist = self.session.scalars(select(RolesTokenBlacklist)).all()
             for role_token in roles_tokens_in_blacklist:
                 token_rule = self.session.query(RolesTokenBlacklist).filter_by(role_id=role_token.role_id)
-                if token_rule.first() and current_time > token_rule.first().is_valid_until:
+                rule = token_rule.first()
+                if rule and current_time > self._normalize_timestamp(rule.is_valid_until):
                     token_rule.delete()
                     self.session.commit()
                     list_roles.append(role_token.role_id)
+
             runas_token_in_blacklist = self.session.query(RunAsTokenBlacklist).first()
-            if runas_token_in_blacklist and runas_token_in_blacklist.to_dict()['is_valid_until'] < current_time:
+            if runas_token_in_blacklist and \
+                    self._normalize_timestamp(runas_token_in_blacklist.is_valid_until) < current_time:
                 self.session.delete(runas_token_in_blacklist)
                 self.session.commit()
+
+            self.session.execute(delete(RunAsContextTokenBlacklist).where(
+                RunAsContextTokenBlacklist.is_valid_until < current_time))
+            self.session.commit()
 
             return list_users, list_roles
         except IntegrityError:
@@ -824,8 +936,16 @@ class TokenManager(RBACManager):
             if runas_rule:
                 self.session.delete(runas_rule)
                 clean = True
+            if self.session.execute(delete(RunAsContextTokenBlacklist)).rowcount:
+                clean = True
 
             clean and self.session.commit()
+
+            # This is the path taken by `revoke_tokens` and, through it, by
+            # `rbac_db_factory_reset`, which recreates the RBAC database from scratch: the policies
+            # cached for a set of roles no longer describe what those roles grant.
+            clear_tokens_cache()
+
             return list_users, list_roles
         except IntegrityError:
             self.session.rollback()
@@ -1217,51 +1337,6 @@ class RolesManager(RBACManager):
             self.session.rollback()
             return False
 
-    def delete_role_by_name(self, role_name: str) -> bool:
-        """Delete an existent role in the system given its name.
-
-        Parameters
-        ----------
-        role_name : str
-            Name of the role to be deleted.
-
-        Returns
-        -------
-        bool
-            True is the role was deleted successfully, False otherwise.
-        """
-        try:
-            if self.get_role(role_name) is not None and self.get_role(role_name)['id'] > MAX_ID_RESERVED:
-                role_id = self.session.scalars(select(Roles).filter_by(name=role_name).limit(1)).first().id
-                if role_id:
-                    self.delete_role(role_id=role_id)
-                    return True
-            return False
-        except (IntegrityError, AttributeError):
-            self.session.rollback()
-            return False
-
-    def delete_all_roles(self) -> Union[list, bool]:
-        """Delete all existent roles in the system.
-
-        Returns
-        -------
-        Union[list, bool]
-            List of deleted roles or Failed if the operatio failed.
-        """
-        try:
-            list_roles = list()
-            roles = self.session.scalars(select(Roles)).all()
-            for role in roles:
-                if int(role.id) > MAX_ID_RESERVED:
-                    self.session.delete(self.session.scalars(select(Roles).filter_by(id=role.id).limit(1)).first())
-                    self.session.commit()
-                    list_roles.append(int(role.id))
-            return list_roles
-        except IntegrityError:
-            self.session.rollback()
-            return False
-
     def update_role(self, role_id: int, name: str) -> Union[bool, int]:
         """Update an existent role in the system.
 
@@ -1443,31 +1518,6 @@ class RulesManager(RBACManager):
                 return True
             return SecurityError.ADMIN_RESOURCES
         except IntegrityError:
-            self.session.rollback()
-            return False
-
-    def delete_rule_by_name(self, rule_name: str) -> bool:
-        """Delete an existent rule from the system given its name.
-
-        Parameters
-        ----------
-        rule_name : str
-            Name of the rule.
-
-        Returns
-        -------
-        bool
-            True if the rule was deleted or False if the operation failed.
-        """
-        try:
-            if self.get_rule_by_name(rule_name) is not None and \
-                    self.get_rule_by_name(rule_name)['id'] > MAX_ID_RESERVED:
-                rule_id = self.session.scalars(select(Rules).filter_by(name=rule_name).limit(1)).first().id
-                if rule_id:
-                    self.delete_rule(rule_id=rule_id)
-                    return True
-            return False
-        except (IntegrityError, AttributeError):
             self.session.rollback()
             return False
 
@@ -1686,52 +1736,6 @@ class PoliciesManager(RBACManager):
             self.session.rollback()
             return False
 
-    def delete_policy_by_name(self, policy_name: str) -> bool:
-        """Delete an existent role in the system given its name.
-
-        Parameters
-        ----------
-        policy_name : str
-            Name of the policy to be deleted.
-
-        Returns
-        -------
-        bool
-            True if the policy was deleted successfully, False otherwise.
-        """
-        try:
-            if self.get_policy(policy_name) is not None and \
-                    self.get_policy(name=policy_name)['id'] > MAX_ID_RESERVED:
-                policy_id = self.session.scalars(select(Policies).filter_by(name=policy_name).limit(1)).first().id
-                if policy_id:
-                    self.delete_policy(policy_id=policy_id)
-                    return True
-            return False
-        except (IntegrityError, AttributeError):
-            self.session.rollback()
-            return False
-
-    def delete_all_policies(self) -> Union[list, bool]:
-        """Delete all existent policies in the system.
-
-        Returns
-        -------
-        Union[list, bool]
-            List with the Policies objects deleted or False if the operation failed.
-        """
-        try:
-            list_policies = list()
-            policies = self.session.scalars(select(Policies)).all()
-            for policy in policies:
-                if int(policy.id) > MAX_ID_RESERVED:
-                    self.session.delete(self.session.scalars(select(Policies).filter_by(id=policy.id).limit(1)).first())
-                    self.session.commit()
-                    list_policies.append(int(policy.id))
-            return list_policies
-        except IntegrityError:
-            self.session.rollback()
-            return False
-
     def update_policy(self, policy_id: int, name: str, policy: dict,
                       check_default: bool = True) -> Union[bool, int]:
         """Update an existent policy in the system.
@@ -1818,14 +1822,12 @@ class UserRolesManager(RBACManager):
                 role = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first()
                 if role is None:
                     return SecurityError.ROLE_NOT_EXIST
-                if position is not None or \
-                        self.session.scalars(select(UserRoles).filter_by(user_id=user_id, role_id=role_id).limit(1)
-                                             ).first() is None:
+                # An existing link is refused whether or not a position is given: linking again never moves it
+                if self.session.scalars(select(UserRoles).filter_by(user_id=user_id, role_id=role_id).limit(1)
+                                        ).first() is None:
                     if position is not None and \
                             self.session.scalars(select(UserRoles).filter_by(user_id=user_id, level=position).limit(1)
-                                                 ).first() and \
-                            self.session.scalars(select(UserRoles).filter_by(user_id=user_id, role_id=role_id).limit(1)
-                                                 ).first() is None:
+                                                 ).first():
                         user_roles = [row for row in self.session.query(
                             UserRoles).filter(UserRoles.user_id == user_id, UserRoles.level >= position
                                               ).order_by(UserRoles.level).all()]
@@ -1859,28 +1861,6 @@ class UserRolesManager(RBACManager):
             self.session.rollback()
             return SecurityError.INVALID
 
-    def add_user_to_role(self, user_id: int, role_id: int, position: int = -1, atomic: bool = True) -> Union[bool, int]:
-        """Add a relation between a specified user and a specified role.
-
-        Parameters
-        ----------
-        user_id : int
-            ID of the user.
-        role_id : int
-            ID of the role.
-        position : int
-            Order to be applied in case of multiple roles assigned to the same user.
-        atomic : bool
-            Flag used to indicate the atomicity of the operation. If this function is called within a loop or a function
-            composed of several operations, atomicity cannot be guaranteed unless this flag is set to True.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the role was added to the user successfully or a SecurityError code if the operation failed.
-        """
-        return self.add_role_to_user(user_id=user_id, role_id=role_id, position=position, atomic=atomic)
-
     def get_all_roles_from_user(self, user_id: int) -> Union[bool, list]:
         """Get all the roles related to the specified user.
 
@@ -1904,73 +1884,6 @@ class UserRolesManager(RBACManager):
         except (IntegrityError, AttributeError):
             self.session.rollback()
             return False
-
-    def get_all_users_from_role(self, role_id: int) -> Union[bool, map]:
-        """Get all the users related to the specified role.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-
-        Returns
-        -------
-        Union[bool, map]
-            List of the users related to the specified user or False if the operation failed.
-        """
-        try:
-            role = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first()
-            return map(partial(User.to_dict, session=self.session), role.users)
-        except (IntegrityError, AttributeError):
-            self.session.rollback()
-            return False
-
-    def exist_user_role(self, user_id: int, role_id: int) -> Union[bool, int]:
-        """Check if the relationship between a specified user and a specified role exists.
-
-        Parameters
-        ----------
-        user_id : int
-            ID of the user.
-        role_id : int
-            ID of th role.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship exists, False if the relationship does not exist, or a SecurityError code.
-        """
-        try:
-            user = self.session.scalars(select(User).filter_by(id=user_id).limit(1)).first()
-            if user is None:
-                return SecurityError.USER_NOT_EXIST
-            role = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first()
-            if role is None:
-                return SecurityError.ROLE_NOT_EXIST
-            role = user.roles.filter_by(id=role_id).first()
-            if role is not None:
-                return True
-            return False
-        except IntegrityError:
-            self.session.rollback()
-            return False
-
-    def exist_role_user(self, user_id: int, role_id: int) -> Union[bool, int]:
-        """Check if the relationship between a specified user and a specified role exists.
-
-        Parameters
-        ----------
-        user_id : int
-            ID of the user.
-        role_id : int
-            ID of th role.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship exists, False if the relationship does not exist, or a SecurityError code.
-        """
-        return self.exist_user_role(user_id=user_id, role_id=role_id)
 
     def remove_role_in_user(self, user_id: int, role_id: int, atomic: bool = True) -> Union[bool, int]:
         """Remove a relationship between a specified user and a specified role.
@@ -2011,106 +1924,6 @@ class UserRolesManager(RBACManager):
         except IntegrityError:
             self.session.rollback()
             return SecurityError.INVALID
-
-    def remove_user_in_role(self, user_id: int, role_id: int, atomic: bool = True) -> Union[bool, int]:
-        """Remove a relationship between a specified user and a specified role.
-
-        Parameters
-        ----------
-        user_id : int
-            ID of the user.
-        role_id : int
-            ID of the role.
-        atomic : bool
-            Flag used to indicate the atomicity of the operation. If this function is called within a loop or a function
-            composed of several operations, atomicity cannot be guaranteed unless this flag is set to True.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship was removed successfully or a SecurityError code if the operation failed.
-        """
-        return self.remove_role_in_user(user_id=user_id, role_id=role_id, atomic=atomic)
-
-    def remove_all_roles_in_user(self, user_id: int) -> bool:
-        """Remove the relationships between a specified user and all its roles.
-
-        Parameters
-        ----------
-        user_id : int
-            ID of the user.
-
-        Returns
-        -------
-        bool
-            True if the relationships were deleted successfully, False otherwise.
-        """
-        try:
-            if user_id > MAX_ID_RESERVED:
-                roles = self.session.scalars(select(User).filter_by(id=user_id).limit(1)).first().roles
-                for role in roles:
-                    self.remove_role_in_user(user_id=user_id, role_id=role.id, atomic=False)
-                self.session.commit()
-                return True
-        except (IntegrityError, TypeError):
-            self.session.rollback()
-            return False
-
-    def remove_all_users_in_role(self, role_id: int) -> Union[bool, int]:
-        """Remove the relationships between a specified role and the users related to it.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-
-        Returns
-        -------
-        bool
-            True if the relationships were deleted successfully, False otherwise.
-        """
-        try:
-            if int(role_id) > MAX_ID_RESERVED:
-                users = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first().users
-                for user in users:
-                    if self.remove_user_in_role(user_id=user.id, role_id=role_id, atomic=False) is not True:
-                        return SecurityError.RELATIONSHIP_ERROR
-                self.session.commit()
-                return True
-        except (IntegrityError, TypeError):
-            self.session.rollback()
-            return False
-
-    def replace_user_role(self, user_id: int, actual_role_id: int, new_role_id: int,
-                          position: int = -1) -> Union[bool, int]:
-        """Replace an existing relationship with another one.
-
-        Parameters
-        ----------
-        user_id : int
-            ID of the user.
-        actual_role_id : int
-            ID of the role.
-        new_role_id : int
-            ID of the new role.
-        position : int
-            Order to be applied in case of multiple roles assigned to the same user.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship was replaced successfully, False if the operation failed, or a SecurityError code.
-        """
-        if user_id > MAX_ID_RESERVED and self.exist_user_role(user_id=user_id, role_id=actual_role_id) and \
-                self.session.scalars(select(Roles).filter_by(id=new_role_id).limit(1)).first() is not None:
-            if self.remove_role_in_user(user_id=user_id, role_id=actual_role_id, atomic=False) is not True or \
-                    self.add_user_to_role(user_id=user_id, role_id=new_role_id, position=position,
-                                          atomic=False) is not True:
-                return SecurityError.RELATIONSHIP_ERROR
-            self.session.commit()
-            return True
-
-        return False
 
 
 class RolesPoliciesManager(RBACManager):
@@ -2169,15 +1982,13 @@ class RolesPoliciesManager(RBACManager):
                 policy = self.session.scalars(select(Policies).filter_by(id=policy_id).limit(1)).first()
                 if policy is None:
                     return SecurityError.POLICY_NOT_EXIST
-                if position is not None or self.session.scalars(
+                # An existing link is refused whether or not a position is given: linking again never moves it
+                if self.session.scalars(
                         select(RolesPolicies).filter_by(role_id=role_id, policy_id=policy_id).limit(1)).first() is None:
                     if position is not None and \
                             self.session.scalars(
                                 select(RolesPolicies).filter_by(role_id=role_id, level=position).limit(1)
-                            ).first() and \
-                            self.session.scalars(select(RolesPolicies).filter_by(role_id=role_id,
-                                                                                 policy_id=policy_id).limit(
-                                1)).first() is None:
+                            ).first():
                         role_policies = [row for row in self.session.query(
                             RolesPolicies).filter(RolesPolicies.role_id == role_id, RolesPolicies.level >= position
                                                   ).order_by(RolesPolicies.level).all()]
@@ -2211,34 +2022,6 @@ class RolesPoliciesManager(RBACManager):
         except IntegrityError:
             self.session.rollback()
             return SecurityError.INVALID
-
-    def add_role_to_policy(self, policy_id: int, role_id: int, position: int = None, force_admin: bool = False,
-                           atomic: bool = True) -> Union[bool, int]:
-        """Add a relationship between a specified policy and a specified role.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-        policy_id : int
-            ID of the policy.
-        position : int
-            Order to be applied in case of multiple policies in the same role.
-        created_at : datetime
-            Date when the resource was created.
-        force_admin : bool
-            Flag used to update administrator roles, which cannot be updated by default.
-        atomic : bool
-            Flag used to indicate the atomicity of the operation. If this function is called within a loop or a function
-            composed of several operations, atomicity cannot be guaranteed unless this flag is set to True.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the policy was added successfully or a SecurityError code if the operation failed.
-        """
-        return self.add_policy_to_role(role_id=role_id, policy_id=policy_id, position=position,
-                                       force_admin=force_admin, atomic=atomic)
 
     def get_all_policies_from_role(self, role_id: int) -> Union[list, bool]:
         """Get all the policies related to the specified role.
@@ -2286,53 +2069,6 @@ class RolesPoliciesManager(RBACManager):
         except (IntegrityError, AttributeError):
             self.session.rollback()
             return False
-
-    def exist_role_policy(self, role_id: int, policy_id: int) -> Union[bool, int]:
-        """Check if a relationship between a role and a policy exits.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-        policy_id : int
-            ID of the policy.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship exists, False if the relationship does not exist, or a SecurityError code.
-        """
-        try:
-            role = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first()
-            if role is None:
-                return SecurityError.ROLE_NOT_EXIST
-            policy = self.session.scalars(select(Policies).filter_by(id=policy_id).limit(1)).first()
-            if policy is None:
-                return SecurityError.POLICY_NOT_EXIST
-            policy = role.policies.filter_by(id=policy_id).first()
-            if policy is not None:
-                return True
-            return False
-        except IntegrityError:
-            self.session.rollback()
-            return False
-
-    def exist_policy_role(self, policy_id: int, role_id: int) -> Union[bool, int]:
-        """Check if a relationship between a role and a policy exits.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-        policy_id : int
-            ID of the policy.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship exists, False if the relationship does not exist, or a SecurityError code.
-        """
-        return self.exist_role_policy(role_id, policy_id)
 
     def remove_policy_in_role(self, role_id: int, policy_id: int, atomic: bool = True) -> Union[bool, int]:
         """Remove a relationship between a specific role and a specific policy if both exist.
@@ -2386,103 +2122,6 @@ class RolesPoliciesManager(RBACManager):
         except IntegrityError:
             self.session.rollback()
             return SecurityError.INVALID
-
-    def remove_role_in_policy(self, role_id: int, policy_id: int, atomic: bool = True) -> Union[bool, int]:
-        """Remove a relationship between a specific role and a specific policy if both exist.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-        policy_id : int
-            ID of the policy.
-        atomic : bool
-            Flag used to indicate the atomicity of the operation. If this function is called within a loop or a function
-            composed of several operations, atomicity cannot be guaranteed unless this flag is set to True.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship was removed successfully or a SecurityError code otherwise.
-        """
-        return self.remove_policy_in_role(role_id=role_id, policy_id=policy_id, atomic=atomic)
-
-    def remove_all_policies_in_role(self, role_id: int) -> Union[bool, int]:
-        """Remove all relationships between a specified role and its policies.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationships were removed successfully or a SecurityError code otherwise.
-        """
-        try:
-            if int(role_id) > MAX_ID_RESERVED:
-                policies = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first().policies
-                for policy in policies:
-                    if self.remove_policy_in_role(role_id=role_id, policy_id=policy.id, atomic=False) is not True:
-                        return SecurityError.RELATIONSHIP_ERROR
-                self.session.commit()
-                return True
-        except (IntegrityError, TypeError):
-            self.session.rollback()
-            return False
-
-    def remove_all_roles_in_policy(self, policy_id: int) -> bool:
-        """Remove all relationships between a specified policy and the roles it belongs to.
-
-        Parameters
-        ----------
-        policy_id : int
-            ID of the policy.
-
-        Returns
-        -------
-        bool
-            True if the relationships were removed successfully or a SecurityError code otherwise.
-        """
-        try:
-            if int(policy_id) > MAX_ID_RESERVED:
-                roles = self.session.scalars(select(Policies).filter_by(id=policy_id).limit(1)).first().roles
-                for rol in roles:
-                    self.remove_policy_in_role(role_id=rol.id, policy_id=policy_id, atomic=False)
-                self.session.commit()
-                return True
-        except (IntegrityError, TypeError):
-            self.session.rollback()
-            return False
-
-    def replace_role_policy(self, role_id: int, current_policy_id: int, new_policy_id: int) -> Union[int, bool]:
-        """Replace an existing relationship with another one.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-        current_policy_id : int
-            ID of a policy related to the role.
-        new_policy_id : int
-            ID of the new policy to relate to the role.
-
-        Returns
-        -------
-        Union[int, bool]
-            True if the relationship was replaced successfully, False or SecurityError code otherwise.
-        """
-        if int(role_id) > MAX_ID_RESERVED and \
-                self.exist_role_policy(role_id=role_id, policy_id=current_policy_id) and \
-                self.session.scalars(select(Policies).filter_by(id=new_policy_id).limit(1)).first() is not None:
-            if self.remove_policy_in_role(role_id=role_id, policy_id=current_policy_id, atomic=False) is not True or \
-                    self.add_policy_to_role(role_id=role_id, policy_id=new_policy_id, atomic=False) is not True:
-                return SecurityError.RELATIONSHIP_ERROR
-            self.session.commit()
-            return True
-
-        return False
 
 
 class RolesRulesManager(RBACManager):
@@ -2539,84 +2178,6 @@ class RolesRulesManager(RBACManager):
             self.session.rollback()
             return SecurityError.INVALID
 
-    def get_all_rules_from_role(self, role_id: int) -> Union[list, bool]:
-        """Get all the rules related to the specified role.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-
-        Returns
-        -------
-        Union[list, bool]
-            List of rules related to the role or False if the operation failed.
-        """
-        try:
-            rule_roles = self.session.scalars(
-                select(RolesRules).filter_by(role_id=role_id).order_by(RolesRules.id)).all()
-            rules = list()
-            for relation in rule_roles:
-                rules.append(self.session.scalars(select(Rules).filter_by(id=relation.rule_id).limit(1)).first())
-            return rules
-        except (IntegrityError, AttributeError):
-            self.session.rollback()
-            return False
-
-    def get_all_roles_from_rule(self, rule_id: int) -> Union[list, bool]:
-        """Get all the roles related to the specified rule.
-
-        Parameters
-        ----------
-        rule_id : int
-            ID of the role.
-
-        Returns
-        -------
-        Union[list, bool]
-            List of roles related to the rule or False if the operation failed.
-        """
-        try:
-            role_rules = self.session.scalars(
-                select(RolesRules).filter_by(rule_id=rule_id).order_by(RolesRules.id)).all()
-            roles = list()
-            for relation in role_rules:
-                roles.append(self.session.scalars(select(Roles).filter_by(id=relation.role_id).limit(1)).first())
-            return roles
-        except (IntegrityError, AttributeError):
-            self.session.rollback()
-            return False
-
-    def exist_role_rule(self, role_id: int, rule_id: int) -> Union[bool, int]:
-        """Check if the relationship between a specified role and a specified rule exists.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-        rule_id : int
-            ID of the rule.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship exists, False or a SecurityError code otherwise.
-        """
-        try:
-            rule = self.session.scalars(select(Rules).filter_by(id=rule_id).limit(1)).first()
-            if rule is None:
-                return SecurityError.RULE_NOT_EXIST
-            role = self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first()
-            if role is None:
-                return SecurityError.ROLE_NOT_EXIST
-            match = role.rules.filter_by(id=rule_id).first()
-            if match is not None:
-                return True
-            return False
-        except IntegrityError:
-            self.session.rollback()
-            return False
-
     def remove_rule_in_role(self, rule_id: int, role_id: int, atomic: bool = True) -> Union[bool, int]:
         """Remove a relationship between a specified rule and a specified role if both exist.
 
@@ -2656,98 +2217,6 @@ class RolesRulesManager(RBACManager):
         except IntegrityError:
             self.session.rollback()
             return SecurityError.INVALID
-
-    def remove_role_in_rule(self, rule_id: int, role_id: int, atomic: bool = True) -> Union[bool, int]:
-        """Remove a relationship between a specified rule and a specified role if both exist.
-
-        Parameters
-        ----------
-        rule_id : int
-            ID of the rule.
-        role_id : int
-            ID of the role.
-        atomic : bool
-            Flag used to indicate the atomicity of the operation. If this function is called within a loop or a function
-            composed of several operations, atomicity cannot be guaranteed unless this flag is set to True.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship was removed successfully or a SecurityError code if the operation failed.
-        """
-        return self.remove_rule_in_role(rule_id=rule_id, role_id=role_id, atomic=atomic)
-
-    def remove_all_roles_in_rule(self, rule_id: int) -> Union[bool, int]:
-        """Remove all relationships between a specified rule and its roles.
-
-        Parameters
-        ----------
-        rule_id : int
-            ID of the rule
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationships were removed successfully, False or a SecurityError code otherwise.
-        """
-        try:
-            if int(rule_id) > MAX_ID_RESERVED:
-                self.session.scalars(select(Rules).filter_by(id=rule_id).limit(1)).first().roles = list()
-                self.session.commit()
-                return True
-            return SecurityError.ADMIN_RESOURCES
-        except (IntegrityError, TypeError):
-            self.session.rollback()
-            return False
-
-    def remove_all_rules_in_role(self, role_id: int) -> bool:
-        """Remove all relationships between a specified role and its rules.
-
-        Parameters
-        ----------
-        role_id : int
-            ID of the role.
-
-        Returns
-        -------
-        bool
-            True if the relationships were removed successfully, False otherwise.
-        """
-        try:
-            if int(role_id) > MAX_ID_RESERVED:
-                self.session.scalars(select(Roles).filter_by(id=role_id).limit(1)).first().rules = list()
-                self.session.commit()
-                return True
-        except (IntegrityError, TypeError):
-            self.session.rollback()
-            return False
-
-    def replace_rule_role(self, rule_id: int, current_role_id: int, new_role_id: int) -> Union[bool, int]:
-        """Replace an existing relationship between a specified rule and a specified role with another one.
-
-        Parameters
-        ----------
-        rule_id : int
-            ID of the rule.
-        current_role_id : int
-            ID of the related role to be replaced.
-        new_role_id : int
-            ID of the role to be replaced in the relationship.
-
-        Returns
-        -------
-        Union[bool, int]
-            True if the relationship was replaced successfully, False or a SecurityError code otherwise.
-        """
-        if current_role_id > MAX_ID_RESERVED and self.exist_role_rule(rule_id=rule_id, role_id=current_role_id) \
-                and self.session.session.scalars(select(Roles).filter_by(id=new_role_id).limit(1)).first() is not None:
-            if self.remove_role_in_rule(rule_id=rule_id, role_id=current_role_id, atomic=False) is not True or \
-                    self.add_rule_to_role(rule_id=rule_id, role_id=new_role_id, atomic=False) is not True:
-                return SecurityError.RELATIONSHIP_ERROR
-
-            return True
-
-        return False
 
 
 class DatabaseManager:
@@ -2803,21 +2272,35 @@ class DatabaseManager:
         """
         return str(self.sessions[database].execute(text("pragma user_version")).first()[0])
 
-    def insert_default_resources(self, database: str):
+    def insert_default_resources(self, database: str, passwords: Optional[dict] = None):
         """Insert default security resources into the given database.
 
         Parameters
         ----------
         database : str
             Name of the stored database.
+        passwords : dict, optional
+            Mapping of default username to the password to seed it with, supplied by the credential
+            resolver. A user absent from the mapping is seeded with a freshly generated password.
+
+        Notes
+        -----
+        `users.yaml` carries no password: one shipped in a packaged file would be a password every
+        installation shares. A user without a supplied value therefore gets a generated one, which
+        makes a deployment that bypasses the resolver entirely still end up unique rather than
+        falling back to a known default.
         """
+        passwords = passwords or {}
+
         # Create default users if they don't exist yet
         with open(os.path.join(DEFAULT_RBAC_RESOURCES, "users.yaml"), 'r') as stream:
             default_users = yaml.safe_load(stream)
 
             with AuthenticationManager(self.sessions[database]) as auth:
                 for d_username, payload in default_users[next(iter(default_users))].items():
-                    auth.add_user(username=d_username, password=payload['password'], check_default=False)
+                    auth.add_user(username=d_username,
+                                  password=passwords.get(d_username) or generate_password(),
+                                  check_default=False)
                     auth.edit_run_as(user_id=auth.get_user(username=d_username)['id'],
                                      allow_run_as=payload['allow_run_as'])
 
@@ -2960,7 +2443,7 @@ class DatabaseManager:
         old_users = self.get_data(source, User, User.id, from_id=from_id, to_id=to_id)
         with AuthenticationManager(self.sessions[target]) as auth_manager:
             for user in old_users:
-                if user.id in (WAZUH_USER_ID, WAZUH_WUI_USER_ID):
+                if user.id in (WAZUH_USER_ID, WAZUH_INTERNAL_CLIENT_USER_ID):
                     auth_manager.update_user(user.id, user.password, hashed_password=True)
                     continue
                 
@@ -2983,7 +2466,7 @@ class DatabaseManager:
                                           check_default=False)
         
         # This is to avoid an error when trying to update default users roles, policies and rules
-        if from_id == WAZUH_USER_ID and to_id == WAZUH_WUI_USER_ID:
+        if from_id == WAZUH_USER_ID and to_id == WAZUH_INTERNAL_CLIENT_USER_ID:
             return
 
         old_roles = self.get_data(source, Roles, Roles.id, from_id=from_id, to_id=to_id)
@@ -3181,10 +2664,17 @@ class DatabaseManager:
         self.sessions[database].execute(text(f'pragma user_version={version}'))
 
 
-def check_database_integrity():
+def check_database_integrity(passwords: Optional[dict] = None):
     """Check RBAC database integrity.
     If the database does not exist, it must be created properly.
     If the database exists, the RBAC DB migration process is applied.
+
+    Parameters
+    ----------
+    passwords : dict, optional
+        Mapping of default username to the password to seed it with, supplied by the credential
+        resolver. Only consulted when the database does not exist yet: an already-seeded database
+        is never reseeded, so the keys are ignored from that point on however they are set.
 
     Raises
     ------
@@ -3213,6 +2703,9 @@ def check_database_integrity():
             logger.info(f"{DB_FILE} file was detected")
             _set_permissions_and_ownership(DB_FILE)
             db_manager.connect(DB_FILE)
+            # Create the tables added since the database was created. `create_all` skips the ones
+            # that already exist and never alters them, so this touches no data.
+            db_manager.create_database(DB_FILE)
             current_version = int(db_manager.get_database_version(DB_FILE))
             expected_version = CURRENT_ORM_VERSION
 
@@ -3224,7 +2717,9 @@ def check_database_integrity():
                 # Remove tmp database if present
                 os.path.exists(DB_FILE_TMP) and os.remove(DB_FILE_TMP)
 
-                # Create new tmp database and populate it with default resources
+                # Create new tmp database and populate it with default resources. The passwords
+                # generated here are throwaway: migrate_data() below copies the existing users
+                # across with their hashes intact, so an upgrade never changes a credential.
                 db_manager.connect(DB_FILE_TMP)
                 db_manager.create_database(DB_FILE_TMP)
                 _set_permissions_and_ownership(DB_FILE_TMP)
@@ -3232,7 +2727,7 @@ def check_database_integrity():
 
                 # Migrate data from old database
                 db_manager.migrate_data(source=DB_FILE, target=DB_FILE_TMP, from_id=WAZUH_USER_ID,
-                                        to_id=WAZUH_WUI_USER_ID)
+                                        to_id=WAZUH_INTERNAL_CLIENT_USER_ID)
                 db_manager.migrate_data(source=DB_FILE, target=DB_FILE_TMP, from_id=CLOUD_RESERVED_RANGE,
                                         to_id=MAX_ID_RESERVED)
                 db_manager.migrate_data(source=DB_FILE, target=DB_FILE_TMP, from_id=MAX_ID_RESERVED + 1)
@@ -3251,7 +2746,7 @@ def check_database_integrity():
             db_manager.connect(DB_FILE)
             db_manager.create_database(DB_FILE)
             _set_permissions_and_ownership(DB_FILE)
-            db_manager.insert_default_resources(DB_FILE)
+            db_manager.insert_default_resources(DB_FILE, passwords=passwords)
             db_manager.set_database_version(DB_FILE, CURRENT_ORM_VERSION)
             db_manager.close_sessions()
             logger.info(f"{DB_FILE} database created successfully")

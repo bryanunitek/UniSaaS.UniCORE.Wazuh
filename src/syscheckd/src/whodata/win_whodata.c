@@ -1,6 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
- * June 13, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,6 +9,7 @@
 #include "shared.h"
 #include "hash_op.h"
 #include "syscheck.h"
+#include "file.h"
 #include "syscheck_op.h"
 
 #ifdef WIN_WHODATA
@@ -138,6 +138,17 @@ int check_object_sacl(char *obj, int is_file);
  * @retval 2: if we cannot allocate the everyone_sid variable
  */
 int is_valid_sacl(PACL sacl, int is_file);
+
+/**
+ * @brief Checks if a SACL has an audit ACE that applies to the object and, for a directory, to every file and subfolder below it
+ *
+ * @param sacl PACL with the sacl to be checked
+ * @param is_file 1 if the object is a file, 0 if it is a directory
+ *
+ * @pre everyone_sid is set
+ * @return 1 if the SACL has that ACE, 0 if it does not or cannot be read
+ */
+STATIC int has_effective_audit_ace(PACL sacl, int is_file);
 
 // Whodata list operations
 char *get_whodata_path(const short unsigned int *win_path);
@@ -380,6 +391,42 @@ int is_valid_sacl(PACL sacl, int is_file) {
         }
     }
     return 1;
+}
+
+STATIC int has_effective_audit_ace(PACL sacl, int is_file) {
+    SYSTEM_AUDIT_ACE *ace;
+    DWORD i;
+
+    if (!sacl) {
+        return 0;
+    }
+
+    for (i = 0; i < sacl->AceCount; i++) {
+        // On failure the SACL is rewritten, and w_update_sacl() logs the error when it copies the ACEs
+        if (!GetAce(sacl, i, (LPVOID*)&ace)) {
+            return 0;
+        }
+
+        // Conditional (callback) audit ACEs only audit some accesses, and inherit-only ACEs do not apply to the object
+        if (ace->Header.AceType != SYSTEM_AUDIT_ACE_TYPE ||
+            !(ace->Header.AceFlags & SUCCESSFUL_ACCESS_ACE_FLAG) ||
+            (ace->Header.AceFlags & INHERIT_ONLY_ACE) ||
+            (ace->Mask & criteria) != criteria) {
+            continue;
+        }
+
+        // A directory must pass the ACE to its files and subfolders, and they to theirs
+        if (!is_file && ((ace->Header.AceFlags & inherit_flag) != inherit_flag ||
+                         (ace->Header.AceFlags & NO_PROPAGATE_INHERIT_ACE))) {
+            continue;
+        }
+
+        if (EqualSid((PSID)&ace->SidStart, everyone_sid)) {
+            return 1;
+        }
+    }
+
+    return 0;
 }
 
 int set_privilege(HANDLE hdle, LPCTSTR privilege, int enable) {
@@ -788,10 +835,8 @@ unsigned long WINAPI whodata_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action, __attr
                 }
 
                 w_rwlock_rdlock(&syscheck.directories_lock);
-                configuration = fim_configuration_directory(w_evt->path);
+                configuration = fim_configuration_directory(w_evt->path, true, syscheck.directories);
                 if (configuration == NULL) {
-                    mdebug2(FIM_CONFIGURATION_NOTFOUND, "file", w_evt->path);
-
                     if (!(mask & (FILE_APPEND_DATA | FILE_WRITE_DATA))) {
                         // Discard the file or directory if its monitoring has not been activated
                         mdebug2(FIM_WHODATA_NOT_ACTIVE, w_evt->path);
@@ -901,8 +946,7 @@ unsigned long WINAPI whodata_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action, __attr
 
                 // Check if is a valid directory
                 w_rwlock_rdlock(&syscheck.directories_lock);
-                if (fim_configuration_directory(w_evt->path) == NULL) {
-                    mdebug2(FIM_CONFIGURATION_NOTFOUND, "file", w_evt->path);
+                if (fim_configuration_directory(w_evt->path, false, syscheck.directories) == NULL) {
                     mdebug2(FIM_WHODATA_DIRECTORY_DISCARDED, w_evt->path);
                     w_evt->scan_directory = 2;
                     w_rwlock_unlock(&syscheck.directories_lock);
@@ -1454,7 +1498,7 @@ int whodata_hash_add(OSHash *table, char *id, void *data, char *tag) {
 
 void notify_SACL_change(char *dir) {
     char msg_alert[OS_SIZE_1024 + 1];
-    snprintf(msg_alert, OS_SIZE_1024, "ossec: Audit: The SACL of '%s' has been modified and can no longer be scanned in whodata mode.", dir);
+    snprintf(msg_alert, OS_SIZE_1024, "wazuh: Audit: The SACL of '%s' has been modified and can no longer be scanned in whodata mode.", dir);
     SendMSG(syscheck.queue, msg_alert, "syscheck", LOCALFILE_MQ);
 }
 
@@ -1714,7 +1758,7 @@ int whodata_check_arch() {
     return retval;
 }
 
-int w_update_sacl(const char *obj_path) {
+int w_update_sacl(const char *obj_path, int is_file) {
     SYSTEM_AUDIT_ACE *ace = NULL;
     SID_IDENTIFIER_AUTHORITY world_auth = {SECURITY_WORLD_SID_AUTHORITY};
     HANDLE hdle = NULL;
@@ -1754,6 +1798,12 @@ int w_update_sacl(const char *obj_path) {
 
     if (result = utf8_GetNamedSecurityInfo(obj_path, SE_FILE_OBJECT, SACL_SECURITY_INFORMATION, NULL, NULL, NULL, &old_sacl, &security_descriptor), result != ERROR_SUCCESS) {
         merror(FIM_ERROR_WHODATA_GETNAMEDSECURITY, result);
+        goto end;
+    }
+
+    // Rewriting a SACL that already has the audit ACE makes Windows record a security change on the object
+    if (has_effective_audit_ace(old_sacl, is_file)) {
+        retval = 0;
         goto end;
     }
 

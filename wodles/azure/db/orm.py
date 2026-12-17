@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute
 # it and/or modify it under the terms of GPLv2
@@ -70,6 +70,15 @@ class StorageBlobOffset(Base):
     blob = Column(Text, primary_key=True)
     creation_time = Column(Text, nullable=False)
     processed_bytes = Column(Integer, nullable=False)
+
+
+class LogAnalyticsIngestion(Base):
+    """Ingestion time and TimeGenerated of the last record processed for each Log Analytics query, in the order the
+    results are sorted, so later runs also get the records ingested after a run with an older TimeGenerated."""
+    __tablename__ = 'log_analytics_ingestion'
+    md5 = Column(Text, primary_key=True)
+    ingestion_time = Column(Text, nullable=False)
+    time_generated = Column(Text, nullable=False)
 
 
 class AzureORMError(Exception):
@@ -214,13 +223,61 @@ def update_row(table: Base, md5: str, min_date: str, max_date: str, query: str =
         raise AzureORMError(str(e))
 
 
+def get_ingestion_cursor(md5: str) -> Optional[LogAnalyticsIngestion]:
+    """Get the last record processed for a Log Analytics query.
+
+    Parameters
+    ----------
+    md5 : str
+        md5 value of the workspace and query.
+
+    Returns
+    -------
+    Optional[LogAnalyticsIngestion]
+        The row object if present, None otherwise.
+
+    Raises
+    ------
+    AzureORMError
+    """
+    try:
+        return session.scalars(select(LogAnalyticsIngestion).filter_by(md5=md5)).first()
+    except (IntegrityError, OperationalError, AttributeError) as e:
+        raise AzureORMError(str(e))
+
+
+def set_ingestion_cursor(md5: str, ingestion_time: str, time_generated: str):
+    """Store the last record processed for a Log Analytics query.
+
+    Parameters
+    ----------
+    md5 : str
+        md5 value of the workspace and query.
+    ingestion_time : str
+        Ingestion time of the record.
+    time_generated : str
+        TimeGenerated of the record.
+
+    Raises
+    ------
+    AzureORMError
+    """
+    try:
+        session.merge(LogAnalyticsIngestion(md5=md5, ingestion_time=ingestion_time, time_generated=time_generated))
+        session.commit()
+    except (IntegrityError, OperationalError, StatementError) as e:
+        session.rollback()
+        raise AzureORMError(str(e))
+
+
 def get_blob_offset(md5: str, container: str, blob: str) -> Optional[StorageBlobOffset]:
     """Get the offset stored for a blob.
 
     Parameters
     ----------
     md5 : str
-        md5 value of the storage account name.
+        Key of the offsets: the md5 value of the storage account name, or the one of the bookmark of a block with
+        date fields in its path.
     container : str
         Name of the container holding the blob.
     blob : str
@@ -249,7 +306,8 @@ def set_blob_offset(md5: str, container: str, blob: str, creation_time: str, pro
     Parameters
     ----------
     md5 : str
-        md5 value of the storage account name.
+        Key of the offsets: the md5 value of the storage account name, or the one of the bookmark of a block with
+        date fields in its path.
     container : str
         Name of the container holding the blob.
     blob : str
@@ -275,13 +333,49 @@ def set_blob_offset(md5: str, container: str, blob: str, creation_time: str, pro
         raise AzureORMError(str(e))
 
 
+def copy_blob_offsets(source_md5: str, target_md5: str, container: str, prefixes: list):
+    """Copy the offsets stored under a key for the blobs under the given prefixes to another key, keeping the ones
+    already stored under it.
+
+    Parameters
+    ----------
+    source_md5 : str
+        Key of the offsets to copy.
+    target_md5 : str
+        Key to copy the offsets to.
+    container : str
+        Name of the container holding the blobs.
+    prefixes : list
+        Only offsets of blobs whose name starts with one of these prefixes are copied.
+
+    Raises
+    ------
+    AzureORMError
+    """
+    try:
+        rows = session.scalars(select(StorageBlobOffset).filter_by(md5=source_md5, container=container)).all()
+        for row in rows:
+            if row.blob.startswith(tuple(prefixes)) and get_blob_offset(target_md5, container, row.blob) is None:
+                session.add(
+                    StorageBlobOffset(
+                        md5=target_md5, container=container, blob=row.blob, creation_time=row.creation_time,
+                        processed_bytes=row.processed_bytes
+                    )
+                )
+        session.commit()
+    except (IntegrityError, OperationalError, StatementError, AzureORMError) as e:
+        session.rollback()
+        raise AzureORMError(str(e))
+
+
 def delete_stale_blob_offsets(md5: str, container: str, prefix: Optional[str], keep: set):
     """Delete the offsets stored for the blobs under the prefix that are not in the given set.
 
     Parameters
     ----------
     md5 : str
-        md5 value of the storage account name.
+        Key of the offsets: the md5 value of the storage account name, or the one of the bookmark of a block with
+        date fields in its path.
     container : str
         Name of the container holding the blobs.
     prefix : Optional[str]

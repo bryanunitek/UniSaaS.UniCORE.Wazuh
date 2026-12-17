@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,11 +11,11 @@
 #include "firefox.hpp"
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
-#include "filesystemHelper.h"
-#include <unistd.h>
-#include <sys/stat.h>
+
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 class MockBrowserExtensionsWrapper : public IBrowserExtensionsWrapper
 {
@@ -36,7 +36,7 @@ static std::string fixtureOwner(const std::string& path)
 TEST(FirefoxAddonsTests, NumberOfExtensions)
 {
     auto mockAddonsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
-    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "linux");
+    std::string mockHomePath = (std::filesystem::path(__FILE__).parent_path() / "linux").string();
 
     EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return(fixtureOwner(mockHomePath)));
@@ -49,7 +49,7 @@ TEST(FirefoxAddonsTests, NumberOfExtensions)
 TEST(FirefoxAddonsTests, CollectReturnsExpectedJson)
 {
     auto mockAddonsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
-    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "linux");
+    std::string mockHomePath = (std::filesystem::path(__FILE__).parent_path() / "linux").string();
 
     EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return(fixtureOwner(mockHomePath)));
@@ -110,8 +110,9 @@ namespace
         const std::string realProfile = layout == AddonsLayout::SYMLINKED_PROFILE ? root + "/outside/abc.default" : profile;
         const std::string mkdirCmd = "mkdir -p '" + firefoxDir + "' '" + realProfile + "'";
 
-        const std::string source = Utils::joinPaths(Utils::getParentPath((__FILE__)),
-                                                    "linux/mock-user/snap/firefox/common/.mozilla/firefox/pwd5bwxx.default/extensions.json");
+        const std::string source = (std::filesystem::path(__FILE__).parent_path() /
+                                    "linux/mock-user/snap/firefox/common/.mozilla/firefox/pwd5bwxx.default/extensions.json")
+                                   .string();
         bool ready = std::system(mkdirCmd.c_str()) == 0;
 
         if (ready && layout == AddonsLayout::SYMLINKED_FILE)

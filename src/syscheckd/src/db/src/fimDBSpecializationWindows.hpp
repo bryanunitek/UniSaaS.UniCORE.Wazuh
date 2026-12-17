@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck
- * Copyright (C) 2022, Wazuh Inc.
- * March 6, 2022.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -23,4 +22,3 @@ class WindowsSpecialization final
 };
 
 #endif // _FIMDB_OS_WINDOWS_SPECIALIZATION_H
-

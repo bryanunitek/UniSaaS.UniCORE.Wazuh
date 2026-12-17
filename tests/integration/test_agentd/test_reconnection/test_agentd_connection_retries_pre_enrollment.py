@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -9,8 +9,8 @@ type: integration
 
 brief: The 'wazuh-agentd' program is the client-side daemon that communicates with the server.
        The objective is to check that, with different states in the 'clients.keys' file,
-       the agent successfully enrolls after losing connection with the 'wazuh-remoted' daemon.
-       The wazuh-remoted program is the server side daemon that communicates with the agents.
+       the agent successfully enrolls after losing connection with the 'wazuh-manager-remoted' daemon.
+       The wazuh-manager-remoted program is the server side daemon that communicates with the agents.
 
 components:
     - agentd
@@ -20,8 +20,8 @@ targets:
 
 daemons:
     - wazuh-agentd
-    - wazuh-authd
-    - wazuh-remoted
+    - wazuh-manager-authd
+    - wazuh-manager-remoted
 
 os_platform:
     - linux
@@ -54,7 +54,7 @@ import sys
 from wazuh_testing.constants.platforms import WINDOWS
 from wazuh_testing.modules.agentd.configuration import AGENTD_DEBUG, AGENTD_WINDOWS_DEBUG, AGENTD_TIMEOUT
 from wazuh_testing.modules.agentd.patterns import *
-from wazuh_testing.tools.simulators.remoted_simulator import RemotedSimulator
+from wazuh_testing.tools.simulators.remoted_simulator import DEFAULT_MANAGER_ENDPOINT_PREFIX, RemotedSimulator
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
 
 from . import CONFIGS_PATH, TEST_CASES_PATH
@@ -72,7 +72,7 @@ config_parameters, test_metadata, test_cases_ids = get_test_cases_data(cases_pat
 test_configuration = load_configuration_template(configs_path, config_parameters, test_metadata)
 
 if sys.platform == WINDOWS:
-    local_internal_options = {AGENTD_WINDOWS_DEBUG: '0'}
+    local_internal_options = {AGENTD_WINDOWS_DEBUG: '2'}
 else:
     local_internal_options = {AGENTD_DEBUG: '2'}
 local_internal_options.update({AGENTD_TIMEOUT: '5'})
@@ -84,9 +84,9 @@ daemons_handler_configuration = {'all_daemons': True}
 def test_agentd_connection_retries_pre_enrollment(test_metadata, set_wazuh_configuration, configure_local_internal_options,
                                                   truncate_monitored_files, clean_keys, add_keys, daemons_handler):
     '''
-    description: Check how the agent behaves when the 'wazuh-remoted' daemon is not available
+    description: Check how the agent behaves when the 'wazuh-manager-remoted' daemon is not available
                  and performs multiple connection attempts to it. For this, the agent starts
-                 with keys but the 'wazuh-remoted' daemon is not available for several seconds,
+                 with keys but the 'wazuh-manager-remoted' daemon is not available for several seconds,
                  then the agent performs multiple connection retries before requesting a new enrollment.
 
                  This test covers and check the scenario of Agent starting with keys but Remoted is not
@@ -125,10 +125,10 @@ def test_agentd_connection_retries_pre_enrollment(test_metadata, set_wazuh_confi
 
     input_description: An external YAML file (wazuh_conf.yaml) includes configuration settings for the agent.
                        Two test cases are found in the test module and include parameters
-                       for the environment setup using the TCP and UDP protocols.
+                       for the environment setup using the TCP protocols.
 
     expected_output:
-        - r'Connected to the server'
+        - r'https_client startup accepted'
 
     tags:
         - simulator
@@ -136,7 +136,7 @@ def test_agentd_connection_retries_pre_enrollment(test_metadata, set_wazuh_confi
         - keys
     '''
     # Start RemotedSimulator
-    remoted_server = RemotedSimulator(protocol = test_metadata['PROTOCOL'])
+    remoted_server = RemotedSimulator(prefix=DEFAULT_MANAGER_ENDPOINT_PREFIX)
     try:
         remoted_server.start()
 

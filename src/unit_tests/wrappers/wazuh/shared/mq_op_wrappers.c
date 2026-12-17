@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <cmocka.h>
 
 int __wrap_SendMSG(__attribute__((unused)) int queue, const char *message, const char *locmsg, char loc) {
@@ -21,6 +22,7 @@ int __wrap_SendMSG(__attribute__((unused)) int queue, const char *message, const
 }
 
 int __wrap_SendMSGPredicated(int queue, const char *message, const char *locmsg, char loc, bool (*fn_ptr)()) {
+    check_expected(queue);
     check_expected(message);
     check_expected(locmsg);
     check_expected(loc);
@@ -41,6 +43,26 @@ void expect_StartMQ_call(const char *qpath, int type, int ret) {
     will_return(__wrap_StartMQ, ret);
 }
 
+int __wrap_StartMQPredicated(const char *path, short int type, __attribute__((unused)) short int n_attempts, bool (*fn_ptr)()) {
+    check_expected(path);
+    check_expected(type);
+    check_expected_ptr(fn_ptr);
+    return mock();
+}
+
+int __wrap_MQReconnectPredicated(const char *path, bool (*fn_ptr)()) {
+    check_expected(path);
+    check_expected_ptr(fn_ptr);
+    return mock();
+}
+
+void expect_StartMQPredicated_call(const char *qpath, int type, bool (*fn_ptr)(), int ret) {
+    expect_string(__wrap_StartMQPredicated, path, qpath);
+    expect_value(__wrap_StartMQPredicated, type, type);
+    expect_value(__wrap_StartMQPredicated, fn_ptr, fn_ptr);
+    will_return(__wrap_StartMQPredicated, ret);
+}
+
 void expect_SendMSG_call(const char *message, const char *locmsg, char loc, int ret) {
     expect_string(__wrap_SendMSG, message, message);
     expect_string(__wrap_SendMSG, locmsg, locmsg);
@@ -49,6 +71,7 @@ void expect_SendMSG_call(const char *message, const char *locmsg, char loc, int 
 }
 
 void expect_SendMSGPredicated_call(const char *message, const char *locmsg, char loc, bool (*fn_ptr)(), int ret) {
+    expect_any(__wrap_SendMSGPredicated, queue);
     expect_string(__wrap_SendMSGPredicated, message, message);
     expect_string(__wrap_SendMSGPredicated, locmsg, locmsg);
     expect_value(__wrap_SendMSGPredicated, loc, loc);

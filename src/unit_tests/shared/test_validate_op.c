@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,12 +15,11 @@
 #include <string.h>
 #include <stdlib.h>
 
-#include "../../headers/shared.h"
-#include "../../headers/validate_op.h"
+#include "shared.h"
+#include "validate_op.h"
 #include "../wrappers/wazuh/shared/expression_wrappers.h"
 #include "../wrappers/wazuh/os_net/os_net_wrappers.h"
-#include "../wrappers/wazuh/shared/debug_op_wrappers.h"
-#include "../../shared/validate_op.c"
+#include "../../shared/src/validate_op.c"
 
 /* tests */
 
@@ -1402,53 +1401,359 @@ void OS_GetIPv4FromIPv6_empty_group(void **state) {
     assert_int_equal(ret, 0);
 }
 
-/* getDefine_String */
-
-static void write_defines(const char *file, const char *content)
+/* validate_op.c points the defines files at the working directory under WAZUH_UNIT_TESTING, so the
+ * real reader can be driven with a real file. Only the local one is written: an absent key falls
+ * through to "./internal_options.conf", and a missing defines file is not an error. */
+static int setup_local_defines(void **state)
 {
-    FILE *fp = fopen(file, "w");
+    (void)state;
+
+    FILE *fp = fopen("./local_internal_options.conf", "w");
+    assert_non_null(fp);
+    fputs("agent.blank_value=\n"
+          "agent.good_value=7\n"
+          "agent.negative_value=-5\n"
+          "agent.lone_minus=-\n"
+          "agent.inner_minus=1-2\n"
+          "agent.wraps_to_two=4294967298\n"
+          "agent.wraps_to_zero=4294967296\n"
+          "agent.past_long_long=99999999999999999999\n"
+          "agent.below_int_min=-2147483649\n"
+          "agent.int_max=2147483647\n"
+          "agent.plus_sign=+5\n",
+          fp);
+    fclose(fp);
+
+    return 0;
+}
+
+static int teardown_local_defines(void **state)
+{
+    (void)state;
+
+    unlink("./local_internal_options.conf");
+
+    return 0;
+}
+
+/* An unparseable line of the defines file is reported by its line number and the file path only.
+ * Line numbers count logical lines (up to the newline), whatever the length of the line. */
+static void write_local_defines_bytes(const char *data, size_t len)
+{
+    FILE *fp = fopen("./local_internal_options.conf", "w");
+    assert_non_null(fp);
+    assert_int_equal(fwrite(data, 1, len, fp), len);
+    fclose(fp);
+}
+
+#define LOCAL_DEFINES_MSG(n) "(1119): Invalid line " #n " on file './local_internal_options.conf'."
+
+void read_file_reports_line_without_dot_by_number(void **state)
+{
+    (void)state;
+    const char data[] = "# c\n\nNODOT secret\nagent.good_value=7\n";
+
+    unlink("./internal_options.conf");
+    write_local_defines_bytes(data, sizeof(data) - 1);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(3));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+}
+
+void read_file_reports_line_without_equal_by_number(void **state)
+{
+    (void)state;
+    const char data[] = "agent.good_value secret\nagent.good_value=7\n";
+
+    unlink("./internal_options.conf");
+    write_local_defines_bytes(data, sizeof(data) - 1);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+}
+
+/* A line longer than the read buffer is read in chunks; every chunk carries the number of that one line. */
+void read_file_counts_a_long_line_once(void **state)
+{
+    (void)state;
+    char data[3000 + sizeof("\nNODOT\nagent.good_value=7\n")];
+    size_t len = 0;
+
+    memset(data, 'x', 3000);
+    len = 3000;
+    memcpy(data + len, "\nNODOT\nagent.good_value=7\n", sizeof("\nNODOT\nagent.good_value=7\n") - 1);
+    len += sizeof("\nNODOT\nagent.good_value=7\n") - 1;
+
+    unlink("./internal_options.conf");
+    write_local_defines_bytes(data, len);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+}
+
+/* Lines of exactly the buffer size (1023 bytes plus newline) and one byte less. */
+void read_file_counts_a_line_that_fills_the_buffer(void **state)
+{
+    (void)state;
+    char data[1023 + sizeof("\nNODOT\n")];
+    size_t len;
+
+    unlink("./internal_options.conf");
+
+    memset(data, 'x', 1023);
+    memcpy(data + 1023, "\nNODOT\n", sizeof("\nNODOT\n") - 1);
+    len = 1023 + sizeof("\nNODOT\n") - 1;
+    write_local_defines_bytes(data, len);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+
+    memset(data, 'x', 1022);
+    memcpy(data + 1022, "\nNODOT\n", sizeof("\nNODOT\n") - 1);
+    len = 1022 + sizeof("\nNODOT\n") - 1;
+    write_local_defines_bytes(data, len);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+void read_file_counts_a_line_with_a_nul_byte(void **state)
+{
+    (void)state;
+    const char data_a[] = "ab\0cd\nNODOT\n";
+    const char data_b[] = "\0abc\nNODOT\n";
+
+    unlink("./internal_options.conf");
+
+    write_local_defines_bytes(data_a, sizeof(data_a) - 1);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+
+    write_local_defines_bytes(data_b, sizeof(data_b) - 1);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+void read_file_reports_last_line_without_newline(void **state)
+{
+    (void)state;
+    const char data[] = "remoted.other=1\nagent.other=1\nNODOT";
+
+    unlink("./internal_options.conf");
+    write_local_defines_bytes(data, sizeof(data) - 1);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(3));
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+/* Refused: an empty value carries no digit, even where 0 would be in range. */
+void getDefine_Int_default_empty_value_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.blank_value: ''.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "blank_value", 0, 10, 5));
+}
+
+void getDefine_Int_default_absent_key_returns_default(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_default("agent", "never_written", 0, 10, 5), 5);
+}
+
+void getDefine_Int_default_present_value_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+}
+
+/* A negative value is read where the declared range allows it (e.g. wazuh_modules.task_nice). */
+void getDefine_Int_default_negative_value_in_range_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_default("agent", "negative_value", -20, 19, 0), -5);
+}
+
+void getDefine_Int_default_negative_value_out_of_range_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.negative_value: '-5'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "negative_value", 0, 10, 5));
+}
+
+void getDefine_Int_default_lone_minus_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.lone_minus: '-'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "lone_minus", -20, 19, 0));
+}
+
+void getDefine_Int_default_inner_minus_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.inner_minus: '1-2'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "inner_minus", -20, 19, 0));
+}
+
+/* A value past the int range is refused, never wrapped (4294967298 was read as 2, 4294967296 as 0). */
+void getDefine_Int_default_wrapping_value_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.wraps_to_two: '4294967298'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "wraps_to_two", 0, 2, 0));
+}
+
+void getDefine_Int_default_wrapping_to_zero_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.wraps_to_zero: '4294967296'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "wraps_to_zero", 0, 2, 0));
+}
+
+void getDefine_Int_default_past_long_long_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg,
+                  "(2302): Invalid definition for agent.past_long_long: '99999999999999999999'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "past_long_long", INT_MIN, INT_MAX, 0));
+}
+
+void getDefine_Int_default_below_int_min_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.below_int_min: '-2147483649'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "below_int_min", INT_MIN, INT_MAX, 0));
+}
+
+void getDefine_Int_default_int_max_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_default("agent", "int_max", 0, INT_MAX, 0), INT_MAX);
+}
+
+void getDefine_Int_default_plus_sign_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.plus_sign: '+5'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "plus_sign", 0, 10, 0));
+}
+
+#ifdef TEST_SERVER
+/* wazuh.thread_stack_size, through the real reader: pthreads_op.c's call resolves to the
+ * getDefine_Int_default() compiled above, which reads ./local_internal_options.conf. */
+static void write_local_defines(const char *content)
+{
+    FILE *fp = fopen("./local_internal_options.conf", "w");
     assert_non_null(fp);
     fputs(content, fp);
     fclose(fp);
 }
 
-static int teardown_defines(void **state)
+static int setup_thread_stack_size_absent(void **state)
 {
-    remove(OSSEC_DEFINES);
-    remove(OSSEC_LDEFINES);
+    (void)state;
+    write_local_defines("agent.good_value=7\n");
     return 0;
 }
 
-void test_getDefine_String(void **state)
+static int setup_thread_stack_size_valid(void **state)
 {
-    write_defines(OSSEC_DEFINES, "analysisd.rule_tree_memory_warning=25%\n");
-
-    char *value = getDefine_String("analysisd", "rule_tree_memory_warning");
-
-    assert_string_equal(value, "25%");
-    os_free(value);
+    (void)state;
+    write_local_defines("wazuh.thread_stack_size=4096\n");
+    return 0;
 }
 
-void test_getDefine_String_local(void **state)
+static int setup_thread_stack_size_out_of_range(void **state)
 {
-    write_defines(OSSEC_DEFINES, "analysisd.rule_tree_memory_warning=25%\n");
-    write_defines(OSSEC_LDEFINES, "analysisd.rule_tree_memory_warning=2G\n");
-
-    char *value = getDefine_String("analysisd", "rule_tree_memory_warning");
-
-    assert_string_equal(value, "2G");
-    os_free(value);
+    (void)state;
+    write_local_defines("wazuh.thread_stack_size=100\n");
+    return 0;
 }
 
-void test_getDefine_String_not_found(void **state)
+/* Absent on a manager: the 8192 KiB default, in bytes. */
+void w_thread_stack_size_absent_is_default(void **state)
 {
-    write_defines(OSSEC_DEFINES, "analysisd.decoder_order_size=256\n");
+    (void)state;
 
-    expect_string(__wrap__merror_exit, formatted_msg,
-                  "(2301): Definition not found for: 'analysisd.rule_tree_memory_warning'.");
-
-    expect_assert_failure(getDefine_String("analysisd", "rule_tree_memory_warning"));
+    assert_int_equal(w_thread_stack_size(), 8192 * 1024);
 }
+
+void w_thread_stack_size_present_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(w_thread_stack_size(), 4096 * 1024);
+}
+
+/* What every manager daemon's -t runs: a value its first thread would refuse is refused here. */
+void w_validate_shared_internal_options_refuses_out_of_range_stack_size(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for wazuh.thread_stack_size: '100'.");
+
+    expect_assert_failure(w_validate_shared_internal_options());
+}
+
+void w_validate_shared_internal_options_accepts_valid_stack_size(void **state)
+{
+    (void)state;
+
+    w_validate_shared_internal_options();
+}
+
+/* A running daemon keeps the stack size it validated at start: an out-of-range value written to the
+ * file afterwards neither changes its threads' stack size nor makes it exit when it starts a thread. */
+void w_thread_stack_size_in_use_ignores_later_edits(void **state)
+{
+    (void)state;
+
+    w_validate_shared_internal_options();
+    assert_int_equal(w_thread_stack_size_in_use(), 4096 * 1024);
+
+    write_local_defines("wazuh.thread_stack_size=100\n");
+
+    assert_int_equal(w_thread_stack_size_in_use(), 4096 * 1024);
+}
+#endif
 
 int main(void) {
 
@@ -1516,10 +1821,54 @@ int main(void) {
         cmocka_unit_test(OS_GetIPv4FromIPv6_compile_fail),
         cmocka_unit_test(OS_GetIPv4FromIPv6_match_fail),
         cmocka_unit_test(OS_GetIPv4FromIPv6_empty_group),
-        // Tests getDefine_String
-        cmocka_unit_test_teardown(test_getDefine_String, teardown_defines),
-        cmocka_unit_test_teardown(test_getDefine_String_local, teardown_defines),
-        cmocka_unit_test_teardown(test_getDefine_String_not_found, teardown_defines),
+        // Test _read_file line reporting
+        cmocka_unit_test_teardown(read_file_reports_line_without_dot_by_number, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_reports_line_without_equal_by_number, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_counts_a_long_line_once, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_counts_a_line_that_fills_the_buffer, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_counts_a_line_with_a_nul_byte, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_reports_last_line_without_newline, teardown_local_defines),
+        // Test getDefine_Int_default
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_empty_value_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_absent_key_returns_default, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_present_value_is_read, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_negative_value_in_range_is_read, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_negative_value_out_of_range_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_lone_minus_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_inner_minus_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_wrapping_value_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_wrapping_to_zero_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_past_long_long_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_below_int_min_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_int_max_is_read, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_plus_sign_exits, setup_local_defines,
+                                        teardown_local_defines),
+#ifdef TEST_SERVER
+        // Test w_thread_stack_size and w_validate_shared_internal_options
+        cmocka_unit_test_setup_teardown(w_thread_stack_size_absent_is_default, setup_thread_stack_size_absent,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(w_thread_stack_size_present_is_read, setup_thread_stack_size_valid,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(w_validate_shared_internal_options_refuses_out_of_range_stack_size,
+                                        setup_thread_stack_size_out_of_range, teardown_local_defines),
+        cmocka_unit_test_setup_teardown(w_validate_shared_internal_options_accepts_valid_stack_size,
+                                        setup_thread_stack_size_valid, teardown_local_defines),
+        // Keep last: it fills the process-wide value w_thread_stack_size_in_use() reports.
+        cmocka_unit_test_setup_teardown(w_thread_stack_size_in_use_ignores_later_edits,
+                                        setup_thread_stack_size_valid, teardown_local_defines),
+#endif
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

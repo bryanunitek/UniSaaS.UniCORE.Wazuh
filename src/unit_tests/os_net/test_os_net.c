@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,18 +10,16 @@
 #include <setjmp.h>
 #include <stdio.h>
 #include <cmocka.h>
-#include <errno.h>
-#include <limits.h>
-#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include "shared.h"
 #include "os_err.h"
 #include "sym_load.h"
 #include "../../data_provider/include/sysInfo.h"
-#include "../../headers/shared.h"
-#include "../../os_net/os_net.h"
+#include "shared.h"
+#include "os_net.h"
 
 #include "../wrappers/common.h"
 #include "../wrappers/linux/socket_wrappers.h"
@@ -41,35 +39,6 @@ int __wrap_getuid(void) {
 
 int __wrap_getgid(void) {
     return mock();
-}
-
-/* errno set by the next __wrap_poll() calls when it fails; 0 leaves errno untouched */
-static int wrap_poll_errno = 0;
-
-int __wrap_poll(struct pollfd *fds, __attribute__((unused)) nfds_t nfds, int timeout) {
-    check_expected(fds->events);
-    check_expected(timeout);
-
-    if (wrap_poll_errno) {
-        errno = wrap_poll_errno;
-    }
-
-    return mock();
-}
-
-time_t __wrap_w_get_monotonic_time(void) {
-    return mock_type(time_t);
-}
-
-/* Expect a poll() call waiting `timeout_ms` that returns `ret` */
-static void expect_poll(short events, int timeout_ms, int ret) {
-    expect_value(__wrap_poll, fds->events, events);
-    expect_value(__wrap_poll, timeout, timeout_ms);
-    will_return(__wrap_poll, ret);
-}
-
-static void will_monotonic(time_t now) {
-    will_return(__wrap_w_get_monotonic_time, now);
 }
 
 // Structs
@@ -101,8 +70,6 @@ static int test_setup(void **state) {
     *state = init_data;
 
     test_mode = 1;
-    wrap_send_errno = 0;
-    wrap_poll_errno = 0;
 
     return OS_SUCCESS;
 }
@@ -120,8 +87,6 @@ static int test_teardown(void **state) {
     os_free(data);
 
     test_mode = 0;
-    wrap_send_errno = 0;
-    wrap_poll_errno = 0;
 
     return OS_SUCCESS;
 }
@@ -328,256 +293,6 @@ void test_recv_secure_TCP(void **state) {
     assert_string_equal(buffer, SENDSTRING);
 }
 
-void test_send_secure_TCP_timeout_zero_is_plain_send(void **state) {
-    will_return(__wrap_send, 17);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 0), 0);
-}
-
-/* The send timeout tests use a 5 seconds timeout and a monotonic clock starting at 100.
- * The first clock reading sets the deadline, one more is taken before each poll(). */
-
-void test_send_secure_TCP_timeout_success(void **state) {
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 17);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
-}
-
-void test_send_secure_TCP_timeout_partial_send(void **state) {
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 5);
-    will_monotonic(101);
-    expect_poll(POLLOUT, 4000, 1);
-    will_return(__wrap_send, 12);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
-}
-
-/* The time left shrinks across chunks: the timeout bounds the whole message, not each chunk */
-void test_send_secure_TCP_timeout_chunks(void **state) {
-    char msg[2500];
-
-    memset(msg, 'a', sizeof(msg));
-
-    /* 4-byte header + 2500 bytes in chunks of at most 1024 bytes */
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 1024);
-    will_monotonic(102);
-    expect_poll(POLLOUT, 3000, 1);
-    will_return(__wrap_send, 1024);
-    will_monotonic(104);
-    expect_poll(POLLOUT, 1000, 1);
-    will_return(__wrap_send, 456);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, sizeof(msg), msg, 5), 0);
-}
-
-void test_send_secure_TCP_timeout_expired(void **state) {
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 0);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EAGAIN);
-}
-
-void test_send_secure_TCP_timeout_deadline_reached_before_poll(void **state) {
-    will_monotonic(100);
-    will_monotonic(105);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EAGAIN);
-}
-
-void test_send_secure_TCP_timeout_expired_after_partial_send(void **state) {
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 5);
-    will_monotonic(101);
-    expect_poll(POLLOUT, 4000, 0);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EAGAIN);
-}
-
-/* A huge timeout must not overflow the milliseconds argument of poll() */
-void test_send_secure_TCP_timeout_clamps_poll_timeout(void **state) {
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, (INT_MAX / 1000) * 1000, 1);
-    will_return(__wrap_send, 17);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 4000000), 0);
-}
-
-void test_send_secure_TCP_timeout_socket_error(void **state) {
-    wrap_send_errno = ECONNRESET;
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, -1);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, ECONNRESET);
-}
-
-/* Part of the message is already written: the framing is broken, report a dead socket */
-void test_send_secure_TCP_timeout_socket_error_after_partial_send(void **state) {
-    wrap_send_errno = ENOMEM;
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 5);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, -1);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EPIPE);
-}
-
-void test_send_secure_TCP_timeout_send_returns_zero(void **state) {
-    wrap_send_errno = ENOMEM;
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 0);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EPIPE);
-}
-
-void test_send_secure_TCP_timeout_eintr_on_send(void **state) {
-    wrap_send_errno = EINTR;
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, -1);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 17);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
-}
-
-void test_send_secure_TCP_timeout_eintr_on_poll(void **state) {
-    wrap_poll_errno = EINTR;
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, -1);
-    will_monotonic(101);
-    expect_poll(POLLOUT, 4000, 1);
-    will_return(__wrap_send, 17);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
-}
-
-void test_send_secure_TCP_timeout_poll_error(void **state) {
-    wrap_poll_errno = EBADF;
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, -1);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EBADF);
-}
-
-void test_send_secure_TCP_timeout_poll_error_after_partial_send(void **state) {
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, 1);
-    will_return(__wrap_send, 5);
-    wrap_poll_errno = EBADF;
-    will_monotonic(100);
-    expect_poll(POLLOUT, 5000, -1);
-
-    assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
-    assert_int_equal(errno, EPIPE);
-}
-
-void test_recv_secure_TCP_timeout_zero_is_plain_recv(void **state) {
-    char buffer[BUFFERSIZE];
-
-    will_return(__wrap_recv, 4);
-    will_return(__wrap_recv, 13);
-
-    assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 0), 13);
-    assert_string_equal(buffer, SENDSTRING);
-}
-
-/* The receive deadline covers the header and the payload together */
-void test_recv_secure_TCP_timeout_success(void **state) {
-    char buffer[BUFFERSIZE];
-
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLIN, 5000, 1);
-    will_return(__wrap_recv, 4);
-    will_monotonic(102);
-    expect_poll(POLLIN, 3000, 1);
-    will_return(__wrap_recv, 13);
-
-    assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 5), 13);
-    assert_string_equal(buffer, SENDSTRING);
-}
-
-void test_recv_secure_TCP_timeout_header_expired(void **state) {
-    char buffer[BUFFERSIZE];
-
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLIN, 5000, 0);
-
-    assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 5), -1);
-    assert_int_equal(errno, EAGAIN);
-}
-
-void test_recv_secure_TCP_timeout_payload_expired(void **state) {
-    char buffer[BUFFERSIZE];
-
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLIN, 5000, 1);
-    will_return(__wrap_recv, 4);
-    will_monotonic(105);
-
-    assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 5), -1);
-    assert_int_equal(errno, EAGAIN);
-}
-
-void test_recv_secure_TCP_timeout_payload_poll_expired(void **state) {
-    char buffer[BUFFERSIZE];
-
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLIN, 5000, 1);
-    will_return(__wrap_recv, 4);
-    will_monotonic(102);
-    expect_poll(POLLIN, 3000, 0);
-
-    assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 5), -1);
-    assert_int_equal(errno, EAGAIN);
-}
-
-void test_recv_secure_TCP_timeout_disconnected(void **state) {
-    char buffer[BUFFERSIZE];
-
-    will_monotonic(100);
-    will_monotonic(100);
-    expect_poll(POLLIN, 5000, 1);
-    will_return(__wrap_recv, 0);
-
-    assert_int_equal(OS_RecvSecureTCPTimeout(5, buffer, BUFFERSIZE, 5), 0);
-}
-
 void test_tcp_invalid_sockets(void **state) {
     char buffer[BUFFERSIZE];
     will_return(__wrap_accept, AF_INET);
@@ -758,28 +473,6 @@ void test_gethost_not_exists(void **state) {
     assert_null(OS_GetHost(hostname, 2));
 }
 
-void test_bind_unix_domain(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    const int msg_size = 1;
-
-    will_return(__wrap_getuid, 0);
-    will_return(__wrap_getgid, 995);
-    will_return(__wrap_socket, 3);
-    will_return(__wrap_bind, 1);
-    will_return(__wrap_getsockopt, 0);
-    will_return(__wrap_fcntl, 0);
-
-    expect_string(__wrap_chmod, path, data->socket_path);
-    will_return(__wrap_chmod, 0);
-    expect_string(__wrap_chown, __file, data->socket_path);
-    expect_value(__wrap_chown, __owner, 0);
-    expect_value(__wrap_chown, __group, 995);
-    will_return(__wrap_chown, 0);
-
-    data->server_socket = OS_BindUnixDomain(data->socket_path, SOCK_DGRAM, msg_size);
-    assert_return_code(data->server_socket, 0);
-}
-
 void test_getsocketsize(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
     const int msg_size = 1;
@@ -809,6 +502,54 @@ void test_send_unix(void **state) {
     will_return(__wrap_send, 15);
 
     assert_int_equal(OS_SendUnix(data->client_socket, SENDSTRING, 0), 0);
+}
+
+/* ENOBUFS is transient backpressure: OS_SendUnix must retry and, if the buffer
+ * drains within the backoff budget, succeed instead of dropping the message. */
+void test_send_unix_enobufs_retry_success(void **state) {
+    test_struct_t *data = (test_struct_t *)*state;
+    const int size = strlen(SENDSTRING);
+
+    data->client_socket = 3;
+    test_wrap_send_errno = ENOBUFS;         /* every failing send() reports ENOBUFS */
+    will_return(__wrap_send, -1);           /* attempt 0: busy */
+    expect_function_call(__wrap_usleep);
+    will_return(__wrap_send, -1);           /* attempt 1: busy */
+    expect_function_call(__wrap_usleep);
+    will_return(__wrap_send, size);         /* attempt 2: drained -> sent */
+
+    assert_int_equal(OS_SendUnix(data->client_socket, SENDSTRING, size), OS_SUCCESS);
+    test_wrap_send_errno = 0;
+}
+
+/* If congestion outlasts the retry budget, keep the original contract:
+ * return OS_SOCKBUSY so the caller drops the message and warns once. */
+void test_send_unix_enobufs_retry_exhausted(void **state) {
+    test_struct_t *data = (test_struct_t *)*state;
+    const int size = strlen(SENDSTRING);
+
+    data->client_socket = 3;
+    test_wrap_send_errno = ENOBUFS;
+    for (int i = 0; i <= OS_UNIX_SEND_RETRIES; i++) {   /* initial send + retries */
+        will_return(__wrap_send, -1);
+    }
+    expect_function_calls(__wrap_usleep, OS_UNIX_SEND_RETRIES);
+
+    assert_int_equal(OS_SendUnix(data->client_socket, SENDSTRING, size), OS_SOCKBUSY);
+    test_wrap_send_errno = 0;
+}
+
+/* A non-ENOBUFS send error is a real socket failure: fail fast, no retry. */
+void test_send_unix_non_enobufs_no_retry(void **state) {
+    test_struct_t *data = (test_struct_t *)*state;
+    const int size = strlen(SENDSTRING);
+
+    data->client_socket = 3;
+    test_wrap_send_errno = EPIPE;
+    will_return(__wrap_send, -1);           /* single send, then immediate error */
+
+    assert_int_equal(OS_SendUnix(data->client_socket, SENDSTRING, size), OS_SOCKTERR);
+    test_wrap_send_errno = 0;
 }
 
 void test_recv_unix(void **state) {
@@ -1268,27 +1009,6 @@ int main(void) {
 
         /* Receive secure TCP message */
         cmocka_unit_test_setup_teardown(test_recv_secure_TCP, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_zero_is_plain_send, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_success, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_partial_send, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_chunks, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_expired, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_deadline_reached_before_poll, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_expired_after_partial_send, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_clamps_poll_timeout, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_socket_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_socket_error_after_partial_send, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_send_returns_zero, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_eintr_on_send, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_eintr_on_poll, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_poll_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_poll_error_after_partial_send, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_zero_is_plain_recv, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_success, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_header_expired, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_payload_expired, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_payload_poll_expired, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_disconnected, test_setup, test_teardown),
 
         /* Send a TCP packet of a specific size */
         cmocka_unit_test_setup_teardown(test_send_TCP_by_size, test_setup, test_teardown),
@@ -1316,7 +1036,6 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_udp_recv_invalid_sockets, test_setup, test_teardown),
 
         /* Bind a unix domain */
-        cmocka_unit_test_setup_teardown(test_bind_unix_domain, test_setup, test_teardown),
 
         /* Get current maximum size */
         cmocka_unit_test_setup_teardown(test_getsocketsize, test_setup, test_teardown),
@@ -1327,6 +1046,9 @@ int main(void) {
         /* Send a message using a Unix socket */
         cmocka_unit_test_setup_teardown(test_send_unix, test_setup, test_teardown),
         cmocka_unit_test(test_send_unix_invalid_sockets),
+        cmocka_unit_test_setup_teardown(test_send_unix_enobufs_retry_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_unix_enobufs_retry_exhausted, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_unix_non_enobufs_no_retry, test_setup, test_teardown),
 
         /* Receive a message using a Unix socket */
         cmocka_unit_test_setup_teardown(test_recv_unix, test_setup, test_teardown),

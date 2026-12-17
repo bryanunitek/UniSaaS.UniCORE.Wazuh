@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -17,9 +17,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include "../headers/defs.h"
-#include "../headers/file_op.h"
-#include "../error_messages/error_messages.h"
+#include "defs.h"
+#include "file_op.h"
+#include "error_messages.h"
 #include "../wrappers/common.h"
 #include "../wrappers/libc/stdlib_wrappers.h"
 #include "../wrappers/posix/stat_wrappers.h"
@@ -52,23 +52,54 @@ static int teardown_group(void **state) {
 
 #define N_PATHS 5
 
-static void expect_find_first_file(const wchar_t *file_path, const char *name, DWORD attrs, HANDLE handle) {
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
+#endif
+#ifndef IO_REPARSE_TAG_SYMLINK
+#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
+#endif
+#ifndef IO_REPARSE_TAG_CLOUD
+#define IO_REPARSE_TAG_CLOUD 0x9000001AL
+#endif
+
+static void expect_find_first_file_tag(const wchar_t *file_path, const char *name, DWORD attrs, DWORD tag,
+                                       HANDLE handle) {
     expect_string(wrap_FindFirstFile, lpFileName, file_path);
     will_return(wrap_FindFirstFile, name);
     if (name != NULL) {
         will_return(wrap_FindFirstFile, attrs);
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+            will_return(wrap_FindFirstFile, tag);
+        }
     }
 
     will_return(wrap_FindFirstFile, handle);
+    if (handle == INVALID_HANDLE_VALUE) {
+        will_return(wrap_FindFirstFile, ERROR_FILE_NOT_FOUND);
+    }
 }
 
-static void expect_find_next_file(HANDLE handle, const char *name, DWORD attrs, BOOL ret) {
+static void expect_find_first_file(const wchar_t *file_path, const char *name, DWORD attrs, HANDLE handle) {
+    expect_find_first_file_tag(file_path, name, attrs, IO_REPARSE_TAG_MOUNT_POINT, handle);
+}
+
+static void expect_find_next_file_error(HANDLE handle, const char *name, DWORD attrs, BOOL ret, DWORD error) {
     expect_value(wrap_FindNextFile, hFindFile, handle);
     will_return(wrap_FindNextFile, name);
     if (name != NULL) {
         will_return(wrap_FindNextFile, attrs);
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+            will_return(wrap_FindNextFile, IO_REPARSE_TAG_MOUNT_POINT);
+        }
     }
     will_return(wrap_FindNextFile, ret);
+    if (!ret) {
+        will_return(wrap_FindNextFile, error);
+    }
+}
+
+static void expect_find_next_file(HANDLE handle, const char *name, DWORD attrs, BOOL ret) {
+    expect_find_next_file_error(handle, name, attrs, ret, ERROR_NO_MORE_FILES);
 }
 
 static int teardown_win32_wildcards(void **state) {
@@ -91,68 +122,94 @@ char * __wrap_getenv(const char *name) {
     return mock_type(char *);
 }
 
-void test_CreatePID_success(void **state)
-{
-    (void) state;
-    int ret;
-    char* content = NULL;
+/* Tests CreatePID */
 
-    *state = content;
+// Against the real file system, like the w_fopen_nofollow tests: the property under test is what the
+// operating system does with a link planted at the pid file's name. CreatePID writes var/run relative to
+// the working directory, so each test runs inside a fresh directory.
 
-    expect_string(__wrap_fopen, path, "var/run/test-2345.pid");
-    expect_string(__wrap_fopen, mode, "a");
-    will_return(__wrap_fopen, 1);
+static char pid_dir[PATH_MAX + 1];
+static char pid_old_cwd[PATH_MAX + 1];
 
-    expect_value(__wrap_fprintf, __stream, 1);
-    expect_string(__wrap_fprintf, formatted_msg, "2345\n");
-    will_return(__wrap_fprintf, 0);
-
-    expect_string(__wrap_chmod, path, "var/run/test-2345.pid");
-    will_return(__wrap_chmod, 0);
-
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 0);
-
-    ret = CreatePID("test", 2345);
-    assert_int_equal(0, ret);
+static int setup_create_pid(void **state) {
+    test_mode = 0;
+    assert_non_null(getcwd(pid_old_cwd, sizeof(pid_old_cwd)));
+    snprintf(pid_dir, sizeof(pid_dir), "/tmp/wazuh_create_pid_XXXXXX");
+    assert_non_null(mkdtemp(pid_dir));
+    assert_int_equal(chdir(pid_dir), 0);
+    assert_int_equal(mkdir("var", 0750), 0);
+    assert_int_equal(mkdir("var/run", 0770), 0);
+    return 0;
 }
 
-void test_CreatePID_failure_chmod(void **state)
+// remove(), not unlink()/rmdir(): those wrappers always expect a mock, remove()'s honours test_mode.
+static int teardown_create_pid(void **state) {
+    remove("var/run/test-2345.pid");
+    remove("victim");
+    remove("var/run");
+    remove("var");
+    assert_int_equal(chdir(pid_old_cwd), 0);
+    remove(pid_dir);
+    test_mode = 1;
+    return 0;
+}
+
+void test_CreatePID_success(void **state)
 {
-    (void) state;
-    int ret;
+    char content[16] = {0};
+    struct stat statbuf;
+    int fd;
 
-    expect_string(__wrap_fopen, path, "var/run/test-2345.pid");
-    expect_string(__wrap_fopen, mode, "a");
-    will_return(__wrap_fopen, 1);
+    assert_int_equal(CreatePID("test", 2345), 0);
 
-    expect_value(__wrap_fprintf, __stream, 1);
-    expect_string(__wrap_fprintf, formatted_msg, "2345\n");
-    will_return(__wrap_fprintf, 0);
+    fd = open("var/run/test-2345.pid", O_RDONLY);
+    assert_int_not_equal(fd, -1);
+    assert_int_equal(read(fd, content, sizeof(content) - 1), 5);
+    close(fd);
+    assert_string_equal(content, "2345\n");
 
-    expect_string(__wrap_chmod, path, "var/run/test-2345.pid");
-    will_return(__wrap_chmod, 1);
+    assert_int_equal(stat("var/run/test-2345.pid", &statbuf), 0);
+    assert_int_equal(statbuf.st_mode & 07777, 0640);
+}
 
-    expect_string(__wrap__merror, formatted_msg, "(1127): Could not chmod object 'var/run/test-2345.pid' due to [(0)-(Success)].");
+void test_CreatePID_symlink_not_followed(void **state)
+{
+    // A link planted at the pid file's name, to a file that does not exist yet.
+    assert_int_equal(symlink("../../victim", "var/run/test-2345.pid"), 0);
 
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 0);
+    assert_int_equal(CreatePID("test", 2345), -1);
 
-    ret = CreatePID("test", 2345);
-    assert_int_equal(-1, ret);
+    // Not created through the link.
+    errno = 0;
+    assert_int_equal(open("victim", O_RDONLY), -1);
+    assert_int_equal(errno, ENOENT);
+}
+
+void test_CreatePID_hardlink_rejected(void **state)
+{
+    char content[16] = {0};
+    int fd;
+
+    fd = open("victim", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert_int_not_equal(fd, -1);
+    close(fd);
+    assert_int_equal(link("victim", "var/run/test-2345.pid"), 0);
+
+    assert_int_equal(CreatePID("test", 2345), -1);
+
+    // The linked file is left empty.
+    fd = open("victim", O_RDONLY);
+    assert_int_not_equal(fd, -1);
+    assert_int_equal(read(fd, content, sizeof(content) - 1), 0);
+    close(fd);
 }
 
 void test_CreatePID_failure_fopen(void **state)
 {
-    (void) state;
-    int ret;
+    // No var/run to create the file in.
+    assert_int_equal(remove("var/run"), 0);
 
-    expect_string(__wrap_fopen, path, "var/run/test-2345.pid");
-    expect_string(__wrap_fopen, mode, "a");
-    will_return(__wrap_fopen, NULL);
-
-    ret = CreatePID("test", 2345);
-    assert_int_equal(-1, ret);
+    assert_int_equal(CreatePID("test", 2345), -1);
 }
 
 void test_DeletePID_success(void **state)
@@ -178,6 +235,9 @@ void test_DeletePID_failure(void **state)
     (void) state;
     int ret = 0;
     struct stat stat_delete = { .st_mode = 0 };
+
+    // The mocked unlink() does not set errno; make the expected diagnostic deterministic.
+    errno = 0;
 
     expect_string(__wrap_unlink, file, "var/run/test-2345.pid");
     will_return(__wrap_unlink, 1);
@@ -357,6 +417,9 @@ void test_MergeAppendFile_open_fail(void **state) {
     int path_offset = -1;
     int ret;
 
+    // The mocked fopen() does not set errno; make the expected diagnostic deterministic.
+    errno = 0;
+
     expect_string(__wrap_fopen, path, file);
     expect_string(__wrap_fopen, mode, "r");
     will_return(__wrap_fopen, NULL);
@@ -373,6 +436,9 @@ void test_MergeAppendFile_fseek_fail(void **state) {
     char * file = "test.txt";
     int path_offset = -1;
     int ret;
+
+    // The mocked fseek() does not set errno; make the expected diagnostic deterministic.
+    errno = 0;
 
     expect_string(__wrap_fopen, path, file);
     expect_string(__wrap_fopen, mode, "r");
@@ -395,6 +461,9 @@ void test_MergeAppendFile_fseek2_fail(void **state) {
     char * file = "/test/shared/default/test.txt";
     int path_offset = -1;
     int ret;
+
+    // The mocked fseek() does not set errno; make the expected diagnostic deterministic.
+    errno = 0;
 
     expect_string(__wrap_fopen, path, file);
     expect_string(__wrap_fopen, mode, "r");
@@ -502,6 +571,30 @@ void test_MergeAppendFile_success(void **state) {
 
 // w_compress_gzfile
 
+#ifndef TEST_WINAGENT
+/* fcntl() reaches the real one unless a test asks F_SETFL to fail: clearing O_NONBLOCK on a regular
+ * file never fails on its own, so this is the only way to see that the compressor checks it. */
+static bool g_fail_fcntl_setfl = false;
+
+int __real_fcntl(int fd, int cmd, ...);
+
+int __wrap_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    long arg;
+
+    va_start(ap, cmd);
+    arg = va_arg(ap, long);
+    va_end(ap);
+
+    if (g_fail_fcntl_setfl && cmd == F_SETFL) {
+        errno = EBADF;
+        return -1;
+    }
+
+    return __real_fcntl(fd, cmd, arg);
+}
+#endif
+
 static char compress_dir[PATH_MAX + 1];
 static char compress_src[PATH_MAX + 1];
 
@@ -526,6 +619,9 @@ static int setup_compress_gzfile(void **state) {
 static int teardown_compress_gzfile(void **state) {
     char path[PATH_MAX + 1];
 
+#ifndef TEST_WINAGENT
+    g_fail_fcntl_setfl = false;
+#endif
     test_mode = 0;
     snprintf(path, sizeof(path), "%s/link", compress_dir);
     remove(path);
@@ -620,6 +716,26 @@ void test_w_compress_gzfile_directory_rejected(void **state){
     assert_int_equal(ret, -2);
     assert_int_equal(errno, EINVAL);
 }
+
+#ifndef TEST_WINAGENT
+/* The source is opened O_NONBLOCK so a FIFO can't block the open; reading it with O_NONBLOCK still
+ * set is not what the rest of the function expects. A failure to clear it is a failure to open. */
+void test_w_compress_gzfile_clear_nonblock_fail(void **state){
+
+    int ret;
+    char expected[2 * PATH_MAX];
+
+    g_fail_fcntl_setfl = true;
+    /* The reason given is F_SETFL's, kept across the close() that follows it. */
+    snprintf(expected, sizeof(expected), "in w_compress_gzfile(): cannot open %s (%d):'%s'", compress_src, EBADF,
+             strerror(EBADF));
+    expect_string(__wrap__merror, formatted_msg, expected);
+
+    ret = w_compress_gzfile(compress_src, "testfiledst.gz");
+    assert_int_equal(ret, -1);
+    assert_int_equal(errno, EBADF);
+}
+#endif
 
 void test_w_compress_gzfile_gzopen_fail(void **state){
 
@@ -894,12 +1010,40 @@ void test_w_uncompress_gzfile_success(void **state) {
 }
 
 // w_homedir
+//
+// Note: WAZUH_HOME_ENV resolves to "WAZUH_MANAGER_HOME" or "WAZUH_AGENT_HOME"
+// at compile time depending on -DCLIENT. The test binary and the linked
+// libwazuh_test.a may be built under different CLIENT settings, so the env
+// var name passed to __wrap_getenv() is not asserted here — expect_any() is
+// used instead of expect_string().
+
+void test_w_homedir_env_var(void **state)
+{
+    char *val = NULL;
+    char *argv0 = "bin/test";
+    struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
+
+    // env var set -> realpath() not called.
+    expect_any(__wrap_getenv, name);
+    will_return(__wrap_getenv, "/home/wazuh");
+
+    expect_string(__wrap_stat, __file, "/home/wazuh");
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    val = w_homedir(argv0);
+    assert_string_equal(val, "/home/wazuh");
+    free(val);
+}
 
 void test_w_homedir_first_attempt(void **state)
 {
     char *argv0 = "/usr/share/wazuh/bin/test";
     struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
     char *val = NULL;
+
+    expect_any(__wrap_getenv, name);
+    will_return(__wrap_getenv, NULL);
 
     expect_string(__wrap_realpath, path, "/proc/self/exe");
     will_return(__wrap_realpath, argv0);
@@ -918,6 +1062,9 @@ void test_w_homedir_second_attempt(void **state)
     char *argv0 = "/usr/share/wazuh/bin/test";
     struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
     char *val = NULL;
+
+    expect_any(__wrap_getenv, name);
+    will_return(__wrap_getenv, NULL);
 
     expect_string(__wrap_realpath, path, "/proc/self/exe");
     will_return(__wrap_realpath, NULL);
@@ -939,6 +1086,9 @@ void test_w_homedir_third_attempt(void **state)
     char *argv0 = "/usr/share/wazuh/bin/test";
     struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
     char *val = NULL;
+
+    expect_any(__wrap_getenv, name);
+    will_return(__wrap_getenv, NULL);
 
     expect_string(__wrap_realpath, path, "/proc/self/exe");
     will_return(__wrap_realpath, NULL);
@@ -964,6 +1114,9 @@ void test_w_homedir_check_argv0(void **state)
     struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
     char *val = NULL;
 
+    expect_any(__wrap_getenv, name);
+    will_return(__wrap_getenv, NULL);
+
     expect_string(__wrap_realpath, path, "/proc/self/exe");
     will_return(__wrap_realpath, NULL);
     expect_string(__wrap_realpath, path, "/proc/curproc/file");
@@ -984,37 +1137,13 @@ void test_w_homedir_check_argv0(void **state)
     free(val);
 }
 
-void test_w_homedir_env_var(void **state)
-{
-    char *val = NULL;
-    char *argv0 = "bin/test";
-    struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
-
-    expect_string(__wrap_realpath, path, "/proc/self/exe");
-    will_return(__wrap_realpath, NULL);
-    expect_string(__wrap_realpath, path, "/proc/curproc/file");
-    will_return(__wrap_realpath, NULL);
-    expect_string(__wrap_realpath, path, "/proc/self/path/a.out");
-    will_return(__wrap_realpath, NULL);
-    expect_string(__wrap_realpath, path, argv0);
-    will_return(__wrap_realpath, NULL);
-
-    expect_string(__wrap_getenv, name, WAZUH_HOME_ENV);
-    will_return(__wrap_getenv, "/home/wazuh");
-
-    expect_string(__wrap_stat, __file, "/home/wazuh");
-    will_return(__wrap_stat, &stat_buf);
-    will_return(__wrap_stat, 0);
-
-    val = w_homedir(argv0);
-    assert_string_equal(val, "/home/wazuh");
-    free(val);
-}
-
 void test_w_homedir_stat_fail(void **state)
 {
     char *argv0 = "/fake/dir/bin";
     struct stat stat_buf = { .st_mode = 0040000 }; // S_IFDIR
+
+    expect_any(__wrap_getenv, name);
+    will_return(__wrap_getenv, NULL);
 
     expect_string(__wrap_realpath, path, "/proc/self/exe");
     will_return(__wrap_realpath, argv0);
@@ -1023,7 +1152,11 @@ void test_w_homedir_stat_fail(void **state)
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, -1);
 
-    expect_string(__wrap__merror_exit, formatted_msg, "(1108): Unable to find Wazuh install directory. Export it to WAZUH_HOME environment variable.");
+    // HOME_ERROR resolves to a target-specific string at compile time (see
+    // note above on WAZUH_HOME_ENV); the lib and the test may have been
+    // built under different CLIENT settings, so the exact message is not
+    // asserted — only that merror_exit() is reached.
+    expect_any(__wrap__merror_exit, formatted_msg);
 
     expect_assert_failure(w_homedir(argv0));
 }
@@ -1498,6 +1631,154 @@ void test_wopendir_network_path(void **state) {
     assert_int_equal(errno, EACCES);
 }
 
+/* Non-ASCII entries come back from FindFirstFileW as UTF-8, so they match the ignore list. */
+void test_cldir_ex_ignore_win_utf8_names(void **state) {
+    const char *ignore[] = { "caf\xc3\xa9.txt", NULL };
+
+    expect_find_first_file(L"C:\\shared\\*", ".", FILE_ATTRIBUTE_DIRECTORY, (HANDLE) 1);
+    expect_find_next_file((HANDLE) 1, "..", FILE_ATTRIBUTE_DIRECTORY, TRUE);
+    expect_find_next_file((HANDLE) 1, "caf\xc3\xa9.txt", FILE_ATTRIBUTE_NORMAL, TRUE);
+    expect_find_next_file((HANDLE) 1, "\xc3\xbcn\xc3\xaf" "code-\xc3\xb1.txt", FILE_ATTRIBUTE_NORMAL, TRUE);
+    expect_string(__wrap_utf8_DeleteFile, utf8_path, "C:\\shared/\xc3\xbcn\xc3\xaf" "code-\xc3\xb1.txt");
+    will_return(__wrap_utf8_DeleteFile, TRUE);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", ignore), 0);
+}
+
+/* A name that is not valid UTF-8 is created through the ANSI code page, so it is compared the same way. */
+void test_cldir_ex_ignore_win_ansi_name(void **state) {
+    const char *ignore[] = { "caf\xe9.txt", NULL };
+    wchar_t wide[16];
+    char on_disk[32];
+
+    MultiByteToWideChar(CP_ACP, 0, ignore[0], -1, wide, 16);
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, on_disk, sizeof(on_disk), NULL, NULL);
+
+    expect_find_first_file(L"C:\\shared\\*", on_disk, FILE_ATTRIBUTE_NORMAL, (HANDLE) 1);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", ignore), 0);
+}
+
+void test_cldir_ex_ignore_win_remove_directory(void **state) {
+    const char *ignore[] = { "keep.txt", NULL };
+
+    expect_find_first_file(L"C:\\shared\\*", "sub", FILE_ATTRIBUTE_DIRECTORY, (HANDLE) 1);
+    expect_find_first_file(L"C:\\shared/sub\\*", "keep.txt", FILE_ATTRIBUTE_NORMAL, (HANDLE) 2);
+    expect_string(__wrap_utf8_DeleteFile, utf8_path, "C:\\shared/sub/keep.txt");
+    will_return(__wrap_utf8_DeleteFile, TRUE);
+    expect_find_next_file((HANDLE) 2, NULL, 0, FALSE);
+    expect_string(__wrap_utf8_RemoveDirectory, utf8_path, "C:\\shared/sub");
+    will_return(__wrap_utf8_RemoveDirectory, TRUE);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", ignore), 0);
+}
+
+void test_cldir_ex_ignore_win_preserve_subdirectory_file(void **state) {
+    const char *ignore[] = { "sub/keep.txt", NULL };
+
+    expect_find_first_file(L"C:\\shared\\*", "sub", FILE_ATTRIBUTE_DIRECTORY, (HANDLE) 1);
+    expect_find_first_file(L"C:\\shared/sub\\*", "keep.txt", FILE_ATTRIBUTE_NORMAL, (HANDLE) 2);
+    expect_find_next_file((HANDLE) 2, "stale.txt", FILE_ATTRIBUTE_NORMAL, TRUE);
+    expect_string(__wrap_utf8_DeleteFile, utf8_path, "C:\\shared/sub/stale.txt");
+    will_return(__wrap_utf8_DeleteFile, TRUE);
+    expect_find_next_file((HANDLE) 2, NULL, 0, FALSE);
+    expect_string(__wrap_utf8_RemoveDirectory, utf8_path, "C:\\shared/sub");
+    will_return(__wrap_utf8_RemoveDirectory, FALSE);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", ignore), 0);
+}
+
+/* A junction is removed itself, without cleaning the directory it points to. */
+void test_cldir_ex_ignore_win_reparse_point_not_followed(void **state) {
+    expect_find_first_file(L"C:\\shared\\*", "link", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                           (HANDLE) 1);
+    expect_string(__wrap_utf8_RemoveDirectory, utf8_path, "C:\\shared/link");
+    will_return(__wrap_utf8_RemoveDirectory, TRUE);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", NULL), 0);
+}
+
+/* Other reparse points hold their own content, so it is removed before the directory. */
+void test_cldir_ex_ignore_win_cloud_placeholder_cleaned(void **state) {
+    expect_find_first_file_tag(L"C:\\shared\\*", "cloud", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                               IO_REPARSE_TAG_CLOUD, (HANDLE) 1);
+    expect_find_first_file(L"C:\\shared/cloud\\*", "file.txt", FILE_ATTRIBUTE_NORMAL, (HANDLE) 2);
+    expect_string(__wrap_utf8_DeleteFile, utf8_path, "C:\\shared/cloud/file.txt");
+    will_return(__wrap_utf8_DeleteFile, TRUE);
+    expect_find_next_file((HANDLE) 2, NULL, 0, FALSE);
+    expect_string(__wrap_utf8_RemoveDirectory, utf8_path, "C:\\shared/cloud");
+    will_return(__wrap_utf8_RemoveDirectory, TRUE);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", NULL), 0);
+}
+
+/* A name of MAX_PATH - 20 CJK characters takes three UTF-8 bytes each, beyond PATH_MAX. */
+void test_cldir_ex_ignore_win_long_utf8_name(void **state) {
+    char stale[(MAX_PATH - 20) * 3 + 1] = "";
+    char kept[sizeof(stale)] = "";
+    char stale_path[sizeof(stale) + 16];
+    const char *ignore[] = { kept, NULL };
+
+    for (int i = 0; i < MAX_PATH - 20; i++) {
+        strcat(stale, "\xe6\x97\xa5");
+        strcat(kept, "\xe6\x9c\xac");
+    }
+    snprintf(stale_path, sizeof(stale_path), "C:\\shared/%s", stale);
+
+    expect_find_first_file(L"C:\\shared\\*", kept, FILE_ATTRIBUTE_NORMAL, (HANDLE) 1);
+    expect_find_next_file((HANDLE) 1, stale, FILE_ATTRIBUTE_NORMAL, TRUE);
+    expect_string(__wrap_utf8_DeleteFile, utf8_path, stale_path);
+    will_return(__wrap_utf8_DeleteFile, TRUE);
+    expect_find_next_file((HANDLE) 1, NULL, 0, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", ignore), 0);
+}
+
+void test_cldir_ex_ignore_win_delete_failure(void **state) {
+    expect_find_first_file(L"C:\\shared\\*", "locked.txt", FILE_ATTRIBUTE_NORMAL, (HANDLE) 1);
+    expect_string(__wrap_utf8_DeleteFile, utf8_path, "C:\\shared/locked.txt");
+    will_return(__wrap_utf8_DeleteFile, FALSE);
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", NULL), -1);
+}
+
+void test_cldir_ex_ignore_win_find_failure(void **state) {
+    expect_string(wrap_FindFirstFile, lpFileName, L"C:\\shared\\*");
+    will_return(wrap_FindFirstFile, NULL);
+    will_return(wrap_FindFirstFile, INVALID_HANDLE_VALUE);
+    will_return(wrap_FindFirstFile, ERROR_PATH_NOT_FOUND);
+    errno = 0;
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", NULL), -1);
+    assert_int_equal(errno, ENOENT);
+}
+
+/* A listing that stops on an error other than its end reports it. */
+void test_cldir_ex_ignore_win_find_next_failure(void **state) {
+    expect_find_first_file(L"C:\\shared\\*", "keep.txt", FILE_ATTRIBUTE_NORMAL, (HANDLE) 1);
+    expect_find_next_file_error((HANDLE) 1, NULL, 0, FALSE, ERROR_ACCESS_DENIED);
+    errno = 0;
+
+    assert_int_equal(cldir_ex_ignore("C:\\shared", (const char *[]){ "keep.txt", NULL }), -1);
+    assert_int_equal(errno, EACCES);
+}
+
+void test_cldir_ex_ignore_win_network_path(void **state) {
+    errno = 0;
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(9800): File access denied. Network path usage is not allowed: 'Z:\\shared'.");
+
+    assert_int_equal(cldir_ex_ignore("Z:\\shared", NULL), -1);
+    assert_int_equal(errno, EACCES);
+}
+
 void test_w_stat_local_path(void **state) {
     errno = 0;
     char *path = "C:\\file.txt";
@@ -1594,12 +1875,6 @@ void test_w_win_owner_trusted(void **state) {
 }
 
 // Reaches the one-level reparse-target parser in file_op.c with crafted FSCTL_GET_REPARSE_POINT buffers.
-#ifndef IO_REPARSE_TAG_MOUNT_POINT
-#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
-#endif
-#ifndef IO_REPARSE_TAG_SYMLINK
-#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
-#endif
 #ifndef SYMLINK_FLAG_RELATIVE
 #define SYMLINK_FLAG_RELATIVE 1
 #endif
@@ -1778,6 +2053,258 @@ void test_w_win_reparse_tag_is_plain(void **state) {
     assert_false(w_win_reparse_tag_is_plain(0x20000001));
 }
 
+static WIN32_FIND_DATAW find_data(DWORD attrs, DWORD tag) {
+    WIN32_FIND_DATAW fd;
+
+    memset(&fd, 0, sizeof(fd));
+    fd.dwFileAttributes = attrs;
+    fd.dwReserved0 = tag;
+    return fd;
+}
+
+void test_w_win_entry_is_link(void **state) {
+    WIN32_FIND_DATAW fd;
+    (void) state;
+
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+    assert_true(w_win_entry_is_link(&fd));
+
+    fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
+    assert_true(w_win_entry_is_link(&fd));
+
+    // A third-party tag marked as a name surrogate stands for another entry.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, 0x20000001);
+    assert_true(w_win_entry_is_link(&fd));
+
+    // On a file, a third-party tag without it, such as an archive stub, holds its own content.
+    fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, 0x00000001);
+    assert_false(w_win_entry_is_link(&fd));
+
+    // A directory is not walked through it: a third-party filter could redirect one without the bit.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, 0x00000001);
+    assert_true(w_win_entry_is_link(&fd));
+
+    // A cloud placeholder holds its own content.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD);
+    assert_false(w_win_entry_is_link(&fd));
+
+    // The tag only counts on a reparse point.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY, IO_REPARSE_TAG_MOUNT_POINT);
+    assert_false(w_win_entry_is_link(&fd));
+}
+
+// FindFirstFileW() on a path without wildcards: the entry itself, or an error.
+static void expect_find_entry(const wchar_t *path, const char *name, DWORD attrs, DWORD tag) {
+    expect_memory(wrap_FindFirstFile, lpFileName, path, (wcslen(path) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, name);
+    will_return(wrap_FindFirstFile, attrs);
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        will_return(wrap_FindFirstFile, tag);
+    }
+    will_return(wrap_FindFirstFile, (HANDLE) 1);
+}
+
+static void expect_find_entry_error(const wchar_t *path, DWORD error) {
+    expect_memory(wrap_FindFirstFile, lpFileName, path, (wcslen(path) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, NULL);
+    will_return(wrap_FindFirstFile, INVALID_HANDLE_VALUE);
+    will_return(wrap_FindFirstFile, error);
+}
+
+void test_w_win_path_has_link_none(void **state) {
+    (void) state;
+
+    expect_find_entry(L"c:\\mon\\dir", "dir", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(L"c:\\mon\\dir\\file.txt", "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\dir\\file.txt", strlen("c:\\mon")), 0);
+}
+
+void test_w_win_path_has_link_junction(void **state) {
+    (void) state;
+
+    // Nothing below the junction is looked up.
+    expect_find_entry(L"c:\\mon\\lnk", "lnk", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                      IO_REPARSE_TAG_MOUNT_POINT);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\lnk\\file.txt", strlen("c:\\mon")), 1);
+}
+
+void test_w_win_path_has_link_symlink_last(void **state) {
+    (void) state;
+
+    expect_find_entry(L"c:\\mon\\dir", "dir", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(L"c:\\mon\\dir\\link.txt", "link.txt", FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\dir\\link.txt", strlen("c:\\mon")), 1);
+}
+
+void test_w_win_path_has_link_cloud_placeholder(void **state) {
+    (void) state;
+
+    expect_find_entry(L"c:\\mon\\cloud", "cloud", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                      IO_REPARSE_TAG_CLOUD);
+    expect_find_entry(L"c:\\mon\\cloud\\file.txt", "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\cloud\\file.txt", strlen("c:\\mon")), 0);
+}
+
+void test_w_win_path_has_link_prefix_not_checked(void **state) {
+    (void) state;
+
+    // The prefix itself is never looked up, even when it is a root with its separator.
+    assert_int_equal(w_win_path_has_link("c:\\mon", strlen("c:\\mon")), 0);
+
+    expect_find_entry(L"c:\\file.txt", "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+    assert_int_equal(w_win_path_has_link("c:\\file.txt", strlen("c:\\")), 0);
+}
+
+void test_w_win_path_has_link_missing(void **state) {
+    (void) state;
+
+    // A missing component is reported, the last one included: it could be created as a link before the path is
+    // opened.
+    expect_find_entry_error(L"c:\\mon\\gone", ERROR_FILE_NOT_FOUND);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\gone", strlen("c:\\mon")), 2);
+
+    expect_find_entry_error(L"c:\\mon\\gone", ERROR_FILE_NOT_FOUND);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\gone\\file.txt", strlen("c:\\mon")), 2);
+
+    expect_find_entry_error(L"c:\\mon\\gone", ERROR_PATH_NOT_FOUND);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\gone\\file.txt\\", strlen("c:\\mon")), 2);
+
+    // A file where a directory was expected, or a name the file system refuses: nothing behind it either.
+    expect_find_entry_error(L"c:\\mon\\file.txt\\sub", ERROR_DIRECTORY);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\file.txt\\sub", strlen("c:\\mon\\file.txt")), 2);
+
+    expect_find_entry_error(L"c:\\mon\\bad", ERROR_BAD_PATHNAME);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\bad", strlen("c:\\mon")), 2);
+}
+
+void test_w_win_path_has_link_find_error(void **state) {
+    (void) state;
+
+    expect_find_entry_error(L"c:\\mon\\private", ERROR_ACCESS_DENIED);
+
+    errno = 0;
+    assert_int_equal(w_win_path_has_link("c:\\mon\\private\\file.txt", strlen("c:\\mon")), -1);
+    assert_int_equal(errno, EACCES);
+}
+
+void test_w_win_path_has_link_wildcard(void **state) {
+    (void) state;
+
+    // A wildcard could make FindFirstFileW() report another entry: refused without a lookup.
+    errno = 0;
+    assert_int_equal(w_win_path_has_link("c:\\mon\\j*\\file.txt", strlen("c:\\mon")), -1);
+    assert_int_equal(errno, EINVAL);
+}
+
+void test_w_win_path_has_link_skip_too_long(void **state) {
+    (void) state;
+
+    errno = 0;
+    assert_int_equal(w_win_path_has_link("c:\\mon", strlen("c:\\mon") + 1), -1);
+    assert_int_equal(errno, EINVAL);
+}
+
+// w_win_dir_id() opens real directories; their handles go through the CloseHandle() wrapper, which closes them for
+// real so the folders can be removed.
+static int close_real_handle(const LargestIntegralType value, const LargestIntegralType check_value_data) {
+    (void) check_value_data;
+    CloseHandle((HANDLE)(uintptr_t)value);
+    return 1;
+}
+
+static void expect_real_close(void) {
+    expect_check(wrap_CloseHandle, hObject, close_real_handle, 0);
+    will_return(wrap_CloseHandle, 1);
+}
+
+static void make_temp_path(const char *name, char *path, size_t size) {
+    char tmp[MAX_PATH];
+
+    assert_true(GetTempPathA(sizeof(tmp), tmp) > 0);
+    snprintf(path, size, "%swazuh_%s_%lu", tmp, name, (unsigned long)GetCurrentProcessId());
+}
+
+void test_w_win_dir_id(void **state) {
+    (void) state;
+    char dir[MAX_PATH];
+    char other[MAX_PATH];
+    w_win_file_id_t id;
+    w_win_file_id_t again;
+    w_win_file_id_t other_id;
+
+    make_temp_path("dir_id", dir, sizeof(dir));
+    make_temp_path("dir_id_other", other, sizeof(other));
+    // A previous run may have left them behind.
+    _rmdir(dir);
+    _rmdir(other);
+    assert_int_equal(_mkdir(dir), 0);
+    assert_int_equal(_mkdir(other), 0);
+
+    // The same directory has the same identity each time, without a reparse point.
+    expect_real_close();
+    assert_int_equal(w_win_dir_id(dir, &id), 0);
+    expect_real_close();
+    assert_int_equal(w_win_dir_id(dir, &again), 0);
+    assert_true(id.volume == again.volume && id.index_high == again.index_high && id.index_low == again.index_low);
+    assert_false(id.reparse);
+
+    // Another directory has another one.
+    expect_real_close();
+    assert_int_equal(w_win_dir_id(other, &other_id), 0);
+    assert_false(id.volume == other_id.volume && id.index_high == other_id.index_high &&
+                 id.index_low == other_id.index_low);
+
+    _rmdir(dir);
+    _rmdir(other);
+}
+
+void test_w_win_dir_id_missing(void **state) {
+    (void) state;
+    char dir[MAX_PATH];
+    w_win_file_id_t id;
+
+    make_temp_path("dir_id_missing", dir, sizeof(dir));
+    _rmdir(dir);
+
+    errno = 0;
+    assert_int_equal(w_win_dir_id(dir, &id), -1);
+    assert_int_equal(errno, ENOENT);
+}
+
+void test_w_win_dir_id_file(void **state) {
+    (void) state;
+    char path[MAX_PATH];
+    w_win_file_id_t id;
+    HANDLE file;
+
+    // fopen() is wrapped in this binary.
+    make_temp_path("dir_id_file", path, sizeof(path));
+    file = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert_true(file != INVALID_HANDLE_VALUE);
+    CloseHandle(file);
+
+    expect_real_close();
+    errno = 0;
+    assert_int_equal(w_win_dir_id(path, &id), -1);
+    assert_int_equal(errno, ENOTDIR);
+
+    DeleteFileA(path);
+}
+
+void test_w_compress_gzfile_win_network_path_skipped(void **state) {
+    (void) state;
+
+    // Opened as a monitored file is: a network path is skipped, not read.
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "in w_compress_gzfile(): skipping '\\\\server\\share\\file.txt' (1):'Operation not permitted'");
+
+    assert_int_equal(w_compress_gzfile("\\\\server\\share\\file.txt", "testfiledst.gz"), -2);
+}
+
 // Entry names and bundle framing of UnmergeFiles and TestUnmergeFiles under Windows rules
 
 int unmerge_normalize_name(const char *name, char *normalized);
@@ -1807,7 +2334,7 @@ static int teardown_unmerge(void **state) {
 }
 
 static void write_unmerge_bundle(const char *content) {
-    // Text mode, as the agent receives merged.mg: each LF is stored as CR LF.
+    // Text mode, as a 4.x agent stores merged.mg: each LF is stored as CR LF.
     FILE *fp = fopen("merged.mg", "w");
 
     assert_non_null(fp);
@@ -1877,6 +2404,48 @@ void test_unmerge_windows_text_mode_bundle(void **state) {
     assert_int_equal(TestUnmergeFiles("merged.mg", OS_TEXT), 0);
     write_unmerge_bundle("!5 lines.conf\na\nb\n");
     assert_int_equal(TestUnmergeFiles("merged.mg", OS_TEXT), 0);
+}
+
+void test_unmerge_windows_binary_lf_bundle(void **state) {
+    // Raw bytes, as the agent downloads merged.mg: LF only, with entry sizes counting raw bytes, and
+    // an entry holding CR LF and Ctrl-Z, which a text-mode read would fold or stop at.
+    static const char script[] = "first\r\nsecond\x1a\r\nlast";
+    char config[2048];
+    size_t config_size = 0;
+    char line[64];
+    long offset = 0;
+    FILE *fp;
+
+    for (int i = 0; i < 80; i++) {
+        config_size += snprintf(config + config_size, sizeof(config) - config_size, "<!-- line %02d -->\n", i);
+    }
+
+    fp = fopen("merged.mg", "wb");
+    assert_non_null(fp);
+    assert_true(fputs("#0123456789abcdef0123456789abcdef\n", fp) >= 0);
+    assert_true(fprintf(fp, "!%u agent.conf\n", (unsigned int)config_size) > 0);
+    assert_int_equal(fwrite(config, 1, config_size, fp), config_size);
+    assert_true(fprintf(fp, "!%u script.txt\n", (unsigned int)(sizeof(script) - 1)) > 0);
+    assert_int_equal(fwrite(script, 1, sizeof(script) - 1, fp), sizeof(script) - 1);
+    assert_int_equal(fclose(fp), 0);
+
+    // TestUnmergeFiles() reads the entries exactly as UnmergeFiles() does.
+    assert_int_equal(TestUnmergeFiles("merged.mg", OS_BINARY), 1);
+
+    // The C runtime's text mode undercounts ftell() by one per buffered LF, so after the first header
+    // there are more LF left in the buffer than bytes read and the offset goes negative. The file is
+    // closed before checking, so teardown can remove it whatever the result.
+    fp = fopen("merged.mg", "r");
+    assert_non_null(fp);
+    if (fgets(line, sizeof(line), fp) && fgets(line, sizeof(line), fp)) {
+        offset = ftell(fp);
+    }
+    assert_int_equal(fclose(fp), 0);
+
+    if (offset >= 0) {
+        print_message("Skipped: this C runtime's text-mode ftell() does not go negative on this bundle.\n");
+        skip();
+    }
 }
 
 #endif
@@ -2484,6 +3053,7 @@ void test_w_fopen_nofollow_fifo_rejected(void **state) {
 
     // Must return instead of blocking on the FIFO waiting for a reader.
     assert_null(w_fopen_nofollow(nofollow_dir, "fifo", "wb"));
+    assert_null(w_fopen_regular(path, "rb"));
     assert_int_equal(stat(path, &statbuf), 0);
     assert_true(S_ISFIFO(statbuf.st_mode));
 }
@@ -2598,6 +3168,32 @@ void test_w_fopen_vetted_follow_missing_file(void **state) {
     nofollow_path(path, "regular");
 
     assert_vetted_rejected(path, ENOENT);
+}
+
+void test_is_ascii_utf8_text_file(void **state) {
+    char path[PATH_MAX + 1];
+
+    nofollow_create_file("regular", "content");
+    nofollow_path(path, "regular");
+
+    assert_int_equal(is_ascii_utf8(path, 10, 1400), 0);
+}
+
+void test_is_ascii_utf8_fifo_rejected_without_blocking(void **state) {
+    char path[PATH_MAX + 1];
+    char msg[PATH_MAX + 64];
+
+    nofollow_path(path, "fifo");
+    assert_int_equal(mkfifo(path, 0640), 0);
+    if (geteuid() == 0) {
+        assert_int_equal(chown(path, 1000, (gid_t) -1), 0);
+    }
+    assert_int_equal(__real_chmod(nofollow_dir, 0777), 0);
+
+    snprintf(msg, sizeof(msg), "(1963): Unable to open file '%s'.", path);
+    expect_string(__wrap__mdebug1, formatted_msg, msg);
+
+    assert_int_equal(is_ascii_utf8(path, 10, 1400), 1);
 }
 
 void test_w_fopen_vetted_follow_fifo_rejected_without_blocking(void **state) {
@@ -3109,15 +3705,128 @@ void test_w_vet_opened_file_hard_link_writable_dir_rejected(void **state) {
     assert_int_equal(w_vet_opened_file(&fd_stat, &dir_stat, NULL), -1);
 }
 
+/* Tests checkBinaryFile */
+
+// The file is read from disk; only ftell is mocked, so the returns it needs are queued from the layout of the reads.
+
+static char binary_dir[PATH_MAX + 1];
+static char binary_file[PATH_MAX + 1];
+static char binary_long_line[OS_MAXSTR + 10];
+
+static int setup_check_binary(void **state) {
+    test_mode = 0;
+    snprintf(binary_dir, sizeof(binary_dir), "/tmp/wazuh_binary_XXXXXX");
+    assert_non_null(mkdtemp(binary_dir));
+    snprintf(binary_file, sizeof(binary_file), "%s/shared_file", binary_dir);
+    return 0;
+}
+
+static int teardown_check_binary(void **state) {
+    remove(binary_file);
+    remove(binary_dir);
+    test_mode = 1;
+    return 0;
+}
+
+// Writes data to the file and queues the offsets ftell returns: the start and the end of each of the first reads.
+static void check_binary_prepare(const char *data, size_t len, size_t reads) {
+    size_t pos = 0;
+    int fd = open(binary_file, O_WRONLY | O_CREAT | O_TRUNC, 0640);
+
+    assert_int_not_equal(fd, -1);
+    assert_int_equal(write(fd, data, len), (ssize_t)len);
+    close(fd);
+
+    will_return(__wrap_ftell, 0);
+
+    for (size_t i = 0; i < reads; i++) {
+        size_t n = 0;
+
+        // fgets stops after a \n or after OS_MAXSTR bytes
+        while (pos + n < len && n < OS_MAXSTR) {
+            if (data[pos + n++] == '\n') {
+                break;
+            }
+        }
+
+        pos += n;
+        will_return(__wrap_ftell, pos);
+    }
+}
+
+static void check_binary_zero_bytes(const char *data, size_t len, size_t reads, const char *expected_msg) {
+    check_binary_prepare(data, len, reads);
+    expect_string(__wrap__mdebug2, formatted_msg, expected_msg);
+    assert_int_equal(checkBinaryFile(binary_file), 1);
+}
+
+void test_checkBinaryFile_only_zeros_without_lf(void **state) {
+    static char zeros[4096];
+
+    check_binary_zero_bytes(zeros, sizeof(zeros), 1, "Line contains some zero-bytes (valid=0/ total=4096).");
+}
+
+void test_checkBinaryFile_zero_in_middle_without_lf(void **state) {
+    check_binary_zero_bytes("AAAA\0BBBB", 9, 1, "Line contains some zero-bytes (valid=4/ total=9).");
+}
+
+void test_checkBinaryFile_zero_in_middle_with_lf(void **state) {
+    check_binary_zero_bytes("AAAA\0BBBB\n", 10, 1, "Line contains some zero-bytes (valid=4/ total=9).");
+}
+
+void test_checkBinaryFile_zero_at_end_without_lf(void **state) {
+    check_binary_zero_bytes("AAAA\0", 5, 1, "Line contains some zero-bytes (valid=4/ total=5).");
+}
+
+void test_checkBinaryFile_zero_in_last_line(void **state) {
+    check_binary_zero_bytes("line one\nline two\nAAAA\0BBBB", 27, 3, "Line contains some zero-bytes (valid=4/ total=9).");
+}
+
+void test_checkBinaryFile_text_with_final_lf(void **state) {
+    check_binary_prepare("line one\nline two\n", 18, 2);
+    assert_int_equal(checkBinaryFile(binary_file), 0);
+}
+
+void test_checkBinaryFile_text_without_final_lf(void **state) {
+    check_binary_prepare("line one\nline two", 17, 2);
+    assert_int_equal(checkBinaryFile(binary_file), 0);
+}
+
+void test_checkBinaryFile_empty_file(void **state) {
+    check_binary_prepare("", 0, 0);
+    assert_int_equal(checkBinaryFile(binary_file), 0);
+}
+
+void test_checkBinaryFile_long_line_without_zeros(void **state) {
+    memset(binary_long_line, 'A', sizeof(binary_long_line));
+    check_binary_prepare(binary_long_line, sizeof(binary_long_line), 2);
+    assert_int_equal(checkBinaryFile(binary_file), 0);
+}
+
+void test_checkBinaryFile_long_line_zero_in_first_read(void **state) {
+    memset(binary_long_line, 'A', sizeof(binary_long_line));
+    binary_long_line[100] = '\0';
+    check_binary_zero_bytes(binary_long_line, sizeof(binary_long_line), 1,
+                            "Line contains some zero-bytes (valid=100/ total=65536).");
+}
+
+void test_checkBinaryFile_long_line_zero_in_second_read(void **state) {
+    memset(binary_long_line, 'A', sizeof(binary_long_line));
+    binary_long_line[OS_MAXSTR + 2] = '\0';
+    check_binary_zero_bytes(binary_long_line, sizeof(binary_long_line), 2,
+                            "Line contains some zero-bytes (valid=2/ total=10).");
+}
+
 #endif /* TEST_WINAGENT */
 
 int main(void) {
     const struct CMUnitTest tests[] = {
 #ifndef TEST_WINAGENT
 #ifndef W_VETTED_TEST_NO_O_NOFOLLOW
-        cmocka_unit_test(test_CreatePID_success),
-        cmocka_unit_test(test_CreatePID_failure_chmod),
-        cmocka_unit_test(test_CreatePID_failure_fopen),
+        cmocka_unit_test_setup_teardown(test_CreatePID_success, setup_create_pid, teardown_create_pid),
+        cmocka_unit_test_setup_teardown(test_CreatePID_symlink_not_followed, setup_create_pid, teardown_create_pid),
+        cmocka_unit_test_setup_teardown(test_CreatePID_hardlink_rejected, setup_create_pid, teardown_create_pid),
+        cmocka_unit_test_setup_teardown(test_CreatePID_failure_fopen, setup_create_pid, teardown_create_pid),
         cmocka_unit_test(test_DeletePID_success),
         cmocka_unit_test(test_DeletePID_failure),
         cmocka_unit_test(test_w_is_compressed_gz_file_uncompressed),
@@ -3142,6 +3851,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_fifo_rejected, setup_compress_gzfile, teardown_compress_gzfile),
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_directory_rejected, setup_compress_gzfile, teardown_compress_gzfile),
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_directory_symlink_other_owner_rejected, setup_compress_gzfile, teardown_compress_gzfile),
+        cmocka_unit_test_setup_teardown(test_w_compress_gzfile_clear_nonblock_fail, setup_compress_gzfile,
+                                        teardown_compress_gzfile),
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_gzopen_fail, setup_compress_gzfile, teardown_compress_gzfile),
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_write_error, setup_compress_gzfile, teardown_compress_gzfile),
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_success, setup_compress_gzfile, teardown_compress_gzfile),
@@ -3202,6 +3913,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_directory_rejected, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_missing_file, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_rejected_without_blocking, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_text_file, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_fifo_rejected_without_blocking, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_in_root_only_dir_accepted, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_owner_fifo_in_own_dir_rejected, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_component_rejected_without_blocking, setup_nofollow, teardown_vetted),
@@ -3233,6 +3946,18 @@ int main(void) {
         cmocka_unit_test(test_w_vet_opened_file_hard_link_trusted_dir_accepted),
         cmocka_unit_test(test_w_vet_opened_file_hard_link_foreign_dir_rejected),
         cmocka_unit_test(test_w_vet_opened_file_hard_link_writable_dir_rejected),
+        // checkBinaryFile
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_only_zeros_without_lf, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_zero_in_middle_without_lf, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_zero_in_middle_with_lf, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_zero_at_end_without_lf, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_zero_in_last_line, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_text_with_final_lf, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_text_without_final_lf, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_empty_file, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_long_line_without_zeros, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_long_line_zero_in_first_read, setup_check_binary, teardown_check_binary),
+        cmocka_unit_test_setup_teardown(test_checkBinaryFile_long_line_zero_in_second_read, setup_check_binary, teardown_check_binary),
 #else
         cmocka_unit_test(test_get_UTC_modification_time_success),
         cmocka_unit_test(test_get_UTC_modification_time_fail_get_handle),
@@ -3266,6 +3991,17 @@ int main(void) {
         cmocka_unit_test(test_wCreateProcessW_conversion_failure),
         cmocka_unit_test(test_wopendir_local_path),
         cmocka_unit_test(test_wopendir_network_path),
+        cmocka_unit_test(test_cldir_ex_ignore_win_utf8_names),
+        cmocka_unit_test(test_cldir_ex_ignore_win_ansi_name),
+        cmocka_unit_test(test_cldir_ex_ignore_win_remove_directory),
+        cmocka_unit_test(test_cldir_ex_ignore_win_preserve_subdirectory_file),
+        cmocka_unit_test(test_cldir_ex_ignore_win_reparse_point_not_followed),
+        cmocka_unit_test(test_cldir_ex_ignore_win_cloud_placeholder_cleaned),
+        cmocka_unit_test(test_cldir_ex_ignore_win_long_utf8_name),
+        cmocka_unit_test(test_cldir_ex_ignore_win_delete_failure),
+        cmocka_unit_test(test_cldir_ex_ignore_win_find_failure),
+        cmocka_unit_test(test_cldir_ex_ignore_win_find_next_failure),
+        cmocka_unit_test(test_cldir_ex_ignore_win_network_path),
         cmocka_unit_test(test_w_stat_local_path),
         cmocka_unit_test(test_w_stat_network_path),
         cmocka_unit_test(test_w_stat64_local_path),
@@ -3273,8 +4009,23 @@ int main(void) {
         cmocka_unit_test(test_w_win_owner_trusted),
         cmocka_unit_test(test_w_win_reparse_target),
         cmocka_unit_test(test_w_win_reparse_tag_is_plain),
+        cmocka_unit_test(test_w_win_entry_is_link),
+        cmocka_unit_test(test_w_win_path_has_link_none),
+        cmocka_unit_test(test_w_win_path_has_link_junction),
+        cmocka_unit_test(test_w_win_path_has_link_symlink_last),
+        cmocka_unit_test(test_w_win_path_has_link_cloud_placeholder),
+        cmocka_unit_test(test_w_win_path_has_link_prefix_not_checked),
+        cmocka_unit_test(test_w_win_path_has_link_missing),
+        cmocka_unit_test(test_w_win_path_has_link_find_error),
+        cmocka_unit_test(test_w_win_path_has_link_wildcard),
+        cmocka_unit_test(test_w_win_path_has_link_skip_too_long),
+        cmocka_unit_test(test_w_win_dir_id),
+        cmocka_unit_test(test_w_win_dir_id_missing),
+        cmocka_unit_test(test_w_win_dir_id_file),
+        cmocka_unit_test(test_w_compress_gzfile_win_network_path_skipped),
         cmocka_unit_test(test_unmerge_normalize_name_windows),
         cmocka_unit_test_setup_teardown(test_unmerge_windows_text_mode_bundle, setup_unmerge, teardown_unmerge),
+        cmocka_unit_test_setup_teardown(test_unmerge_windows_binary_lf_bundle, setup_unmerge, teardown_unmerge),
 
 #endif
     };

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,7 +12,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 
-size_t __wrap_syscom_dispatch(char * command, char ** output) {
+size_t __wrap_syscom_dispatch(char * command, size_t length, char ** output) {
     check_expected(command);
 
     *output = mock_type(char*);

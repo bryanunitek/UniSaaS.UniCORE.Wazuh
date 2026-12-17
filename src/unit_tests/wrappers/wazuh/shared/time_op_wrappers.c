@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -19,6 +19,10 @@
 time_t current_time = 0;
 
 void __wrap_w_sleep_until(const time_t new_time){
+    current_time = new_time;
+}
+
+void __wrap_wm_sleep_until_interruptible(const time_t new_time){
     current_time = new_time;
 }
 

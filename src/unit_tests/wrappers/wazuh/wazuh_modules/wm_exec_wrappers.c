@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -7,7 +7,7 @@
  * Foundation
  */
 
-#include "headers/shared.h"
+#include "shared.h"
 #include "wm_exec_wrappers.h"
 #include <stddef.h>
 #include <stdarg.h>

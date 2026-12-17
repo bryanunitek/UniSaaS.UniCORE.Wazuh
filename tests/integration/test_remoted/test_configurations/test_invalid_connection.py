@@ -1,5 +1,5 @@
 """
- Copyright (C) 2015-2024, Wazuh Inc.
+ Copyright (C) Wazuh Inc.
  Created by Wazuh, Inc. <info@wazuh.com>.
  This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 """
@@ -7,7 +7,6 @@
 import pytest
 
 from pathlib import Path
-from wazuh_testing.constants.paths.configurations import WAZUH_CONF_PATH
 from wazuh_testing.tools.monitors.file_monitor import FileMonitor
 from wazuh_testing.utils.callbacks import generate_callback
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
@@ -16,7 +15,7 @@ from wazuh_testing.constants.paths.logs import WAZUH_LOG_PATH
 from . import CONFIGS_PATH, TEST_CASES_PATH
 
 from wazuh_testing.modules.remoted.configuration import REMOTED_DEBUG
-from wazuh_testing.modules.remoted.patterns import CONFIGURATION_ERROR, INVALID_VALUE_FOR_ELEMENT
+from wazuh_testing.modules.remoted.patterns import CONFIGURATION_ERROR
 
 
 # Set pytest marks.
@@ -24,7 +23,7 @@ pytestmark = [pytest.mark.server, pytest.mark.tier(level=1)]
 
 # Cases metadata and its ids.
 cases_path = Path(TEST_CASES_PATH, 'cases_invalid_connection.yaml')
-config_path = Path(CONFIGS_PATH, 'config_invalid_connection.yaml')
+config_path = Path(CONFIGS_PATH, 'config_invalid_element.yaml')
 test_configuration, test_metadata, cases_ids = get_test_cases_data(cases_path)
 test_configuration = load_configuration_template(config_path, test_configuration, test_metadata)
 
@@ -39,7 +38,7 @@ def test_invalid_connection(test_configuration, test_metadata, configure_local_i
                             set_wazuh_configuration, restart_wazuh_expect_error):
 
     '''
-    description: Check if `wazuh-remoted` fails using invalid 'connection' values and shows the expected error message
+    description: Check if `wazuh-manager-remoted` fails using invalid 'connection' values and shows the expected error message
                  to inform about it. For this purpose, the test will set a configuration from the module test cases and
                  check if is correct using a FileMonitor catching the errors.
 
@@ -67,12 +66,9 @@ def test_invalid_connection(test_configuration, test_metadata, configure_local_i
 
     log_monitor = FileMonitor(WAZUH_LOG_PATH)
 
-    log_monitor.start(callback=generate_callback(INVALID_VALUE_FOR_ELEMENT))
+    # wazuh-manager-control validates the file first and fails fast: the CLI verdict (1244 with the
+    # JSON pointer as the subject) is surfaced in the manager log; remoted never starts, so there is
+    # no daemon CRITICAL (1202) line any more.
+    log_monitor.start(callback=generate_callback(test_metadata['invalid']))
+    assert log_monitor.callback_result
     assert test_metadata['element_type'] in log_monitor.callback_result
-    assert test_metadata['element_name'] in log_monitor.callback_result
-
-    log_monitor.start(callback=generate_callback(regex=CONFIGURATION_ERROR, replacement={"severity": 'ERROR', "path": "etc/ossec.conf"}))
-    assert log_monitor.callback_result
-
-    log_monitor.start(callback=generate_callback(CONFIGURATION_ERROR.replace('{severity}', 'CRITICAL').replace('{path}', "etc/ossec.conf")))
-    assert log_monitor.callback_result

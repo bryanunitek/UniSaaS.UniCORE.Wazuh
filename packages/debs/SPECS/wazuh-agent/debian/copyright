@@ -1,6 +1,6 @@
 This work was packaged for Debian by:
 
-    Wazuh, Inc <info@wazuh.com> on Thu, 05 Nov 2026 00:00:00 +0000
+    Wazuh, Inc <info@wazuh.com> on Mon, 14 Dec 2026 00:00:00 +0000
 
 It was downloaded from:
 
@@ -32,7 +32,7 @@ License:
 
 The Debian packaging is:
 
-    Copyright (C) 2015 Wazuh, Inc <info@wazuh.com>
+    Copyright (C) Wazuh Inc. <info@wazuh.com>
 
 and is licensed under the GPL version 2,
 see "/usr/share/common-licenses/GPL-2".

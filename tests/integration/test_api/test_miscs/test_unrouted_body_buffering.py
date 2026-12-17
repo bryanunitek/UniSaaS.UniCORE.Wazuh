@@ -1,5 +1,5 @@
 """
-copyright: Copyright (C) 2015-2026, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
     Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -40,14 +40,16 @@ import socket
 import pytest
 
 from wazuh_testing.constants.api import WAZUH_API_HOST, WAZUH_API_PORT
-from wazuh_testing.constants.daemons import API_DAEMON, API_DAEMONS_REQUIREMENTS
+from wazuh_testing.constants.daemons import API_DAEMON
 from wazuh_testing.tools.socket_controller import SocketController
 from wazuh_testing.utils.services import wait_expected_daemon_status
 
 
 pytestmark = pytest.mark.server
 
-daemons_handler_configuration = {"daemons": API_DAEMONS_REQUIREMENTS}
+# Every 5.0 manager request goes through clusterd (DAPI), which API_DAEMONS_REQUIREMENTS does not restart:
+# after a module that stopped the whole manager, the API would answer 500 until clusterd came back.
+daemons_handler_configuration = {"all_daemons": True}
 
 
 @pytest.fixture

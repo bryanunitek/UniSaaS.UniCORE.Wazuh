@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * July 16, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -19,15 +18,15 @@ TEST_F(PYPITest, getPackagesTest)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/file1", "/fake/dir/file2", "/fake/dir/file3"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
 
-    EXPECT_CALL(*pypi, is_directory(_))
+    EXPECT_CALL(*mockFileSystem, is_directory(_))
     .WillRepeatedly(Return(true));
 
-    EXPECT_CALL(*pypi, directory_iterator(_))
+    EXPECT_CALL(*mockFileSystem, list_directory(_))
     .WillRepeatedly(Return(fakeFiles));
 
-    EXPECT_CALL(*pypi, readLineByLine(_, _))
+    EXPECT_CALL(*mockFileIO, readLineByLine(_, _))
     .WillRepeatedly(Return());
 
     nlohmann::json capturedJson;
@@ -47,11 +46,11 @@ TEST_F(PYPITest, getPackages_NoFilesInDirectoryTest)
 {
     std::vector<std::filesystem::path> fakeFiles = {};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
 
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
 
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
 
     nlohmann::json capturedJson;
     auto callback = [&](nlohmann::json & j)
@@ -68,9 +67,9 @@ TEST_F(PYPITest, getPackages_NoFilesInDirectoryTest)
 
 TEST_F(PYPITest, getPackages_NonDirectoryPathTest)
 {
-    EXPECT_CALL(*pypi, exists(_))
+    EXPECT_CALL(*mockFileSystem, exists(_))
     .WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_))
+    EXPECT_CALL(*mockFileSystem, is_directory(_))
     .WillRepeatedly(Return(false));
 
     std::set<std::string> folders = { "/usr/local/lib/python3.9/site-packages" };
@@ -87,14 +86,13 @@ TEST_F(PYPITest, getPackages_OneValidPackageTestEggInfo)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/egg-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Name: TestPackage", "Version: 1.0.0"};
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/egg-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/egg-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -113,22 +111,21 @@ TEST_F(PYPITest, getPackages_OneValidPackageTestEggInfo)
     pypi->getPackages(folders, callback);
 
     EXPECT_EQ(capturedJson.at("name"), "TestPackage");
-    EXPECT_EQ(capturedJson.at("version"), "1.0.0");
+    EXPECT_EQ(capturedJson.at("version_"), "1.0.0");
 }
 
 TEST_F(PYPITest, getPackages_OneValidPackageTestNoRegularFileDistInfo)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/dist-info"))).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/dist-info/METADATA"))).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(std::filesystem::path("/fake/dir/dist-info"))).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(std::filesystem::path("/fake/dir/dist-info/METADATA"))).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Name: TestPackage", "Version: 1.0.0"};
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/dist-info/METADATA"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/dist-info/METADATA"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -147,21 +144,20 @@ TEST_F(PYPITest, getPackages_OneValidPackageTestNoRegularFileDistInfo)
     pypi->getPackages(folders, callback);
 
     EXPECT_EQ(capturedJson.at("name"), "TestPackage");
-    EXPECT_EQ(capturedJson.at("version"), "1.0.0");
+    EXPECT_EQ(capturedJson.at("version_"), "1.0.0");
 }
 
 TEST_F(PYPITest, getPackages_OneValidPackageTestDistInfo)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Name: TestPackage", "Version: 1.0.0"};
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -180,22 +176,21 @@ TEST_F(PYPITest, getPackages_OneValidPackageTestDistInfo)
     pypi->getPackages(folders, callback);
 
     EXPECT_EQ(capturedJson.at("name"), "TestPackage");
-    EXPECT_EQ(capturedJson.at("version"), "1.0.0");
+    EXPECT_EQ(capturedJson.at("version_"), "1.0.0");
 }
 
 TEST_F(PYPITest, getPackages_OneValidPackageTestNoRegularFileEggInfo)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/egg-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/egg-info"))).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/egg-info/PKG-INFO"))).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(std::filesystem::path("/fake/dir/egg-info"))).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(std::filesystem::path("/fake/dir/egg-info/PKG-INFO"))).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Name: TestPackage", "Version: 1.0.0"};
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/egg-info/PKG-INFO"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/egg-info/PKG-INFO"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -214,7 +209,7 @@ TEST_F(PYPITest, getPackages_OneValidPackageTestNoRegularFileEggInfo)
     pypi->getPackages(folders, callback);
 
     EXPECT_EQ(capturedJson.at("name"), "TestPackage");
-    EXPECT_EQ(capturedJson.at("version"), "1.0.0");
+    EXPECT_EQ(capturedJson.at("version_"), "1.0.0");
 }
 
 
@@ -222,16 +217,15 @@ TEST_F(PYPITest, getPackages_MultipleValidPackagesTest)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir1/egg-info", "/fake/dir2/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines1 = {"Name: TestPackage1", "Version: 1.0.0"};
     std::vector<std::string> fakePackageLines2 = {"Name: TestPackage2", "Version: 2.0.0"};
 
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir1/egg-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir1/egg-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines1)
         {
@@ -239,7 +233,7 @@ TEST_F(PYPITest, getPackages_MultipleValidPackagesTest)
         }
     });
 
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir2/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir2/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines2)
         {
@@ -253,11 +247,11 @@ TEST_F(PYPITest, getPackages_MultipleValidPackagesTest)
     nlohmann::json capturedJson;
     auto callback = [&](nlohmann::json & json)
     {
-        if (json.at("name") == "TestPackage1" && json.at("version") == "1.0.0")
+        if (json.at("name") == "TestPackage1" && json.at("version_") == "1.0.0")
         {
             foundPackage1 = true;
         }
-        else if (json.at("name") == "TestPackage2" && json.at("version") == "2.0.0")
+        else if (json.at("name") == "TestPackage2" && json.at("version_") == "2.0.0")
         {
             foundPackage2 = true;
         }
@@ -275,15 +269,14 @@ TEST_F(PYPITest, getPackages_InvalidPackageTest_NoLines)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/egg-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {};
 
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/egg-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/egg-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -308,15 +301,14 @@ TEST_F(PYPITest, getPackages_InvalidPackageTest_InvalidLines)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Invalid: TestPackage", "Invalid: 1.0.0"};
 
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -341,15 +333,14 @@ TEST_F(PYPITest, getPackages_InvalidPackageTest_MissingName)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Version: 1.0.0"};
 
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -374,15 +365,14 @@ TEST_F(PYPITest, getPackages_InvalidPackageTest_MissingVersion)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(_)).WillRepeatedly(Return(1024));
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(true));
 
     std::vector<std::string> fakePackageLines = {"Name: TestPackage"};
 
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
+    EXPECT_CALL(*mockFileIO, readLineByLine(std::filesystem::path("/fake/dir/dist-info"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
     {
         for (const auto& line : fakePackageLines)
         {
@@ -408,11 +398,11 @@ TEST_F(PYPITest, getPackages_NonRegularMetadataFileInDistInfoIsSkipped)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, readLineByLine(_, _)).Times(0);
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mockFileIO, readLineByLine(_, _)).Times(0);
 
     bool callbackCalled = false;
     std::set<std::string> folders = { "/usr/local/lib/python3.9/site-packages" };
@@ -429,11 +419,11 @@ TEST_F(PYPITest, getPackages_NonRegularMetadataFileInEggInfoIsSkipped)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/egg-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, readLineByLine(_, _)).Times(0);
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mockFileIO, readLineByLine(_, _)).Times(0);
 
     bool callbackCalled = false;
     std::set<std::string> folders = { "/usr/local/lib/python3.9/site-packages" };
@@ -450,12 +440,12 @@ TEST_F(PYPITest, getPackages_EntryNeitherFileNorDirectoryIsSkipped)
 {
     std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
 
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(std::filesystem::path("/usr/local/lib/python3.9/site-packages"))).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(std::filesystem::path("/fake/dir/dist-info"))).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(_)).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, readLineByLine(_, _)).Times(0);
+    EXPECT_CALL(*mockFileSystem, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(std::filesystem::path("/usr/local/lib/python3.9/site-packages"))).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(std::filesystem::path("/fake/dir/dist-info"))).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mockFileSystem, list_directory(_)).WillRepeatedly(Return(fakeFiles));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(_)).WillRepeatedly(Return(false));
+    EXPECT_CALL(*mockFileIO, readLineByLine(_, _)).Times(0);
 
     bool callbackCalled = false;
     std::set<std::string> folders = { "/usr/local/lib/python3.9/site-packages" };
@@ -466,61 +456,4 @@ TEST_F(PYPITest, getPackages_EntryNeitherFileNorDirectoryIsSkipped)
     });
 
     EXPECT_FALSE(callbackCalled);
-}
-
-TEST_F(PYPITest, getPackages_OversizedMetadataFileIsSkipped)
-{
-    std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
-
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/dist-info"))).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/dist-info/METADATA"))).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(std::filesystem::path("/fake/dir/dist-info/METADATA")))
-    .WillRepeatedly(Return(PACKAGE_METADATA_MAX_FILE_SIZE + 1));
-    EXPECT_CALL(*pypi, readLineByLine(_, _)).Times(0);
-
-    bool callbackCalled = false;
-    std::set<std::string> folders = { "/usr/local/lib/python3.9/site-packages" };
-
-    pypi->getPackages(folders, [&](nlohmann::json&)
-    {
-        callbackCalled = true;
-    });
-
-    EXPECT_FALSE(callbackCalled);
-}
-
-TEST_F(PYPITest, getPackages_MetadataFileAtSizeLimitIsRead)
-{
-    std::vector<std::filesystem::path> fakeFiles = {"/fake/dir/dist-info"};
-
-    EXPECT_CALL(*pypi, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, is_directory(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, directory_iterator(_)).WillRepeatedly(Return(fakeFiles));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/dist-info"))).WillRepeatedly(Return(false));
-    EXPECT_CALL(*pypi, is_regular_file(std::filesystem::path("/fake/dir/dist-info/METADATA"))).WillRepeatedly(Return(true));
-    EXPECT_CALL(*pypi, file_size(std::filesystem::path("/fake/dir/dist-info/METADATA")))
-    .WillRepeatedly(Return(PACKAGE_METADATA_MAX_FILE_SIZE));
-
-    std::vector<std::string> fakePackageLines = {"Name: TestPackage", "Version: 1.0.0"};
-    EXPECT_CALL(*pypi, readLineByLine(std::filesystem::path("/fake/dir/dist-info/METADATA"), _)).WillOnce([&](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
-    {
-        for (const auto& line : fakePackageLines)
-        {
-            callback(line);
-        }
-    });
-
-    nlohmann::json capturedJson;
-    std::set<std::string> folders = { "/usr/local/lib/python3.9/site-packages" };
-
-    pypi->getPackages(folders, [&](nlohmann::json & j)
-    {
-        capturedJson = j;
-    });
-
-    EXPECT_EQ(capturedJson.at("name"), "TestPackage");
-    EXPECT_EQ(capturedJson.at("version"), "1.0.0");
 }

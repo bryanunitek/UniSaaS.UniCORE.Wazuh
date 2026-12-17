@@ -1,12 +1,13 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * November 1, 2020.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifdef WIN32
@@ -25,6 +26,7 @@
 #include <time.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 #include <versionhelpers.h>
 #include "mem_op.h"
 #include "stringHelper.h"
@@ -129,7 +131,7 @@ namespace Utils
         return ret;
     }
 
-    typedef NETIOAPI_API (WINAPI* ConvertLengthToIpv4Mask_t)(ULONG, PULONG);
+    typedef DWORD (WINAPI* ConvertLengthToIpv4Mask_t)(ULONG, PULONG);
     static ConvertLengthToIpv4Mask_t getConvertLengthToIpv4MaskFunctionAddress()
     {
         ConvertLengthToIpv4Mask_t ret{nullptr};
@@ -143,7 +145,7 @@ namespace Utils
         return ret;
     }
 
-    typedef NETIOAPI_API (WINAPI* GetIfEntry2_t)(PMIB_IF_ROW2);
+    typedef DWORD (WINAPI* GetIfEntry2_t)(PMIB_IF_ROW2);
     static GetIfEntry2_t getIfEntry2FunctionAddress()
     {
         GetIfEntry2_t ret{nullptr};
@@ -185,15 +187,6 @@ namespace Utils
         return ret;
     }
 
-    static bool isVistaOrLater()
-    {
-        static const bool ret
-        {
-            IsWindowsVistaOrGreater()
-        };
-        return ret;
-    }
-
     // Allow-list: only "X:\..." or "X:/..." on a fixed local drive; rejects UNC, device and remote paths.
     static bool isLocalFixedPath(const std::string& path)
     {
@@ -209,6 +202,9 @@ namespace Utils
 
     // https://en.wikipedia.org/wiki/ISO_8601#Calendar_dates
     // https://en.wikipedia.org/wiki/ISO_8601#Combined_date_and_time_representations
+    // Returns a UTC "YYYY/MM/DD hh:mm:ss": dateISO8601CombinedFormat (a UTC key modification date) when it falls on
+    // dateISO8601CalendarDateFormat (a local date) under some UTC offset, otherwise local midnight of
+    // dateISO8601CalendarDateFormat. Throws when either value is invalid.
     static std::string normalizeTimestamp(const std::string& dateISO8601CalendarDateFormat, const std::string& dateISO8601CombinedFormat)
     {
         std::string normalizedTimestamp;
@@ -238,26 +234,66 @@ namespace Utils
             Utils::replaceAll(timeTrimmed, ":", "");
 
             if (dateTrimmed.size() == INSTALLDATE_REGISTRY_VALUE_SIZE
-                    || timeTrimmed.size() == HOURMINSEC_VALUE_SIZE)
+                    && timeTrimmed.size() == HOURMINSEC_VALUE_SIZE)
             {
-                if (dateTrimmed.compare(dateISO8601CalendarDateFormat) == 0)
+                tm modification_time_s {};
+                std::istringstream modificationStream {dateISO8601CombinedFormat};
+                modificationStream >> std::get_time(&modification_time_s, "%Y/%m/%d %H:%M:%S");
+
+                if (modificationStream.fail())
+                {
+                    throw std::runtime_error("Invalid dateISO8601CombinedFormat format.");
+                }
+
+                tm local_time_s {};
+
+                // Parsing YYYYMMDD date format string.
+                local_time_s.tm_year = std::stoi(dateISO8601CalendarDateFormat.substr(0, 4)) - REFERENCE_YEAR;
+                local_time_s.tm_mon = std::stoi(dateISO8601CalendarDateFormat.substr(4, 2)) - 1;
+                local_time_s.tm_mday = std::stoi(dateISO8601CalendarDateFormat.substr(6, 2));
+
+                // UTC midnight of InstallDate and the modification instant, to compare them as instants.
+                tm installDay_s {local_time_s};
+                const time_t installDay {_mkgmtime(&installDay_s)};
+                const time_t modificationTime {_mkgmtime(&modification_time_s)};
+
+                // _mkgmtime normalizes a day the month does not have (20260231 becomes March 3rd), so a date that
+                // changed is invalid. Before 1970 or out of range: let the caller fall back to the modification time.
+                if (installDay == -1 || modificationTime == -1 || installDay_s.tm_year != local_time_s.tm_year
+                        || installDay_s.tm_mon != local_time_s.tm_mon || installDay_s.tm_mday != local_time_s.tm_mday)
+                {
+                    throw std::runtime_error("Invalid dateISO8601CalendarDateFormat date.");
+                }
+
+                // InstallDate is a local date in the time zone the package was installed under, which is unknown.
+                // UTC offsets range from -12h to +14h, so a modification time that falls on InstallDate under one of
+                // them is the install time.
+                constexpr time_t SECONDS_PER_HOUR {60 * 60};
+                constexpr time_t MAX_OFFSET_AHEAD_OF_UTC {14 * SECONDS_PER_HOUR};
+                constexpr time_t MAX_OFFSET_BEHIND_UTC {12 * SECONDS_PER_HOUR};
+                constexpr time_t SECONDS_PER_DAY {24 * SECONDS_PER_HOUR};
+
+                if (modificationTime >= installDay - MAX_OFFSET_AHEAD_OF_UTC
+                        && modificationTime < installDay + SECONDS_PER_DAY + MAX_OFFSET_BEHIND_UTC)
                 {
                     normalizedTimestamp = dateISO8601CombinedFormat;
                 }
                 else
                 {
-                    tm local_time_s {};
-
-                    // Parsing YYYYMMDD date format string.
-                    local_time_s.tm_year = std::stoi(dateISO8601CalendarDateFormat.substr(0, 4)) - REFERENCE_YEAR;
-                    local_time_s.tm_mon = std::stoi(dateISO8601CalendarDateFormat.substr(4, 2)) - 1;
-                    local_time_s.tm_mday = std::stoi(dateISO8601CalendarDateFormat.substr(6, 2));
                     local_time_s.tm_hour = 0;
                     local_time_s.tm_min = 0;
                     local_time_s.tm_sec = 0;
+                    // Let mktime work out whether DST applies on that date.
+                    local_time_s.tm_isdst = -1;
                     time_t local_time = mktime(&local_time_s);
 
-                    normalizedTimestamp = Utils::getTimestamp(local_time, false);
+                    if (local_time == -1)
+                    {
+                        throw std::runtime_error("Invalid dateISO8601CalendarDateFormat date.");
+                    }
+
+                    // Local midnight of InstallDate, expressed in UTC like the other branch.
+                    normalizedTimestamp = Utils::getTimestamp(local_time);
                 }
             }
             else
@@ -364,11 +400,7 @@ namespace Utils
             {
                 // Set the flags to pass to GetAdaptersAddresses()
                 // When the GAA_FLAG_INCLUDE_PREFIX flag is set, IP address prefixes are returned for both IPv6 and IPv4 addresses.
-                const auto adapterAddressesFlags
-                {
-                    isVistaOrLater() ? (GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS)
-                    : 0
-                };
+                const auto adapterAddressesFlags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
 
                 ULONG bufferLen { WORKING_ADAPTERS_INFO_BUFFER_SIZE };
                 DWORD dwRetVal  { 0 };
@@ -410,47 +442,6 @@ namespace Utils
                 return dwRetVal;
             }
 
-            static DWORD getAdapterInfoXP(PIP_ADAPTER_INFO& ipAdapterInfo)
-            {
-                // Windows XP additional IPv4 interfaces data
-
-                ULONG bufferLen { WORKING_ADAPTERS_INFO_BUFFER_SIZE };
-                DWORD dwRetVal  { 0 };
-                auto attempts   { 0 };
-                bool adapterInfoFound { false };
-
-                while (!adapterInfoFound && attempts < MAX_ADAPTERS_INFO_TRIES)
-                {
-                    ipAdapterInfo = reinterpret_cast<IP_ADAPTER_INFO*>(win_alloc(bufferLen));
-
-                    if (!ipAdapterInfo)
-                    {
-                        throw std::system_error
-                        {
-                            static_cast<int>(GetLastError()),
-                            std::system_category(),
-                            "Unable to allocate memory for IP_ADAPTER_INFO struct."
-                        };
-                    }
-
-                    dwRetVal = GetAdaptersInfo(ipAdapterInfo, &bufferLen);
-
-                    if (ERROR_BUFFER_OVERFLOW == dwRetVal)
-                    {
-                        win_free(ipAdapterInfo);
-                        ipAdapterInfo = nullptr;
-                    }
-                    else
-                    {
-                        adapterInfoFound = true;
-                    }
-
-                    ++attempts;
-                }
-
-                return dwRetVal;
-            }
-
         public:
 
             enum NetworkFamilyTypes
@@ -486,49 +477,16 @@ namespace Utils
                 }
             }
 
-            static void getAdapterInfo(std::unique_ptr<IP_ADAPTER_INFO, IPAddressSmartDeleter>& adapterInfo)
-            {
-                PIP_ADAPTER_INFO ipAdapterInfo { nullptr };
-                const DWORD dwRetVal { getAdapterInfoXP(ipAdapterInfo) };
-
-                if (NO_ERROR == dwRetVal)
-                {
-                    adapterInfo.reset(ipAdapterInfo);
-                }
-                else
-                {
-                    throw std::system_error
-                    {
-                        static_cast<int>(dwRetVal),
-                        std::system_category(),
-                        "Error reading network adapter info"
-                    };
-                }
-            }
-
             static std::string IAddressToString(const int family, in_addr address)
             {
                 std::string retVal;
                 auto plainAddress { std::make_unique<char[]>(NI_MAXHOST) };
 
-                if (isVistaOrLater())
-                {
-                    static auto pfnInetNtop { getInetNtopFunctionAddress() };
+                static auto pfnInetNtop { getInetNtopFunctionAddress() };
 
-                    if (pfnInetNtop)
-                    {
-                        if (pfnInetNtop(family, &address, plainAddress.get(), NI_MAXHOST))
-                        {
-                            retVal = plainAddress.get();
-                        }
-                    }
-                }
-                else
+                if (pfnInetNtop)
                 {
-                    // Windows XP
-                    plainAddress.reset(inet_ntoa(address));
-
-                    if (plainAddress)
+                    if (pfnInetNtop(family, &address, plainAddress.get(), NI_MAXHOST))
                     {
                         retVal = plainAddress.get();
                     }
@@ -542,20 +500,16 @@ namespace Utils
                 std::string retVal;
                 auto plainAddress { std::make_unique<char[]>(NI_MAXHOST) };
 
-                if (isVistaOrLater())
-                {
-                    static auto pfnInetNtop { getInetNtopFunctionAddress() };
+                static auto pfnInetNtop { getInetNtopFunctionAddress() };
 
-                    if (pfnInetNtop)
+                if (pfnInetNtop)
+                {
+                    if (pfnInetNtop(family, &address, plainAddress.get(), NI_MAXHOST))
                     {
-                        if (pfnInetNtop(family, &address, plainAddress.get(), NI_MAXHOST))
-                        {
-                            retVal = plainAddress.get();
-                        }
+                        retVal = plainAddress.get();
                     }
                 }
 
-                // IPv6 in Windows XP is not supported
                 return retVal;
             }
 
@@ -607,7 +561,7 @@ namespace Utils
                 static const auto MAX_BITS_LENGTH { 128 };
                 std::string netmask;
 
-                if (maskLength < MAX_BITS_LENGTH)
+                if (maskLength <= MAX_BITS_LENGTH)
                 {
                     // For a unicast IPv6 address, any value greater than 128 is an illegal value
 

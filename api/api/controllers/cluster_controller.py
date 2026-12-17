@@ -1,27 +1,28 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-import datetime
 import logging
 
 from connexion import request
 from connexion.lifecycle import ConnexionResponse
 
 import wazuh.cluster as cluster
-import wazuh.core.common as common
-import wazuh.analysis as analysis
 import wazuh.manager as manager
 import wazuh.stats as stats
 from api.controllers.util import json_response, XML_CONTENT_TYPE
 from api.models.base_model_ import Body
-from api.util import remove_nones_to_dict, parse_api_param, raise_if_exc, deserialize_date, deprecate_endpoint
+from api.util import remove_nones_to_dict, parse_api_param, raise_if_exc
 from api.validator import check_component_configuration_pair
 from wazuh.core.cluster.control import get_system_nodes
 from wazuh.core.cluster.dapi.dapi import DistributedAPI
+from wazuh.core.exception import WazuhError
 from wazuh.core.results import AffectedItemsWazuhResult
 
 logger = logging.getLogger('wazuh-api')
+
+# Content types accepted by PUT /cluster/{node_id}/configuration (the body is the XML text either way)
+CONFIGURATION_CONTENT_TYPES = ('application/octet-stream', 'application/xml')
 
 
 async def get_cluster_node(pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
@@ -158,53 +159,6 @@ async def get_healthcheck(pretty: bool = False, wait_for_complete: bool = False,
     return json_response(data, pretty=pretty)
 
 
-async def get_nodes_ruleset_sync_status(pretty: bool = False, wait_for_complete: bool = False,
-                                        nodes_list: str = "*") -> ConnexionResponse:
-    """Get cluster ruleset synchronization status.
-
-    Returns cluster ruleset synchronization status for all nodes or a list of them.
-
-    Parameters
-    ----------
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-    nodes_list : list
-        Node IDs. Default: '*'
-
-    Returns
-    -------
-    ConnexionResponse
-        Nodes ruleset synchronization statuses.
-    """
-    nodes = raise_if_exc(await get_system_nodes())
-
-    master_dapi = DistributedAPI(f=cluster.get_node_ruleset_integrity,
-                                 request_type='local_master',
-                                 is_async=True,
-                                 wait_for_complete=wait_for_complete,
-                                 logger=logger,
-                                 local_client_arg='lc',
-                                 )
-    master_md5 = raise_if_exc(await master_dapi.distribute_function()).dikt
-
-    f_kwargs = {'node_list': nodes_list, 'master_md5': master_md5}
-    dapi = DistributedAPI(f=cluster.get_ruleset_sync_status,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type="distributed_master",
-                          is_async=True,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          broadcasting=nodes_list == "*",
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
 async def get_status(pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
     """Get cluster status.
 
@@ -259,6 +213,7 @@ async def get_config(pretty: bool = False, wait_for_complete: bool = False) -> C
                           wait_for_complete=wait_for_complete,
                           logger=logger,
                           rbac_permissions=request.context['token_info']['rbac_policies'],
+                          current_user=request.context['token_info'].get('sub', ''),
                           nodes=nodes
                           )
     data = raise_if_exc(await dapi.distribute_function())
@@ -267,7 +222,11 @@ async def get_config(pretty: bool = False, wait_for_complete: bool = False) -> C
 
 
 async def get_status_node(node_id: str, pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
-    """Get a specified node's Wazuh daemons status.
+    """Get a specified node's status (whether it is ready to process events).
+
+    Reports per-daemon status (`ready` + `running`); analysisd embeds the engine resources
+    (spaces/IOC/geo) and modulesd embeds vulnerability-detector. The node is ready only when every
+    daemon is ready.
 
     Parameters
     ----------
@@ -339,7 +298,7 @@ async def get_info_node(node_id: str, pretty: bool = False, wait_for_complete: b
 async def get_configuration_node(node_id: str, pretty: bool = False, wait_for_complete: bool = False,
                                  section: str = None, field: str = None,
                                  raw: bool = False) -> ConnexionResponse:
-    """Get a specified node's configuration (ossec.conf).
+    """Get a specified node's configuration (etc/wazuh-manager.conf).
 
     Parameters
     ----------
@@ -352,7 +311,7 @@ async def get_configuration_node(node_id: str, pretty: bool = False, wait_for_co
     section : str
         Indicates the wazuh configuration section.
     field : str
-        Indicates a section child, e.g, fields for rule section are include, decoder_dir, etc.
+        Indicates a section child.
     raw : bool, optional
         Whether to return the file content in raw or JSON format. Default `False`
 
@@ -364,19 +323,24 @@ async def get_configuration_node(node_id: str, pretty: bool = False, wait_for_co
             raw=False (default) -> ConnexionResponse (application/json)
         If any exception was raised, it will return a ConnexionResponse with details.
     """
+    if field is not None and section is None and not raw:
+        # A field is looked up inside a section: without one it would be silently ignored.
+        raise_if_exc(WazuhError(1103, extra_message="'field' requires 'section'"))
+
     f_kwargs = {'node_id': node_id,
                 'section': section,
                 'field': field,
                 'raw': raw}
 
     nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=manager.read_ossec_conf,
+    dapi = DistributedAPI(f=manager.read_manager_conf,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
                           is_async=False,
                           wait_for_complete=wait_for_complete,
                           logger=logger,
                           rbac_permissions=request.context['token_info']['rbac_policies'],
+                          current_user=request.context['token_info'].get('sub', ''),
                           nodes=nodes
                           )
     data = raise_if_exc(await dapi.distribute_function())
@@ -422,56 +386,14 @@ async def get_daemon_stats_node(node_id: str, pretty: bool = False, wait_for_com
     return json_response(data, pretty=pretty)
 
 
-async def get_stats_node(node_id: str, pretty: bool = False, wait_for_complete: bool = False,
-                         date: str = None) -> ConnexionResponse:
-    """Get a specified node's stats.
+async def get_remoted_tls_node(node_id: str, pretty: bool = False,
+                               wait_for_complete: bool = False) -> ConnexionResponse:
+    """Get the TLS certificate material remoted serves on a specified cluster node.
 
-    Returns Wazuh statistical information in node {node_id} for the current or specified date.
-
-    Parameters
-    ----------
-    node_id : str
-        Cluster node name.
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-    date : str
-        Selects the date for getting the statistical information. Format YYYY-MM-DD.
-
-    Returns
-    -------
-    ConnexionResponse
-        API response.
-    """
-    if not date:
-        date = datetime.datetime.today()
-    else:
-        date = deserialize_date(date)
-
-    f_kwargs = {'node_id': node_id,
-                'date': date}
-
-    nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=stats.totals,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-    return json_response(data, pretty=pretty)
-
-
-async def get_stats_hourly_node(node_id: str, pretty: bool = False,
-                                wait_for_complete: bool = False) -> ConnexionResponse:
-    """Get a specified node's stats by hour.
-
-    Returns Wazuh statistical information in node {node_id} per hour. Each number in the averages field represents the
-    average of alerts per hour.
+    The listener certificate and the CA bundle handed out to agents, with their validity, identities
+    and which CA signs the leaf. Per node (`distributed_master`): certificate material is node
+    specific and nodes legitimately differ during a rotation. One affected item, `available: false`
+    with a `reason` when remoted on that node cannot describe itself.
 
     Parameters
     ----------
@@ -490,133 +412,17 @@ async def get_stats_hourly_node(node_id: str, pretty: bool = False,
     f_kwargs = {'node_id': node_id}
 
     nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=stats.hourly,
+    # Without remoted: it is what this endpoint reports on, and the default basic_services would have
+    # check_wazuh_status() answer 1017 for the one state the contract above promises to describe.
+    dapi = DistributedAPI(f=manager.get_remoted_tls,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
                           is_async=False,
                           wait_for_complete=wait_for_complete,
                           logger=logger,
+                          basic_services=('wazuh-manager-modulesd', 'wazuh-manager-analysisd', 'wazuh-manager-db'),
                           rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-async def get_stats_weekly_node(node_id: str, pretty: bool = False,
-                                wait_for_complete: bool = False) -> ConnexionResponse:
-    """Get a specified node's stats by week.
-
-    Returns Wazuh statistical information in node {node_id} per week. Each number in the averages field represents the
-    average of alerts per hour for that specific day.
-
-    Parameters
-    ----------
-    node_id : str
-        Cluster node name.
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-
-    Returns
-    -------
-    ConnexionResponse
-        API response.
-    """
-    f_kwargs = {'node_id': node_id}
-
-    nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=stats.weekly,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-@deprecate_endpoint()
-async def get_stats_analysisd_node(node_id: str, pretty: bool = False,
-                                   wait_for_complete: bool = False) -> ConnexionResponse:
-    """Get a specified node's analysisd statistics.
-
-    Notes
-    -----
-    To be deprecated in v5.0.
-
-    Parameters
-    ----------
-    node_id : str
-        Cluster node name.
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool, optional
-        Whether to disable response timeout or not. Default `False`
-
-    Returns
-    -------
-    ConnexionResponse
-    """
-    f_kwargs = {'node_id': node_id,
-                'filename': common.ANALYSISD_STATS}
-
-    nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=stats.deprecated_get_daemons_stats,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-@deprecate_endpoint()
-async def get_stats_remoted_node(node_id: str, pretty: bool = False,
-                                 wait_for_complete: bool = False) -> ConnexionResponse:
-    """Get a specified node's remoted statistics.
-
-    Notes
-    -----
-    To be deprecated in v5.0.
-
-    Parameters
-    ----------
-    node_id : str
-        Cluster node name.
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool, optional
-        Whether to disable response timeout or not. Default `False`
-
-    Returns
-    -------
-    ConnexionResponse
-    """
-    f_kwargs = {'node_id': node_id,
-                'filename': common.REMOTED_STATS}
-
-    nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=stats.deprecated_get_daemons_stats,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
+                          nodes=nodes)
     data = raise_if_exc(await dapi.distribute_function())
 
     return json_response(data, pretty=pretty)
@@ -761,6 +567,99 @@ async def get_api_config(pretty: bool = False, wait_for_complete: bool = False,
     return json_response(data, pretty=pretty)
 
 
+def _use_operation_messages(result: AffectedItemsWazuhResult, result_kwargs: dict):
+    """Give the merged answer of the workers the messages of the operation it reports.
+
+    When no worker is selected (a single node, or only the master), the distributed request answers with the
+    node listing it was resolved against, whose messages are about returning node information.
+
+    Parameters
+    ----------
+    result : AffectedItemsWazuhResult
+        Merged answer of the workers.
+    result_kwargs : dict
+        Default result arguments of the operation, with its `all_msg`, `some_msg` and `none_msg`.
+    """
+    if isinstance(result, AffectedItemsWazuhResult):
+        result.all_msg = result_kwargs['all_msg']
+        result.some_msg = result_kwargs['some_msg']
+        result.none_msg = result_kwargs['none_msg']
+
+
+async def _restart_or_reload(f: callable, result_kwargs: dict, nodes_list, pretty: bool) -> ConnexionResponse:
+    """Send a restart or reload request to all nodes in the cluster or a list of them.
+
+    The workers are reached through the distributed API first and the master runs the operation last, locally, so
+    that a master restart does not cut the request to the workers.
+
+    Parameters
+    ----------
+    f : callable
+        Framework function of the operation, `manager.restart` or `manager.reload`.
+    result_kwargs : dict
+        Default result arguments of the operation.
+    nodes_list : list or str
+        List of node IDs, or '*' for every node.
+    pretty : bool
+        Show results in human-readable format.
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    nodes = raise_if_exc(await get_system_nodes())
+    # Remove the master from the list to reach all workers without issuing the command locally yet.
+    # The master node is always the first item in the list.
+    master_node = nodes.pop(0)
+
+    broadcasting = nodes_list == '*'
+    if broadcasting:
+        includes_master = True
+        worker_list = '*'
+    else:
+        requested = [nodes_list] if isinstance(nodes_list, str) else nodes_list
+        includes_master = master_node in requested
+        # The distributed request only knows the workers: a master left in its node list is reported
+        # as a node that does not exist (1730) while the local request below restarts it.
+        worker_list = list(dict.fromkeys(node for node in requested if node != master_node))
+
+    def local_master_dapi():
+        return DistributedAPI(
+            f=f,
+            request_type='local_master',
+            logger=logger,
+            rbac_permissions=request.context['token_info']['rbac_policies'],
+        )
+
+    if not worker_list:
+        result = raise_if_exc(await local_master_dapi().distribute_function())
+        return json_response(result, pretty=pretty, status_code=202)
+
+    dapi = DistributedAPI(f=f,
+                          f_kwargs=remove_nones_to_dict({'node_list': worker_list}),
+                          request_type='distributed_master',
+                          is_async=False,
+                          logger=logger,
+                          broadcasting=broadcasting,
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          wait_for_complete=True,
+                          nodes=nodes
+                          )
+    result = raise_if_exc(await dapi.distribute_function())
+    _use_operation_messages(result, result_kwargs)
+
+    if includes_master:
+        master_result = raise_if_exc(await local_master_dapi().distribute_function())
+        if master_result.total_affected_items > 0:
+            result.affected_items.insert(0, master_node)
+            result.total_affected_items += 1
+        if master_result.total_failed_items > 0:
+            result.add_failed_items_from(master_result)
+
+    return json_response(result, pretty=pretty, status_code=202)
+
+
 async def put_restart(pretty: bool = False, nodes_list: str = '*') -> ConnexionResponse:
     """Restarts all nodes in the cluster or a list of them.
 
@@ -776,61 +675,16 @@ async def put_restart(pretty: bool = False, nodes_list: str = '*') -> ConnexionR
     ConnexionResponse
         API response.
     """
-    f_kwargs = {'node_list': nodes_list}
-
-    nodes = raise_if_exc(await get_system_nodes())
-    # Remove the master from the list to restart all workers without issuing the command locally yet.
-    # The master node is always the first item in the list.
-    master_node = nodes.pop(0)
-
-    if nodes_list == [master_node]:
-        dapi = DistributedAPI(
-            f=manager.restart,
-            request_type='local_master',
-            logger=logger,
-            rbac_permissions=request.context['token_info']['rbac_policies'],
-        )
-        result = raise_if_exc(await dapi.distribute_function())
-        
-        return json_response(result, pretty=pretty, status_code=202)
-
-    dapi = DistributedAPI(f=manager.restart,
-                        f_kwargs=remove_nones_to_dict(f_kwargs),
-                        request_type='distributed_master',
-                        is_async=False,
-                        logger=logger,
-                        broadcasting=nodes_list == '*',
-                        rbac_permissions=request.context['token_info']['rbac_policies'],
-                        wait_for_complete=True,
-                        nodes=nodes
-                        )
-    result = raise_if_exc(await dapi.distribute_function())
-
-    if nodes_list == '*' or master_node in nodes_list:
-        dapi_master = DistributedAPI(
-            f=manager.restart,
-            request_type='local_master',
-            logger=logger,
-            rbac_permissions=request.context['token_info']['rbac_policies'],
-        )
-        master_result = raise_if_exc(await dapi_master.distribute_function())
-        if master_result.total_affected_items > 0:
-            result.affected_items.insert(0, master_node)
-            result.total_affected_items += 1
-
-    return json_response(result, pretty=pretty, status_code=202)
+    return await _restart_or_reload(manager.restart, manager._restart_default_result_kwargs, nodes_list, pretty)
 
 
-async def put_reload_analysisd(pretty: bool = False, wait_for_complete: bool = False,
-                               nodes_list: str = '*') -> ConnexionResponse:
-    """Reload the analysisd process on all nodes in the cluster, or a list of them.
+async def put_reload(pretty: bool = False, nodes_list: str = '*') -> ConnexionResponse:
+    """Reloads configuration in all nodes in the cluster or a list of them.
 
     Parameters
     ----------
     pretty : bool
         Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
     nodes_list : str
         List of node IDs.
 
@@ -839,22 +693,7 @@ async def put_reload_analysisd(pretty: bool = False, wait_for_complete: bool = F
     ConnexionResponse
         API response.
     """
-    f_kwargs = {'node_list': nodes_list}
-
-    nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=analysis.reload_ruleset,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=True,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          broadcasting=nodes_list == '*',
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
+    return await _restart_or_reload(manager.reload, manager._reload_default_result_kwargs, nodes_list, pretty)
 
 
 async def get_conf_validation(pretty: bool = False, wait_for_complete: bool = False,
@@ -921,7 +760,7 @@ async def get_node_config(node_id: str, component: str, wait_for_complete: bool 
                 }
 
     nodes = raise_if_exc(await get_system_nodes())
-    raise_if_exc(check_component_configuration_pair(f_kwargs['component'], f_kwargs['config']))
+    raise_if_exc(check_component_configuration_pair(f_kwargs['component'], f_kwargs['config'], True))
 
     dapi = DistributedAPI(f=manager.get_config,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
@@ -930,6 +769,7 @@ async def get_node_config(node_id: str, component: str, wait_for_complete: bool 
                           wait_for_complete=wait_for_complete,
                           logger=logger,
                           rbac_permissions=request.context['token_info']['rbac_policies'],
+                          current_user=request.context['token_info'].get('sub', ''),
                           nodes=nodes
                           )
     data = raise_if_exc(await dapi.distribute_function())
@@ -939,14 +779,15 @@ async def get_node_config(node_id: str, component: str, wait_for_complete: bool 
 
 async def update_configuration(node_id: str, body: bytes, pretty: bool = False,
                                wait_for_complete: bool = False) -> ConnexionResponse:
-    """Update Wazuh configuration (ossec.conf) in node node_id.
+    """Update the manager configuration (etc/wazuh-manager.conf) in node node_id.
 
     Parameters
     ----------
     node_id : str
         Node ID.
     body : bytes
-        New content for the Wazuh configuration (ossec.conf).
+        New content for the manager configuration (etc/wazuh-manager.conf), as `application/xml` or
+        `application/octet-stream`.
     pretty : bool
         Show results in human-readable format.
     wait_for_complete : bool
@@ -958,14 +799,14 @@ async def update_configuration(node_id: str, body: bytes, pretty: bool = False,
         API response.
     """
     # Parse body to utf-8
-    Body.validate_content_type(request, expected_content_type='application/octet-stream')
+    Body.validate_content_type(request, expected_content_type=CONFIGURATION_CONTENT_TYPES)
     parsed_body = Body.decode_body(body, unicode_error=1911, attribute_error=1912)
 
     f_kwargs = {'node_id': node_id,
                 'new_conf': parsed_body}
 
     nodes = raise_if_exc(await get_system_nodes())
-    dapi = DistributedAPI(f=manager.update_ossec_conf,
+    dapi = DistributedAPI(f=manager.update_manager_conf,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
                           is_async=False,

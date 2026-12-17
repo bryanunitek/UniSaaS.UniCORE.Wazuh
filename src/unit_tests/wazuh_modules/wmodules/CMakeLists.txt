@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it
 # and/or modify it under the terms of the GNU General Public
@@ -6,9 +6,9 @@
 # Foundation.
 
 # Generate wmodules library
-file(GLOB wmodules_files
-    ${SRC_FOLDER}/wazuh_modules/*.o)
-list(REMOVE_ITEM wmodules_files ${SRC_FOLDER}/wazuh_modules/main.o)
+file(GLOB_RECURSE wmodules_files
+    ${SRC_FOLDER}/build/wazuh_modules/CMakeFiles/wazuh_modulesd_lib.dir/src/*.c.o)
+list(REMOVE_ITEM wmodules_files ${SRC_FOLDER}/build/wazuh_modules/CMakeFiles/wazuh_modulesd_lib.dir/src/main.c.o)
 
 add_library(WMODULES_O STATIC ${wmodules_files})
 
@@ -32,14 +32,47 @@ include(${SRC_FOLDER}/unit_tests/wrappers/wazuh/shared/shared.cmake)
 
 # Generate wmodules tests
 list(APPEND wmodules_names "test_wmodules")
-list(APPEND wmodules_flags "-Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
+list(APPEND wmodules_flags "-Wl,--wrap,w_query_agentd -Wl,--wrap,_merror -Wl,--wrap,_mdebug1 \
+                            -Wl,--wrap,OS_ConnectUnixDomain")
+
+list(APPEND wmodules_names "test_wm_sendmsg")
+list(APPEND wmodules_flags "-Wl,--wrap,SendMSGPredicated -Wl,--wrap,MQReconnectPredicated -Wl,--wrap,os_wait_predicate -Wl,--wrap,os_iswait \
+                            -Wl,--wrap,_mtinfo -Wl,--wrap,_mtdebug1 -Wl,--wrap,_mdebug1")
+
+list(APPEND wmodules_names "test_wmcom")
+list(APPEND wmodules_flags "-Wl,--wrap,getModulesConfig -Wl,--wrap,getModulesInternalOptions \
+                            -Wl,--wrap,w_query_agentd -Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
+
+# The signal handler, the shutdown wait, the shutdown sequence and wm_setup() live in main.c, which
+# WMODULES_O leaves out: the tests include it.
+if(${TARGET} STREQUAL "agent")
+    list(APPEND wmodules_names "test_wm_main")
+    list(APPEND wmodules_flags "-Wl,--wrap,nanosleep -Wl,--wrap,exit -Wl,--wrap,wm_config -Wl,--wrap,wm_check \
+                                -Wl,--wrap,w_read_agent_batch -Wl,--wrap,getDefine_Int_default \
+                                -Wl,--wrap,Privsep_GetGroup -Wl,--wrap,Privsep_SetGroup -Wl,--wrap,CreatePID \
+                                -Wl,--wrap,wm_children_pool_init -Wl,--wrap,_merror -Wl,--wrap,_mdebug1 \
+                                -Wl,--wrap,_mdebug2")
+
+    # A real SIGTERM on a thread that holds the child process list lock, with the real exit() and
+    # sleep(), in its own binary.
+    list(APPEND wmodules_names "test_wm_main_signal")
+    list(APPEND wmodules_flags "-Wl,--wrap,OSList_AddData")
+endif()
+
+# The task manager's reader of the sections it borrows (`global`, `remote`): a refusal is reported to
+# wm_config(), which makes `-t` fail. Manager only.
+if(${TARGET} STREQUAL "manager")
+    list(APPEND wmodules_names "test_wm_task_manager_read_json")
+    list(APPEND wmodules_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,_mdebug1")
+endif()
 
 # The listener loop, in its own binary so that wrapping close and accept does not reach the
-# other wmodules tests.
+# other wmcom tests.
 list(APPEND wmodules_names "test_wmcom_main")
-list(APPEND wmodules_flags "-Wl,--wrap,close -Wl,--wrap,accept -Wl,--wrap,select -Wl,--wrap,FOREVER \
-                            -Wl,--wrap,OS_BindUnixDomainWithPerms -Wl,--wrap,OS_RecvSecureTCP \
-                            -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
+list(APPEND wmodules_flags "-Wl,--wrap,close -Wl,--wrap,accept -Wl,--wrap,wm_select_interruptible \
+                            -Wl,--wrap,OS_BindUnixDomainWithPerms -Wl,--wrap,OS_SetRecvTimeout \
+                            -Wl,--wrap,OS_SetSendTimeout -Wl,--wrap,OS_RecvSecureTCP -Wl,--wrap,OS_SendSecureTCP \
+                            -Wl,--wrap,w_query_agentd -Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,_mdebug1")
 
 # Compilig tests
 list(LENGTH wmodules_names count)
@@ -66,3 +99,11 @@ foreach(counter RANGE ${count})
     endif()
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
+
+# main.c has to be built as CLIENT, like the agent's WMODULES_O objects.
+if(TARGET test_wm_main)
+    target_compile_definitions(test_wm_main PRIVATE CLIENT)
+endif()
+if(TARGET test_wm_main_signal)
+    target_compile_definitions(test_wm_main_signal PRIVATE CLIENT)
+endif()

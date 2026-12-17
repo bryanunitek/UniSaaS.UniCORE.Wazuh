@@ -1,5 +1,5 @@
 """
-Copyright (C) 2015, Wazuh Inc.
+Copyright (C) Wazuh Inc.
 All right reserved.
 
 This program is free software; you can redistribute it
@@ -100,13 +100,13 @@ def processArgs():
     parser.add_argument("--scanbuild",
                         help="Run scan-build on the code. Example: \
                               python3 build.py --scanbuild <agent|\
-                              server|winagent>",
+                              manager|winagent>",
                         choices=utils.targetList(),
                         metavar="")
     parser.add_argument("--target",
                         help="Compile with a determinate target. Example: \
                               python3 build.py -r data_provider --target <agent|\
-                              server|winagent>",
+                              manager|winagent>",
                         choices=utils.targetList(),
                         metavar="")
     parser.add_argument("--deleteLogs",
@@ -138,7 +138,8 @@ def processArgs():
     elif args.tests:
         run_check.runTests(moduleName=args.tests)
     elif args.coverage:
-        run_check.runCoverage(moduleName=args.coverage)
+        target = args.target if args.target else "agent"
+        run_check.runCoverage(moduleName=args.coverage, target=target)
     elif args.valgrind:
         run_check.runValgrind(moduleName=args.valgrind)
     elif args.cppcheck:

@@ -1,9 +1,10 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import copy
 import gzip
+import io
 import os
 import sqlite3
 import sys
@@ -11,7 +12,7 @@ import time
 import zipfile
 import re
 import csv
-from datetime import datetime
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch, mock_open
 
 import botocore
@@ -28,6 +29,12 @@ sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 
 import aws_bucket
 from cloudtrail import AWSCloudTrailBucket
 from config import AWSConfigBucket
+from guardduty import AWSGuardDutyBucket
+from load_balancers import AWSALBBucket
+from server_access import AWSServerAccess
+from umbrella import CiscoUmbrella
+from vpcflow import AWSVPCFlowBucket
+from waf import AWSWAFBucket
 
 TEST_CLOUDTRAIL_SCHEMA = "schema_cloudtrail_test.sql"
 TEST_CUSTOM_SCHEMA = "schema_custom_test.sql"
@@ -208,7 +215,7 @@ def test_aws_bucket_rewind_marker_to_day_folder(marker_suffix, expected_called, 
         assert args[0] == utils.TEST_REGION
         assert args[1] == utils.TEST_ACCOUNT_ID
         assert isinstance(args[2], datetime)
-        assert args[2].strftime(aws_bucket.PATH_DATE_FORMAT) == "2026/01/29"
+        assert args[2].strftime('%Y/%m/%d') == "2026/01/29"
     else:
         assert result == marker
         mock_marker_custom_date.assert_not_called()
@@ -240,8 +247,8 @@ def test_aws_bucket_db_maintenance(custom_database, expected_db_count):
     assert utils.database_execute_query(bucket.db_connector, utils.SQL_COUNT_ROWS.format(
         table_name=bucket.db_table_name)) == CLOUDTRAIL_SCHEMA_COUNT
 
-    with patch('aws_bucket.AWSBucket.db_count_region', return_value=CLOUDTRAIL_SCHEMA_COUNT), \
-            patch('aws_bucket.LATE_ARRIVAL_LOG_TABLES', set()):
+    bucket.rewinds_marker = False
+    with patch('aws_bucket.AWSBucket.db_count_region', return_value=CLOUDTRAIL_SCHEMA_COUNT):
         bucket.db_maintenance(aws_account_id=utils.TEST_ACCOUNT_ID, aws_region=utils.TEST_REGION)
 
     assert utils.database_execute_query(bucket.db_connector, utils.SQL_COUNT_ROWS.format(
@@ -555,9 +562,12 @@ def test_aws_bucket_build_s3_filter_args(mock_get_script_arguments, mock_get_ful
             else bucket.marker_custom_date(aws_region, aws_account_id, bucket.default_date)
 
     if (not bucket.reparse
-            and bucket.db_table_name in aws_bucket.LATE_ARRIVAL_LOG_TABLES
+            and bucket.rewinds_marker
             and aws_region != 'region_for_empty_db'):
-        filter_marker = bucket.rewind_marker_to_day_folder(filter_marker, aws_account_id, aws_region)
+        if config_type != 'config':
+            filter_marker = utils.apply_expected_startafter(bucket, filter_marker, aws_account_id, aws_region)
+        else:
+            filter_marker = bucket.rewind_marker_to_day_folder(filter_marker, aws_account_id, aws_region)
 
     mock_get_script_arguments.return_value.type = config_type
 
@@ -565,7 +575,7 @@ def test_aws_bucket_build_s3_filter_args(mock_get_script_arguments, mock_get_ful
         if config_type == 'config':
             filter_marker = re.match(r'(.*?/\d{4}/)', filter_marker).group(1)
             expected_filter_args['StartAfter'] = filter_marker
-            
+
             assert expected_filter_args == bucket.build_s3_filter_args(aws_account_id, aws_region, iterating,
                                                                 custom_delimiter)
         else:
@@ -629,6 +639,8 @@ def test_aws_bucket_get_log_file(mock_load_from_file, expected_result):
     (zipfile.LargeZipFile, f'Failed to decompress file {utils.TEST_LOG_KEY}: LargeZipFile()',
      utils.DECOMPRESS_FILE_ERROR_CODE),
     (IOError, f'Failed to decompress file {utils.TEST_LOG_KEY}: OSError()', utils.DECOMPRESS_FILE_ERROR_CODE),
+    (wazuh_integration.ObjectTooLargeError, f'Failed to decompress file {utils.TEST_LOG_KEY}: ObjectTooLargeError()',
+     utils.DECOMPRESS_FILE_ERROR_CODE),
     (ValueError, f'Failed to parse file {utils.TEST_LOG_KEY}: ValueError()', utils.PARSE_FILE_ERROR_CODE),
     (csv.Error, f'Failed to parse file {utils.TEST_LOG_KEY}: Error()', utils.PARSE_FILE_ERROR_CODE),
     (Exception, f'Unknown error reading/parsing file {utils.TEST_LOG_KEY}: Exception()', utils.UNKNOWN_ERROR_CODE)
@@ -674,6 +686,33 @@ def test_aws_bucket_get_log_file_handles_exceptions_when_information_cannot_be_l
         with pytest.raises(SystemExit) as e:
             bucket.get_log_file(utils.TEST_ACCOUNT_ID, utils.TEST_LOG_KEY)
         assert e.value.code == exit_code
+
+
+@pytest.mark.parametrize('skip_on_error', [True, False])
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_aws_custom_bucket_get_log_file_handles_a_decompressed_content_larger_than_the_limit(mock_wazuh_aws_database,
+                                                                                         mock_sts,
+                                                                                         skip_on_error: bool):
+    """Test 'get_log_file' handles a small object whose decompressed content is larger than MAX_OBJECT_SIZE as a
+    corrupt file: it skips it sending an error event, or exits with the decompression error code."""
+    instance = utils.get_mocked_bucket(class_=aws_bucket.AWSCustomBucket)
+    instance.skip_on_error = skip_on_error
+    instance.client = MagicMock()
+    event = b'{"source":"aws.custom","detail":{"field":"value"}}'
+    instance.client.get_object.return_value = {'Body': io.BytesIO(gzip.compress(event * 1000))}
+
+    with patch('wazuh_integration.MAX_OBJECT_SIZE', 1024), patch('aws_bucket.AWSBucket.send_msg') as mock_send_msg:
+        if skip_on_error:
+            assert instance.get_log_file(utils.TEST_ACCOUNT_ID, utils.TEST_LOG_KEY) is None
+            mock_send_msg.assert_called_once()
+            assert f'Failed to decompress file {utils.TEST_LOG_KEY}: ObjectTooLargeError(' in \
+                   str(mock_send_msg.call_args)
+        else:
+            with pytest.raises(SystemExit) as e:
+                instance.get_log_file(utils.TEST_ACCOUNT_ID, utils.TEST_LOG_KEY)
+            assert e.value.code == utils.DECOMPRESS_FILE_ERROR_CODE
+            mock_send_msg.assert_not_called()
 
 
 @patch('aws_bucket.AWSBucket.iter_regions_and_accounts')
@@ -835,13 +874,19 @@ def test_aws_bucket_iter_files_in_bucket(mock_build_filter, mock_debug,
                         mock_debug.assert_any_call(f"++ Skipping file with another prefix: {bucket_file['Key']}", 3)
                         continue
 
+                if not bucket.is_valid_marker(bucket_file['Key'], aws_account_id, aws_region,
+                                              bucket_file['LastModified']):
+                    mock_debug.assert_any_call(f"+++ WARNING: Skipping file without a valid date after the prefix or "
+                                               f"dated after it was written: {bucket_file['Key']}", 1)
+                    continue
+
                 mock_already_processed.assert_called_with(bucket_file['Key'], aws_account_id, aws_region)
                 if bucket.reparse:
                     mock_debug.assert_any_call(
                         f"++ File previously processed, but reparse flag set: {bucket_file['Key']}",
                         1)
                 else:
-                    mock_debug.assert_any_call(f"++ Skipping previously processed file: {bucket_file['Key']}", 1)
+                    mock_debug.assert_any_call(f"++ Skipping previously processed file: {bucket_file['Key']}", 2)
                     continue
 
                 mock_debug.assert_any_call(f"++ Found new log: {bucket_file['Key']}", 2)
@@ -1395,3 +1440,583 @@ def test_aws_custom_bucket_db_maintenance_handles_exceptions(mock_wazuh_aws_data
     instance.db_maintenance(aws_account_id=utils.TEST_ACCOUNT_ID)
 
     mock_print.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# rewind_marker_to_day_folder — ValueError branch (unparseable date)
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_aws_bucket_rewind_marker_returns_marker_when_date_unparseable(mock_wazuh_aws_database, mock_sts):
+    """rewind_marker_to_day_folder returns the original marker when the date string cannot be parsed."""
+    instance = utils.get_mocked_bucket(class_=AWSCloudTrailBucket)
+    # Craft a marker whose date_regex match returns a string that strptime cannot parse
+    bad_marker = 'AWSLogs/123456/CloudTrail/us-east-1/9999/99/99/file.json.gz'
+    with patch.object(instance, 'marker_custom_date') as mock_custom:
+        result = instance.rewind_marker_to_day_folder(bad_marker, utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
+    assert result == bad_marker
+    mock_custom.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# iter_regions_and_accounts — no regions found for an account (continue branch)
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_iter_regions_and_accounts_skips_account_when_no_regions_found(mock_wazuh_aws_database, mock_sts):
+    """iter_regions_and_accounts skips an account when find_regions returns an empty list."""
+    instance = utils.get_mocked_bucket(class_=AWSCloudTrailBucket)
+    instance.find_account_ids = MagicMock(return_value=[utils.TEST_ACCOUNT_ID])
+    instance.find_regions = MagicMock(return_value=[])
+    instance.iter_files_in_bucket = MagicMock()
+    instance.db_maintenance = MagicMock()
+
+    instance.iter_regions_and_accounts(account_id=None, regions=None)
+
+    instance.iter_files_in_bucket.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _print_no_logs_to_process_message — bucket-only branch
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_print_no_logs_uses_bucket_when_account_or_region_is_none(mock_wazuh_aws_database, mock_sts):
+    """_print_no_logs_to_process_message uses bucket name when account_id or region is None."""
+    instance = utils.get_mocked_bucket(class_=AWSCloudTrailBucket)
+    instance.empty_bucket_message_template = "+++ No logs to process in bucket: {bucket}"
+    with patch('aws_tools.debug') as mock_debug:
+        instance._print_no_logs_to_process_message('my-bucket', None, None)
+    mock_debug.assert_called_once_with('+++ No logs to process in bucket: my-bucket', 1)
+
+
+# ---------------------------------------------------------------------------
+# _filter_bucket_files — folder key (Key ends with '/') is skipped
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_filter_bucket_files_skips_folder_keys(mock_wazuh_aws_database, mock_sts):
+    """_filter_bucket_files skips entries whose Key ends with '/' (folders)."""
+    instance = utils.get_mocked_bucket(class_=AWSCloudTrailBucket)
+    files = [
+        {'Key': 'AWSLogs/folder/'},
+        {'Key': 'AWSLogs/file.json.gz'},
+    ]
+    result = list(instance._filter_bucket_files(files))
+    assert len(result) == 1
+    assert result[0]['Key'] == 'AWSLogs/file.json.gz'
+
+
+# ---------------------------------------------------------------------------
+# iter_files_in_bucket — aws_account_id defaulting to self.aws_account_id
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_iter_files_in_bucket_uses_instance_account_id_when_none_given(mock_wazuh_aws_database, mock_sts):
+    """iter_files_in_bucket falls back to self.aws_account_id when aws_account_id is not provided."""
+    instance = utils.get_mocked_bucket(class_=AWSCloudTrailBucket)
+    instance.aws_account_id = utils.TEST_ACCOUNT_ID
+    instance.reparse = False
+    instance.check_prefix = False
+    instance.delete_file = False
+    # Return no Contents so the function returns immediately after the message
+    instance.client = MagicMock()
+    instance.client.list_objects_v2.return_value = {}
+    instance.build_s3_filter_args = MagicMock(return_value={})
+    instance._print_no_logs_to_process_message = MagicMock()
+
+    instance.iter_files_in_bucket()  # no aws_account_id passed
+
+    # build_s3_filter_args should have been called with the instance's account id
+    call_args = instance.build_s3_filter_args.call_args
+    assert call_args.args[0] == utils.TEST_ACCOUNT_ID
+
+
+# ---------------------------------------------------------------------------
+# iter_files_in_bucket — generic Exception with .message attribute
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_iter_files_in_bucket_logs_err_message_attribute_on_unexpected_error(mock_wazuh_aws_database, mock_sts):
+    """iter_files_in_bucket uses err.message when the exception has that attribute."""
+    instance = utils.get_mocked_bucket(class_=AWSCloudTrailBucket)
+    instance.reparse = False
+    instance.check_prefix = False
+
+    class ErrorWithMessage(Exception):
+        message = "custom message attr"
+
+    instance.client = MagicMock()
+    instance.client.list_objects_v2.side_effect = ErrorWithMessage("boom")
+    instance.build_s3_filter_args = MagicMock(return_value={})
+
+    with patch('aws_tools.debug') as mock_debug, pytest.raises(SystemExit) as exc_info:
+        instance.iter_files_in_bucket(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
+
+    assert exc_info.value.code == 7
+    mock_debug.assert_any_call('+++ Unexpected error: custom message attr', 2)
+
+
+# ---------------------------------------------------------------------------
+# AWSCustomBucket.reformat_msg — macie Events KeyError is silenced
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_custom_bucket_reformat_msg_silences_keyerror_in_events(mock_wazuh_aws_database, mock_sts):
+    """reformat_msg does not raise when 'Events' key is missing from the macie summary."""
+    instance = utils.get_mocked_bucket(class_=aws_bucket.AWSCustomBucket)
+    event = {
+        'aws': {
+            'source': 'macie',
+            'summary': {}   # no 'Events' key → KeyError should be silently swallowed
+        }
+    }
+    # Should not raise
+    result = instance.reformat_msg(event)
+    assert result['aws']['source'] == 'macie'
+
+
+# ---------------------------------------------------------------------------
+# AWSCustomBucket.load_information_from_file — macie_location_pattern ValueError branch
+# ---------------------------------------------------------------------------
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_custom_bucket_load_information_handles_macie_location_pattern(mock_wazuh_aws_database, mock_sts):
+    """load_information_from_file fixes malformed lat/lon values matching macie_location_pattern."""
+    instance = utils.get_mocked_bucket(class_=aws_bucket.AWSCustomBucket)
+    # Craft JSON with zero-padded floats that json.JSONDecoder cannot parse directly
+    # but the macie_location_pattern can fix. File must start with '{'.
+    raw = '{"lat":00.123456,"lon":-00.654321}'
+    import io
+    mock_file = io.StringIO(raw)
+
+    with patch.object(instance, 'decompress_file') as mock_decompress:
+        mock_decompress.return_value.__enter__ = lambda s: mock_file
+        mock_decompress.return_value.__exit__ = MagicMock(return_value=False)
+        result = instance.load_information_from_file('fake_key')
+
+    # The function should return a list (even if empty due to no 'detail' key)
+    assert isinstance(result, list)
+
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_custom_bucket_load_information_reraises_value_error_when_pattern_not_found(mock_wazuh_aws_database, mock_sts):
+    """load_information_from_file re-raises ValueError when macie_location_pattern does not match."""
+    instance = utils.get_mocked_bucket(class_=aws_bucket.AWSCustomBucket)
+    # Invalid JSON that does NOT contain zero-padded lat/lon → pattern won't match → raise err
+    raw = '{invalid_json_no_macie_pattern}'
+    import io
+    mock_file = io.StringIO(raw)
+
+    with patch.object(instance, 'decompress_file') as mock_decompress:
+        mock_decompress.return_value.__enter__ = lambda s: mock_file
+        mock_decompress.return_value.__exit__ = MagicMock(return_value=False)
+        with pytest.raises(ValueError):
+            instance.load_information_from_file('fake_key')
+
+
+class FakeS3Bucket:
+    """Objects of a bucket, listed as S3 does: in UTF-8 binary order of their key and after 'StartAfter'."""
+
+    def __init__(self):
+        self.objects = {}
+
+    def put(self, key: str, day: date):
+        self.objects[key] = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+
+    def list_objects_v2(self, Prefix='', StartAfter='', MaxKeys=1000, ContinuationToken=None, **kwargs):
+        keys = sorted(key for key in self.objects if key.startswith(Prefix) and key > (ContinuationToken or StartAfter))
+        response = {'IsTruncated': len(keys) > MaxKeys}
+        if keys:
+            response['Contents'] = [{'Key': key, 'LastModified': self.objects[key]} for key in keys[:MaxKeys]]
+        if response['IsTruncated']:
+            response['NextContinuationToken'] = keys[MaxKeys - 1]
+        return response
+
+
+A, R, FLOW_LOG_ID = utils.TEST_ACCOUNT_ID, utils.TEST_REGION, 'fl-1234'
+# Bucket type, its parameters and the key of a log file of a day, as the AWS service or Firehose writes them
+BUCKET_LAYOUTS = [
+    pytest.param(AWSCloudTrailBucket, {}, lambda d, n: f'AWSLogs/{A}/CloudTrail/{R}/{d:%Y/%m/%d}/'
+                 f'{A}_CloudTrail_{R}_{d:%Y%m%d}T0000Z_{n}.json.gz', id='cloudtrail'),
+    pytest.param(AWSConfigBucket, {}, lambda d, n: f'AWSLogs/{A}/Config/{R}/{d.year}/{d.month}/{d.day}/ConfigHistory/'
+                 f'{A}_Config_{R}_ConfigHistory_AWS::EC2::Instance_{d:%Y%m%d}T0000Z_{d:%Y%m%d}T0000Z_{n}.json.gz',
+                 id='config'),
+    pytest.param(AWSVPCFlowBucket, {}, lambda d, n: f'AWSLogs/{A}/vpcflowlogs/{R}/{d:%Y/%m/%d}/'
+                 f'{A}_vpcflowlogs_{R}_{FLOW_LOG_ID}_{d:%Y%m%d}T0000Z_{n}.log.gz', id='vpcflow'),
+    pytest.param(AWSALBBucket, {}, lambda d, n: f'AWSLogs/{A}/elasticloadbalancing/{R}/{d:%Y/%m/%d}/'
+                 f'{A}_elasticloadbalancing_{R}_app.lb_{d:%Y%m%d}T0000Z_10.0.0.1_{n}.log.gz', id='alb'),
+    pytest.param(AWSGuardDutyBucket, {'native': True},
+                 lambda d, n: f'AWSLogs/{A}/GuardDuty/{R}/{d:%Y/%m/%d}/{n}.jsonl.gz', id='guardduty'),
+    # The module does not set the table of the custom type, which is then 'custom'
+    pytest.param(aws_bucket.AWSCustomBucket, {'prefix': 'custom/', 'db_table_name': None},
+                 lambda d, n: f'custom/{d:%Y/%m/%d}/00/firehose-1-{d:%Y-%m-%d}-00-00-00-{n}', id='custom'),
+    pytest.param(AWSWAFBucket, {'prefix': 'waf/'},
+                 lambda d, n: f'waf/{d:%Y/%m/%d}/00/firehose-1-{d:%Y-%m-%d}-00-00-00-{n}', id='waf'),
+    pytest.param(CiscoUmbrella, {'prefix': 'dnslogs/'},
+                 lambda d, n: f'dnslogs/{d:%Y-%m-%d}/{d:%Y-%m-%d}-00-00-{n}.csv.gz', id='cisco_umbrella'),
+    pytest.param(AWSServerAccess, {'prefix': 'access/'},
+                 lambda d, n: f'access/{d:%Y-%m-%d}-00-00-00-{n}', id='server_access'),
+]
+
+
+def get_layout_bucket(class_, parameters: dict, database, only_logs_after: date):
+    """Return a bucket of the given type with an empty database and the fake S3 bucket as client."""
+    parameters = dict(parameters)
+    native = parameters.pop('native', None)
+    with patch('wazuh_integration.WazuhIntegration.get_sts_client'), \
+            patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=native):
+        bucket = utils.get_mocked_bucket(class_=class_, only_logs_after=f'{only_logs_after:%Y%m%d}', **parameters)
+    bucket.aws_account_id = A
+    bucket.db_connector = database
+    bucket.db_cursor = database.cursor()
+    bucket.db_cursor.execute(bucket.sql_create_table.format(table_name=bucket.db_table_name))
+    bucket.client = FakeS3Bucket()
+    return bucket
+
+
+def get_layout_iter_kwargs(bucket) -> dict:
+    return {'flow_log_id': FLOW_LOG_ID} if isinstance(bucket, AWSVPCFlowBucket) else {}
+
+
+def fetch_layout_bucket(bucket, regions=(R,)) -> list:
+    """Run a fetch of the bucket as the module does and return the keys of the files it processed."""
+    processed = []
+    with patch('aws_tools.get_script_arguments') as mock_arguments, \
+            patch.object(bucket, 'get_log_file', side_effect=lambda account, key: processed.append(key) or []), \
+            patch.object(bucket, 'iter_events'), \
+            patch('vpcflow.AWSVPCFlowBucket.get_flow_logs_ids', return_value=[FLOW_LOG_ID]):
+        mock_arguments.return_value.type = bucket.db_table_name
+        bucket.iter_regions_and_accounts([A], list(regions))
+    return processed
+
+
+# Days of the logs of the tests of planted keys. A key of September with a single digit month sorts after them
+PLANTED_DAY_1, PLANTED_DAY_2 = date(2025, 10, 26), date(2025, 10, 27)
+PLANTED_KINDS = ['future', 'invalid', 'single_digit', 'other_separator', 'no_date']
+
+
+def get_planted_key(bucket, key_of_day, kind: str) -> str:
+    """Return a key a writer of the bucket could choose to sort after the logs."""
+    planted = key_of_day(date(9999, 12, 31), 'zzzz')
+    if kind == 'future':
+        return planted
+    full_prefix = bucket.get_full_prefix(A, R)
+    rest = planted[len(full_prefix):]
+    match = bucket.key_date_regex.match(rest)
+    separator = rest[4]
+    if kind == 'invalid':
+        return f'{full_prefix}2026{separator}99{separator}99{rest[match.end():]}'
+    if kind == 'single_digit':
+        return f'{full_prefix}{PLANTED_DAY_1.year}{separator}9{separator}9{rest[match.end():]}'
+    if kind == 'other_separator':
+        other = '/' if separator == '-' else '-'
+        return f'{full_prefix}{PLANTED_DAY_1.strftime(f"%Y{other}%m{other}%d")}{rest[match.end():]}'
+    # Without date, but with the name of a log so it can be marked as processed
+    return f'{full_prefix}zzzz/{os.path.basename(planted)}'
+
+
+@pytest.mark.parametrize('kind', PLANTED_KINDS)
+@pytest.mark.parametrize('class_, parameters, key_of_day', BUCKET_LAYOUTS)
+def test_aws_bucket_planted_key_does_not_become_the_marker(custom_database, class_, parameters, key_of_day, kind):
+    """Test a key sorting after the logs written to the bucket, such as a far future day folder, is not processed, so
+    it does not become the marker and the logs written after it are still processed."""
+    if class_ is AWSConfigBucket and kind == 'single_digit':
+        pytest.skip('AWS Config writes the month and day with a single digit')
+    day_1, day_2 = PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, day_1 - timedelta(days=10))
+
+    bucket.client.put(key_of_day(day_1, 'a'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'a')]
+
+    planted = get_planted_key(bucket, key_of_day, kind)
+    bucket.client.put(planted, day_1)
+    bucket.client.put(key_of_day(day_1, 'b'), day_1)
+    bucket.client.put(key_of_day(day_2, 'a'), day_2)
+    with patch('aws_bucket.aws_tools.debug') as mock_debug:
+        assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'b'), key_of_day(day_2, 'a')]
+    # A key sorting before the logs, such as one with a dash in a bucket type of slashes, is not listed at all
+    assert call_skipped(mock_debug, planted) or is_skipped_before(bucket, kind) or planted < key_of_day(day_1, 'a')
+
+    bucket.client.put(key_of_day(day_2, 'b'), day_2)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_2, 'b')]
+
+
+def is_skipped_before(bucket, kind: str) -> bool:
+    """Whether a planted key is skipped before checking if it can be the marker: without a date of two digit month and
+    day, by the prefix check of the bucket types that have it, and without a valid date, by the date filter of AWS
+    Config with only_logs_after."""
+    return (kind in ('no_date', 'single_digit', 'other_separator') and bucket.check_prefix) or \
+        (kind != 'future' and isinstance(bucket, AWSConfigBucket))
+
+
+def call_skipped(mock_debug, key: str) -> bool:
+    return any(c.args == (f'+++ WARNING: Skipping file without a valid date after the prefix or dated after it was '
+                          f'written: {key}', 1) for c in mock_debug.call_args_list)
+
+
+@pytest.mark.parametrize('kind', PLANTED_KINDS)
+@pytest.mark.parametrize('class_, parameters, key_of_day', BUCKET_LAYOUTS)
+def test_aws_bucket_marker_skips_planted_key_processed_by_older_versions(custom_database, class_, parameters,
+                                                                         key_of_day, kind):
+    """Test the marker is the greatest key processed that is a valid one, so a key sorting after the logs that an
+    older version processed does not keep the next fetches from processing the logs written after it, and that key is
+    removed from the database."""
+    if class_ is AWSConfigBucket and kind == 'single_digit':
+        pytest.skip('AWS Config writes the month and day with a single digit')
+    day_1, day_2 = PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, day_1 - timedelta(days=10))
+    planted = get_planted_key(bucket, key_of_day, kind)
+    for key in (key_of_day(day_1, 'a'), planted):
+        bucket.mark_complete(A, R, {'Key': key, 'LastModified': bucket.default_date},
+                             **get_layout_iter_kwargs(bucket))
+    assert utils.database_execute_query(custom_database, utils.SQL_COUNT_ROWS.format(
+        table_name=bucket.db_table_name)) == 2
+
+    bucket.client.put(key_of_day(day_1, 'a'), day_1)
+    bucket.client.put(key_of_day(day_2, 'a'), day_2)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_2, 'a')]
+    # Only the keys sorting after the marker are removed, the others cannot be the marker and the retention deletes them
+    remaining = {row[0] for row in custom_database.execute(f'SELECT log_key FROM {bucket.db_table_name}')}
+    assert remaining == {key_of_day(day_1, 'a'), key_of_day(day_2, 'a')} | \
+        ({planted} if planted < key_of_day(day_1, 'a') else set())
+
+
+@pytest.mark.parametrize('class_, parameters, key_columns', [
+    (AWSCloudTrailBucket, {}, 'bucket_path=? AND aws_account_id=? AND aws_region=? AND log_key=?'),
+    (AWSVPCFlowBucket, {}, 'bucket_path=? AND aws_account_id=? AND aws_region=? AND flow_log_id=? AND log_key=?'),
+    (aws_bucket.AWSCustomBucket, {'prefix': 'custom/', 'db_table_name': None},
+     'bucket_path=? AND aws_account_id=? AND log_key=?'),
+])
+def test_aws_bucket_delete_processed_key_uses_the_primary_key(custom_database, class_, parameters, key_columns):
+    """Test the deletion of a processed key searches it with every column of the primary key of its table."""
+    bucket = get_layout_bucket(class_, parameters, custom_database, PLANTED_DAY_1)
+    plan = custom_database.execute(
+        f'EXPLAIN QUERY PLAN {bucket.sql_delete_processed_key.format(table_name=bucket.db_table_name)}', {
+            'bucket_path': 'b', 'aws_account_id': A, 'aws_region': R, 'flow_log_id': FLOW_LOG_ID, 'log_key': 'k'
+        }).fetchall()
+    assert f'({key_columns})' in plan[0][-1]
+
+
+def test_aws_bucket_get_last_key_processed_allows_the_clock_skew_of_the_manager(custom_database):
+    """Test a key dated the next day, written by S3 after 10:00 UTC and processed when the clock of the manager was
+    up to 15 minutes behind, is still the marker and is not removed."""
+    bucket = get_layout_bucket(aws_bucket.AWSCustomBucket, {'prefix': 'custom/', 'db_table_name': None},
+                               custom_database, PLANTED_DAY_1)
+    key = 'custom/2025/10/28/00/file'
+    custom_database.execute(bucket.sql_mark_complete.replace("DATETIME('now')", ':processed_date').format(
+        table_name=bucket.db_table_name), {'bucket_path': bucket.bucket_path, 'aws_account_id': A, 'log_key': key,
+                                           'processed_date': '2025-10-27 09:50:00', 'created_date': 20251028})
+
+    assert bucket.get_last_key_processed(A, R, 'custom/%') == key
+    assert bucket.get_written_date('2025-10-27 09:50:00') == datetime(2025, 10, 27, 10, 5)
+
+
+def test_aws_bucket_get_last_key_processed_keeps_keys_of_other_prefixes(custom_database):
+    """Test 'get_last_key_processed' only removes the keys of the full prefix that cannot be the marker, not the ones
+    of other prefixes that the pattern of the query matches."""
+    bucket = get_layout_bucket(aws_bucket.AWSCustomBucket, {'prefix': 'my_logs/'}, custom_database,
+                               PLANTED_DAY_1 - timedelta(days=10))
+    keys = ['my_logs/2025/10/26/a', 'myXlogs/zzzz/b', 'my_logs/zzzz/c']
+    for key in keys:
+        bucket.mark_complete(A, R, {'Key': key, 'LastModified': bucket.default_date})
+
+    assert bucket.get_last_key_processed(A, R, 'my_logs/%') == 'my_logs/2025/10/26/a'
+    remaining = {row[0] for row in custom_database.execute(f'SELECT log_key FROM {bucket.db_table_name}')}
+    assert remaining == {'my_logs/2025/10/26/a', 'myXlogs/zzzz/b'}
+
+
+@pytest.mark.parametrize('days_ahead', [0, 1])
+@pytest.mark.parametrize('class_, parameters, key_of_day', BUCKET_LAYOUTS)
+def test_aws_bucket_logs_sorting_before_a_valid_planted_key_are_processed(custom_database, class_, parameters,
+                                                                         key_of_day, days_ahead):
+    """Test a key dated the day it is written, or the next one in UTC+14, sorting after the logs of that day is
+    processed, and the logs of the day written after it, which sort before it, are processed by the next fetch, as
+    the marker goes back to the day before its date."""
+    day_1, day_2 = PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, day_1 - timedelta(days=10))
+    bucket.client.put(key_of_day(day_1, 'a'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'a')]
+
+    # Written at 12:00 UTC, so the next day is still valid in UTC+14
+    planted = key_of_day(day_2 + timedelta(days=days_ahead), 'zzzz')
+    bucket.client.put(planted, day_2)
+    bucket.client.put(key_of_day(day_2, 'a'), day_2)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_2, 'a'), planted]
+
+    bucket.client.put(key_of_day(day_2, 'b'), day_2)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_2, 'b')]
+
+
+@pytest.mark.parametrize('class_, parameters, key_of_day', BUCKET_LAYOUTS)
+def test_aws_bucket_db_maintenance_keeps_the_window_of_the_marker(custom_database, class_, parameters, key_of_day):
+    """Test the database maintenance keeps every key of the window of the rewound marker, even beyond the retention,
+    so the next fetch, which lists them again, does not process them twice, and deletes the keys before it."""
+    if class_ is AWSConfigBucket:
+        pytest.skip('AWS Config lists the whole year folder and its marker is not rewound')
+    day_0, day_1, day_2 = PLANTED_DAY_1 - timedelta(days=1), PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, day_0 - timedelta(days=10))
+    bucket.retain_db_records = 2
+    keys = [key_of_day(day, name) for day in (day_0, day_1, day_2) for name in 'abc']
+    for key in keys:
+        bucket.client.put(key, day_2)
+    assert fetch_layout_bucket(bucket) == keys
+    assert fetch_layout_bucket(bucket) == []
+
+    remaining = {row[0] for row in custom_database.execute(f'SELECT log_key FROM {bucket.db_table_name}')}
+    assert remaining == set(keys[3:])
+
+
+@pytest.mark.parametrize('class_, parameters, key_of_day', BUCKET_LAYOUTS)
+def test_aws_bucket_marker_is_the_day_before_the_last_key(custom_database, class_, parameters, key_of_day):
+    """Test the marker of the next fetch is the day before the date of the last key processed, in the date format of
+    each bucket type, or its year folder for AWS Config."""
+    day_1, day_2 = PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, day_1 - timedelta(days=10))
+    bucket.client.put(key_of_day(day_2, 'a'), day_2)
+    fetch_layout_bucket(bucket)
+
+    with patch('aws_tools.get_script_arguments') as mock_arguments:
+        mock_arguments.return_value.type = bucket.db_table_name
+        start_after = bucket.build_s3_filter_args(A, R, **get_layout_iter_kwargs(bucket))['StartAfter']
+
+    full_prefix = bucket.get_full_prefix(A, R)
+    if class_ is AWSConfigBucket:
+        assert start_after == f'{full_prefix}{day_2.year}/'
+    else:
+        assert start_after == f'{full_prefix}{day_1.strftime(bucket.date_format)}'
+
+
+def test_aws_bucket_marker_is_a_key_of_the_region_fetched(custom_database):
+    """Test the marker of a region is a key of that region for GuardDuty, whose database query does not filter by
+    region, so the keys of another region, real or planted, do not keep its logs from being processed."""
+    today = datetime.now(timezone.utc).date()
+    day_1, day_2 = today - timedelta(days=2), today - timedelta(days=1)
+    bucket = get_layout_bucket(AWSGuardDutyBucket, {'native': True}, custom_database, today - timedelta(days=10))
+
+    def key_of_day(region, day, name):
+        return f'AWSLogs/{A}/GuardDuty/{region}/{day:%Y/%m/%d}/{name}.jsonl.gz'
+
+    for region in ('us-east-1', 'us-west-2'):
+        bucket.client.put(key_of_day(region, day_1, 'a'), day_1)
+    assert fetch_layout_bucket(bucket, ('us-east-1', 'us-west-2')) == \
+        [key_of_day('us-east-1', day_1, 'a'), key_of_day('us-west-2', day_1, 'a')]
+
+    bucket.client.put(key_of_day('us-east-1', day_2, 'a'), day_2)
+    assert fetch_layout_bucket(bucket, ('us-east-1', 'us-west-2')) == [key_of_day('us-east-1', day_2, 'a')]
+
+
+def test_aws_bucket_db_maintenance_keeps_the_keys_of_each_region(custom_database):
+    """Test the database maintenance of GuardDuty keeps the last keys of each region, as the marker of a region is one
+    of its keys and the table has no region column, so no region whose keys sort first loses all of them and processes
+    its files again."""
+    today = datetime.now(timezone.utc).date()
+    bucket = get_layout_bucket(AWSGuardDutyBucket, {'native': True}, custom_database, today - timedelta(days=10))
+    bucket.retain_db_records = 2
+    regions = ('ap-south-1', 'us-east-1', 'us-west-2')
+
+    def key_of_day(region, day, name):
+        return f'AWSLogs/{A}/GuardDuty/{region}/{day:%Y/%m/%d}/{name}.jsonl.gz'
+
+    keys = [key_of_day(region, today - timedelta(days=offset), 'a') for region in regions for offset in (3, 2, 1)]
+    for key in keys:
+        bucket.client.put(key, today - timedelta(days=1))
+    assert fetch_layout_bucket(bucket, regions) == keys
+    assert fetch_layout_bucket(bucket, regions) == []
+
+    bucket.client.put(key_of_day('ap-south-1', today - timedelta(days=1), 'b'), today - timedelta(days=1))
+    assert fetch_layout_bucket(bucket, regions) == [key_of_day('ap-south-1', today - timedelta(days=1), 'b')]
+
+
+@pytest.mark.parametrize('class_', [AWSCloudTrailBucket, AWSALBBucket])
+def test_aws_bucket_db_maintenance_window_skips_planted_key(custom_database, class_):
+    """Test the window that the database maintenance keeps for the late arrival types starts at the day before the
+    greatest valid key processed, not at the one of a planted key sorting after it."""
+    key_of_day = next(p.values[2] for p in BUCKET_LAYOUTS if p.values[0] is class_)
+    today = datetime.now(timezone.utc).date()
+    bucket = get_layout_bucket(class_, {}, custom_database, today - timedelta(days=10))
+    bucket.retain_db_records = 0
+    days = [today - timedelta(days=offset) for offset in (3, 2, 1)]
+    for key in [key_of_day(day, 'a') for day in days] + [key_of_day(date(9999, 12, 31), 'zzzz')]:
+        bucket.mark_complete(A, R, {'Key': key})
+
+    bucket.db_maintenance(aws_account_id=A, aws_region=R)
+
+    remaining = {row[0] for row in custom_database.execute(f'SELECT log_key FROM {bucket.db_table_name}')}
+    assert key_of_day(days[0], 'a') not in remaining
+    assert {key_of_day(days[1], 'a'), key_of_day(days[2], 'a')} <= remaining
+
+
+@pytest.mark.parametrize('key_suffix, expected_date', [
+    ('2026/10/28/00/firehose-1', date(2026, 10, 28)),
+    ('2026/1/6/ConfigHistory/file', None),
+    ('2026/9/09/file', None),
+    ('2026-10-28/2026-10-28-00-00-abcd.csv.gz', None),
+    ('9999/12/31/file', date(9999, 12, 31)),
+    ('2026/99/99/file', None),
+    ('2026/02/30/file', None),
+    ('2026/10/280/file', None),
+    ('zzzz/2026/10/28/file', None),
+    ('', None),
+])
+def test_aws_bucket_get_key_date(key_suffix, expected_date):
+    """Test 'get_key_date' returns the date right after the full prefix of a key, if it is a valid one."""
+    bucket = utils.get_mocked_aws_bucket()
+    with patch('aws_bucket.AWSBucket.get_full_prefix', return_value='archive/2024/01/01/'):
+        assert bucket.get_key_date(f'archive/2024/01/01/{key_suffix}', A, R) == expected_date
+        assert bucket.get_key_date(f'other/{key_suffix}', A, R) is None
+
+
+@pytest.mark.parametrize('class_, parameters', [
+    (CiscoUmbrella, {'prefix': 'dnslogs/'}),
+    (AWSServerAccess, {'prefix': 'access/'}),
+])
+@pytest.mark.parametrize('key_suffix, expected_date', [
+    ('2026-10-28/2026-10-28-00-00-abcd.csv.gz', date(2026, 10, 28)),
+    ('2026-10-28-12-00-00-F123456789012345', date(2026, 10, 28)),
+    ('2026/10/28/x.csv.gz', None),
+    ('2026-10-9/x.csv.gz', None),
+])
+def test_aws_bucket_get_key_date_with_dashes(custom_database, class_, parameters, key_suffix, expected_date):
+    """Test 'get_key_date' of Cisco Umbrella and Server Access takes the date with the dashes they write, as a key
+    with slashes would sort after all of their logs."""
+    bucket = get_layout_bucket(class_, parameters, custom_database, PLANTED_DAY_1)
+    assert bucket.get_key_date(f'{parameters["prefix"]}{key_suffix}', A, R) == expected_date
+
+
+@pytest.mark.parametrize('key_suffix, expected_date', [
+    ('2026/1/6/ConfigHistory/file', date(2026, 1, 6)),
+    ('2026/10/28/ConfigHistory/file', date(2026, 10, 28)),
+    ('2026/1/60/ConfigHistory/file', None),
+])
+def test_aws_config_bucket_get_key_date(key_suffix, expected_date):
+    """Test 'get_key_date' of AWS Config takes the month and day with one or two digits, as AWS Config writes them."""
+    bucket = utils.get_mocked_bucket(class_=AWSConfigBucket)
+    assert bucket.get_key_date(f'{bucket.get_full_prefix(A, R)}{key_suffix}', A, R) == expected_date
+
+
+@pytest.mark.parametrize('key_date, written_date, expected', [
+    ('2026/10/27', datetime(2026, 10, 28, 9, tzinfo=timezone.utc), True),
+    ('2026/10/28', datetime(2026, 10, 28, 0, tzinfo=timezone.utc), True),
+    ('2026/10/29', datetime(2026, 10, 28, 10, tzinfo=timezone.utc), True),
+    ('2026/10/29', datetime(2026, 10, 28, 9, 59, 59, tzinfo=timezone.utc), False),
+    ('2026/10/29', datetime(2026, 10, 28, 10), True),
+    ('2026/10/30', datetime(2026, 10, 28, 23, 59, tzinfo=timezone.utc), False),
+    ('9999/12/31', datetime(2026, 10, 28, tzinfo=timezone.utc), False),
+])
+def test_aws_bucket_is_valid_marker(key_date, written_date, expected):
+    """Test 'is_valid_marker' accepts a key dated up to the date that it was written on in the time zone furthest
+    ahead of UTC, UTC+14."""
+    bucket = utils.get_mocked_aws_bucket()
+    with patch('aws_bucket.AWSBucket.get_full_prefix', return_value='custom/'):
+        assert bucket.is_valid_marker(f'custom/{key_date}/00/file', A, R, written_date) == expected
+        assert not bucket.is_valid_marker('custom/zzzz/00/file', A, R, written_date)

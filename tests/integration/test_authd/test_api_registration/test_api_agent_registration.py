@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -7,7 +7,7 @@ copyright: Copyright (C) 2015-2024, Wazuh Inc.
 
 type: integration
 
-brief: These tests will check if the 'wazuh-authd' daemon correctly handles the enrollment requests
+brief: These tests will check if the 'wazuh-manager-authd' daemon correctly handles the enrollment requests
        from the API.
 
 tier: 0
@@ -20,7 +20,7 @@ components:
     - manager
 
 daemons:
-    - wazuh-authd
+    - wazuh-manager-authd
     - wazuh-api
 
 os_platform:
@@ -56,9 +56,10 @@ import ipaddress
 import re
 import requests
 import pytest
+import time
 from pathlib import Path
 
-from wazuh_testing.utils.client_keys import wait_for_client_keys_entry
+from wazuh_testing.utils.client_keys import get_client_keys
 from wazuh_testing.modules.api.utils import get_base_url, login
 from wazuh_testing.utils.configuration import get_test_cases_data
 
@@ -73,6 +74,26 @@ test_cases_path = Path(TEST_CASES_FOLDER_PATH, 'cases_api_agent_registration.yam
 test_configuration, test_metadata, test_cases_ids = get_test_cases_data(test_cases_path)
 
 daemons_handler_configuration = {'all_daemons': True}
+
+
+def wait_for_client_keys_entry(agent_parameters, timeout=10, interval=0.5):
+    """Wait until client.keys holds an entry matching every given field.
+
+    Args:
+        agent_parameters (dict): Fields the entry must contain.
+        timeout (int): Max seconds to wait.
+        interval (float): Seconds between reads.
+
+    Returns:
+        bool: True if a matching entry appeared before the timeout, False otherwise.
+    """
+    end_time = time.time() + timeout
+    while True:
+        if any(agent_parameters.items() <= entry.items() for entry in get_client_keys()):
+            return True
+        if time.time() >= end_time:
+            return False
+        time.sleep(interval)
 
 
 def check_valid_agent_id(id):
@@ -107,7 +128,7 @@ def check_api_data_response(api_response, expected_response):
 
 @pytest.mark.filterwarnings('ignore::urllib3.exceptions.InsecureRequestWarning')
 @pytest.mark.parametrize('test_metadata', test_metadata, ids=test_cases_ids)
-def test_agentd_server_configuration(test_metadata, truncate_monitored_files_module,
+def test_agentd_server_configuration(test_metadata, configure_for_api_test, truncate_monitored_files_module,
                                      daemons_handler_module, wait_for_api_startup_module):
     '''
     description:
@@ -115,12 +136,15 @@ def test_agentd_server_configuration(test_metadata, truncate_monitored_files_mod
         accordingly to the new agents parameters.
 
     wazuh_min_version:
-        4.4.0
+        5.0.0
 
     parameters:
         - test_metadata:
             type: dict
             brief: Test case metadata.
+        - configure_for_api_test:
+            type: fixture
+            brief: Enables authd for API registration.
         - truncate_monitored_files_module:
             type: fixture
             brief: Truncate all the log files and json alerts files before and after the test execution.

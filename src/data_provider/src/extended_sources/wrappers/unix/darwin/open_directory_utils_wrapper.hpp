@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -91,5 +91,23 @@ class ODUtilsWrapper : public IODUtilsWrapper
         bool genDisabledUsers(std::set<std::string>& disabledUsers) override
         {
             return od::genDisabledUsers(disabledUsers);
+        }
+
+        /// @brief Reads the direct members of every local group in a single query.
+        ///
+        /// @param membersByGroup Output map of group record name to its direct members.
+        /// @return True when the directory was read, false when it could not be.
+        bool genGroupMembers(std::map<std::string, ODGroupMembers>& membersByGroup) override
+        {
+            return od::genGroupMembers(membersByGroup);
+        }
+
+        /// @brief Reads the GUID of every local user from its directory record, keyed by record name.
+        ///
+        /// @param guidByName Output map of record name to GUID.
+        /// @return True when the directory was read, false when it could not be.
+        bool genUserGuids(std::map<std::string, std::string>& guidByName) override
+        {
+            return od::genUserGuids(guidByName);
         }
 };

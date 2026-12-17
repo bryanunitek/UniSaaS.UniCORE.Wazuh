@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,7 +10,6 @@
 #include "iie_extensions_wrapper.hpp"
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
-#include "filesystemHelper.h"
 #include "ie_explorer.hpp"
 
 class MockIEExtensionsWrapper : public IIEExtensionsWrapper

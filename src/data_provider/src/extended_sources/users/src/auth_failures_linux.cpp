@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -8,7 +8,6 @@
  */
 
 #include "auth_failures_linux.hpp"
-#include "filesystemHelper.h"
 
 #include <utmpx.h>
 
@@ -16,6 +15,16 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
+
+namespace
+{
+    bool isRegularFile(const std::string& path)
+    {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(path, ec);
+    }
+} // namespace
 
 constexpr const char* DEFAULT_BTMP_PATH = "/var/log/btmp";
 // About 175000 failed attempts.
@@ -37,7 +46,7 @@ bool AuthFailuresProvider::readBtmpFile(const std::string& path,
                                         const std::unordered_map<std::string, uint32_t>& lastLoginByName,
                                         size_t& budgetBytes)
 {
-    if (budgetBytes == 0 || !Utils::existsRegular(path))
+    if (budgetBytes == 0 || !isRegularFile(path))
     {
         return false;
     }
@@ -104,13 +113,17 @@ std::string AuthFailuresProvider::rotatedBtmpPath() const
     // newest uncompressed regular sibling instead of assuming either name.
     const auto slash = m_btmpPath.find_last_of('/');
     const auto dir = (slash == std::string::npos) ? std::string(".") : m_btmpPath.substr(0, slash);
-    const auto base = (slash == std::string::npos) ? m_btmpPath : m_btmpPath.substr(slash + 1);
+    const auto base = m_btmpPath.substr(slash == std::string::npos ? 0 : slash + 1);
 
     std::string newest;
     std::filesystem::file_time_type newestTime {};
 
-    for (const auto& name : Utils::enumerateDir(dir))
+    std::error_code dirEc;
+
+    for (const auto& dirEntry : std::filesystem::directory_iterator(dir, dirEc))
     {
+        const auto name = dirEntry.path().filename().string();
+
         // btmp.1, btmp.2, btmp-20261005. The live file itself is read separately.
         if (name.size() <= base.size() + 1 || name.compare(0, base.size(), base) != 0)
         {
@@ -132,9 +145,9 @@ std::string AuthFailuresProvider::rotatedBtmpPath() const
             continue;
         }
 
-        const auto candidate = Utils::joinPaths(dir, name);
+        const auto candidate = (std::filesystem::path(dir) / name).string();
 
-        if (!Utils::existsRegular(candidate))
+        if (!isRegularFile(candidate))
         {
             continue;
         }

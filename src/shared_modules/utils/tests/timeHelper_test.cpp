@@ -1,12 +1,13 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * December 28, 2020.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #include "timeHelper_test.h"
@@ -25,6 +26,19 @@ namespace
         setenv("TZ", tz, 1);
         tzset();
 #endif
+    }
+
+    // Wine's C runtime takes the offset from TZ but never applies its DST rule
+    bool timezoneHasDST()
+    {
+        std::tm summer {};
+        summer.tm_year = 2026 - 1900;
+        summer.tm_mon = 6;
+        summer.tm_mday = 1;
+        summer.tm_hour = 12;
+        summer.tm_isdst = -1;
+        std::mktime(&summer);
+        return summer.tm_isdst > 0;
     }
 } // namespace
 
@@ -114,8 +128,8 @@ TEST_F(TimeUtilsTest, CheckCompactTimestampInvalidFormat)
 TEST_F(TimeUtilsTest, TimestampToISO8601)
 {
     EXPECT_EQ("", Utils::timestampToISO8601("21:00:00"));
-    EXPECT_TRUE(std::regex_match(Utils::getCurrentISO8601(),
-                                 std::regex(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)")));
+    EXPECT_TRUE(
+        std::regex_match(Utils::getCurrentISO8601(), std::regex(R"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)")));
 
     // ISO8601 input is returned normalized
     EXPECT_EQ("2025-11-26T12:00:01.000Z", Utils::timestampToISO8601("2025-11-26T12:00:01Z"));
@@ -134,8 +148,40 @@ TEST_F(TimeUtilsTest, TimestampToISO8601)
     std::tm utc {};
     gmtime_r(&now, &utc);
     std::ostringstream expected;
-    expected << std::put_time(&utc, "%FT%T") << ".000Z";
+    expected << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << ".000Z";
     EXPECT_EQ(expected.str(), Utils::timestampToISO8601(Utils::getTimestamp(now, false)));
+}
+
+TEST_F(TimeUtilsTest, TimestampToISO8601FromUTC)
+{
+    // A UTC input is not shifted by the host offset, whatever the time zone
+    const char* const timezones[] {"UTC", "PST8PDT", "JST-9"};
+
+    for (const auto* tz : timezones)
+    {
+        setTimezone(tz);
+        EXPECT_EQ("2026-10-23T18:02:28.000Z", Utils::timestampToISO8601("2026/10/23 18:02:28", true)) << tz;
+        EXPECT_EQ("2026-12-01T18:02:28.000Z", Utils::timestampToISO8601("2026/12/01 18:02:28", true)) << tz;
+    }
+
+    // ISO8601 input is returned normalized
+    EXPECT_EQ("2025-11-26T12:00:01.000Z", Utils::timestampToISO8601("2025-11-26T12:00:01Z", true));
+    EXPECT_EQ("", Utils::timestampToISO8601("21:00:00", true));
+}
+
+TEST_F(TimeUtilsTest, TimestampToISO8601FromLocalTimeHonoursDST)
+{
+    setTimezone("PST8PDT");
+    // December: PST, UTC-8
+    EXPECT_EQ("2026-12-01T18:02:28.000Z", Utils::timestampToISO8601("2026/12/01 10:02:28"));
+
+    if (!timezoneHasDST())
+    {
+        GTEST_SKIP() << "The C runtime does not apply the DST rule of TZ";
+    }
+
+    // October: PDT, UTC-7
+    EXPECT_EQ("2026-10-23T18:02:28.000Z", Utils::timestampToISO8601("2026/10/23 11:02:28"));
 }
 
 TEST_F(TimeUtilsTest, RawTimestampToISO8601)

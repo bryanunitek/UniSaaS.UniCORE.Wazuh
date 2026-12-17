@@ -47,29 +47,113 @@ if [ -d "${DIR}" ]; then
         rm -f "${DIR}/WAZUH_RESTART"
     fi
 
+    # Get version information
+    if [ -f "${DIR}/bin/wazuh-control" ]; then
+        OLD_VERSION=`${DIR}/bin/wazuh-control info -v 2>/dev/null`
+        MAJOR=$(echo $OLD_VERSION | cut -dv -f2 | cut -d. -f1)
+        MINOR=$(echo $OLD_VERSION | cut -dv -f2 | cut -d. -f2)
+    elif [ -f ${DIR}/VERSION.json ]; then
+        OLD_VERSION=$(awk -F'"' '/"version"[[:space:]]*:/ {print $4; exit}' "${DIR}/VERSION.json" 2>/dev/null)
+        MAJOR=$(echo $OLD_VERSION | cut -d. -f1)
+        MINOR=$(echo $OLD_VERSION | cut -d. -f2)
+    fi
+
+    # Validate upgrade constraints for Agent
+    ERROR_TYPE=""
+
+    # Determine if upgrade should be blocked
+    if [ -z "$MAJOR" ] || [ -z "$MINOR" ]; then
+        ERROR_TYPE="no_version"
+        ERROR_TITLE="Cannot detect current version"
+        ERROR_MESSAGE="Unable to detect the currently installed Wazuh version."
+    elif [ "$MAJOR" -lt 4 ] || ([ "$MAJOR" -eq 4 ] && [ "$MINOR" -lt 14 ]); then
+        ERROR_TYPE="unsupported"
+        ERROR_TITLE="Incompatible version detected"
+        ERROR_MESSAGE="Current version: $OLD_VERSION
+Target version:  5.0.0
+
+Upgrade to Wazuh 5.0.0 is only supported from version 4.14.0 or later."
+    fi
+
+    # If any error was detected, show message and block
+    if [ -n "$ERROR_TYPE" ]; then
+        echo "═════════════════════════════════════════════════════════════════"
+        echo "  UPGRADE BLOCKED: $ERROR_TITLE"
+        echo "═════════════════════════════════════════════════════════════════"
+        echo ""
+        echo "$ERROR_MESSAGE"
+        echo ""
+        echo "Required action:"
+        echo "  1. Upgrade to version 4.14.0 or later first"
+        echo "  2. Then upgrade to 5.0.0"
+        echo ""
+        echo "For more information, visit:"
+        echo "  https://documentation.wazuh.com/current/upgrade-guide/"
+        echo "═════════════════════════════════════════════════════════════════"
+        echo -n "1" > ${DIR}/var/upgrade/upgrade_result
+        exit 1
+    fi
+
     # Stops the agent before upgrading it
     if ${DIR}/bin/wazuh-control status | grep "is running" > /dev/null 2>&1; then
         touch "${DIR}/WAZUH_RESTART"
         ${DIR}/bin/wazuh-control stop
         restart="true"
-    elif ${DIR}/bin/ossec-control status | grep "is running" > /dev/null 2>&1; then
-        touch "${DIR}/WAZUH_RESTART"
-        ${DIR}/bin/ossec-control stop
-        restart="true"
     fi
 
+    # Remove old databases if upgrading from pre 5.X to 5.X
+    if [ $MAJOR -lt 5 ]; then
+        if [ -f ${DIR}/queue/syscollector/db/local.db ]; then
+          rm -f ${DIR}/queue/syscollector/db/local.db
+        fi
+        if [ -f ${DIR}/queue/fim/db/fim.db ]; then
+          rm -f ${DIR}/queue/fim/db/fim.db
+        fi
+    fi
+
+    # etc/ is owned by the wazuh account, so an entry under it may be a link that account planted.
+    # Start from an empty, root-owned backup directory: a stale entry left as a symlink by an
+    # interrupted earlier run would otherwise be the destination this cp writes through.
     echo "Backing up configuration files to ${DIR}/config_files/"
+    rm -rf ${DIR}/config_files/
     mkdir -p ${DIR}/config_files/
-    cp -r ${DIR}/etc/{ossec.conf,client.keys,local_internal_options.conf,shared} ${DIR}/config_files/
-
-    if [ -d ${DIR}/logs/ossec ]; then
-        echo "Renaming ${DIR}/logs/ossec to ${DIR}/logs/wazuh"
-        mv ${DIR}/logs/ossec ${DIR}/logs/wazuh
+    # Copy only a regular file with a single hard link. A symlink or a hard link may be how an
+    # operator keeps the file elsewhere, or one the wazuh account planted (macOS has no
+    # protected_hardlinks): rename it into the backup as it is, so postinstall renames it back and
+    # the link survives the upgrade without its target ever being read or written. Anything else at
+    # that name (a directory, a FIFO) is renamed aside the same way; postinstall does not restore it
+    # and fails the upgrade. A rename that fails leaves a marker so postinstall fails the upgrade too.
+    for conf in ossec.conf client.keys local_internal_options.conf; do
+        if [ -f ${DIR}/etc/${conf} ] && [ ! -L ${DIR}/etc/${conf} ] && [ -n "$(find ${DIR}/etc/${conf} -prune -links 1 2>/dev/null)" ]; then
+            cp -R ${DIR}/etc/${conf} ${DIR}/config_files/
+        elif [ -e ${DIR}/etc/${conf} ] || [ -L ${DIR}/etc/${conf} ]; then
+            if ! mv -f ${DIR}/etc/${conf} ${DIR}/config_files/${conf}; then
+                echo "WARNING: could not back up ${DIR}/etc/${conf}; the package default will be used." >&2
+                touch ${DIR}/config_files/backup_failed
+            fi
+        fi
+    done
+    # etc/shared: a planted symlink is removed so the default is used; a real directory is backed up
+    # only when it has no hard-linked file inside it.
+    if [ -L ${DIR}/etc/shared ]; then
+        echo "WARNING: ${DIR}/etc/shared is a symbolic link; removing it, the package default will be used." >&2
+        rm -rf ${DIR}/etc/shared
+    elif [ -d ${DIR}/etc/shared ] && [ -z "$(find ${DIR}/etc/shared -type f ! -links 1 2>/dev/null)" ]; then
+        cp -R ${DIR}/etc/shared ${DIR}/config_files/
+    elif [ -d ${DIR}/etc/shared ]; then
+        echo "WARNING: ${DIR}/etc/shared contains a hard-linked file; not backed up, the package default will be used." >&2
     fi
 
-    if [ -d ${DIR}/queue/ossec ]; then
+    # logs/ is writable by the wazuh account; rename only a real source, and only into a name that
+    # is absent and not a symlink, so a planted logs/wazuh link cannot send the move outside logs/.
+    if [ -d ${DIR}/logs/ossec ] && [ ! -L ${DIR}/logs/ossec ] && [ ! -e ${DIR}/logs/wazuh ] && [ ! -L ${DIR}/logs/wazuh ]; then
+        echo "Renaming ${DIR}/logs/ossec to ${DIR}/logs/wazuh"
+        mv -f ${DIR}/logs/ossec ${DIR}/logs/wazuh
+    fi
+
+    if [ -d ${DIR}/queue/ossec ] && [ ! -L ${DIR}/queue/ossec ] && [ ! -e ${DIR}/queue/sockets ] && [ ! -L ${DIR}/queue/sockets ]; then
         echo "Renaming ${DIR}/queue/ossec to ${DIR}/queue/sockets"
-        mv ${DIR}/queue/ossec ${DIR}/queue/sockets
+        mv -f ${DIR}/queue/ossec ${DIR}/queue/sockets
     fi
 
     if pkgutil --pkgs | grep -i wazuh-agent-etc > /dev/null 2>&1 ; then

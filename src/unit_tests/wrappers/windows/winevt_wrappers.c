@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,6 +10,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <cmocka.h>
 #include <tchar.h>
 
@@ -36,7 +37,7 @@ BOOL wrap_EvtRender(EVT_HANDLE Context,
 EVT_HANDLE wrap_EvtCreateRenderContext(DWORD   ValuePathsCount,
                                        LPCWSTR *ValuePaths,
                                        DWORD   Flags) {
-    check_expected(ValuePathsCount),
+    check_expected(ValuePathsCount);
     check_expected_ptr(ValuePaths);
     check_expected(Flags);
     return mock_type(EVT_HANDLE);

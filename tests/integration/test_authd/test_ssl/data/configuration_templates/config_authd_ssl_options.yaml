@@ -23,15 +23,11 @@
         value: 'yes'
     - use_password:
         value: 'no'
-    - limit_maxagents:
-        value: 'yes'
     - ciphers:
         value: CIPHERS
     - ssl_verify_host:
         value: 'no'
     - ssl_manager_cert:
-        value: '/var/ossec/etc/sslmanager.cert'
+        value: '/etc/wazuh-manager/certs/remoted.pem'
     - ssl_manager_key:
-        value: '/var/ossec/etc/sslmanager.key'
-    - ssl_auto_negotiate:
-        value: SSL_AUTO_NEGOTIATE
+        value: '/etc/wazuh-manager/certs/remoted-key.pem'

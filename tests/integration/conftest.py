@@ -1,29 +1,32 @@
 """
-Copyright (C) 2015-2024, Wazuh Inc.
+Copyright (C) Wazuh Inc.
 Created by Wazuh, Inc. <info@wazuh.com>.
 This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 """
 
 import os
+import re
 import subprocess
 import pytest
 import sys
+import time
 
+from wazuh_testing.constants.platforms import WINDOWS, MACOS
+from py.xml import html
 from wazuh_testing import session_parameters
 from wazuh_testing.constants import platforms
-from wazuh_testing.constants.platforms import WINDOWS
-from wazuh_testing.constants.daemons import WAZUH_MANAGER, API_DAEMONS_REQUIREMENTS, ANALYSISD_DAEMON
-from wazuh_testing.constants.paths import ROOT_PREFIX
+from wazuh_testing.constants.daemons import WAZUH_MANAGER, API_DAEMONS_REQUIREMENTS
+from wazuh_testing.constants.paths import ROOT_PREFIX, WAZUH_PATH
+from wazuh_testing.constants.paths.variables import VAR_RUN_PATH
 from wazuh_testing.constants.paths.api import RBAC_DATABASE_PATH
 from wazuh_testing.constants.paths.logs import (
-    ACTIVE_RESPONSE_LOG_PATH,
     WAZUH_LOG_PATH,
     ALERTS_JSON_PATH,
     ARCHIVES_LOG_PATH,
     WAZUH_API_LOG_FILE_PATH,
     WAZUH_API_JSON_LOG_FILE_PATH,
 )
-from wazuh_testing.constants.paths.configurations import WAZUH_CLIENT_KEYS_PATH
+from wazuh_testing.constants.paths.configurations import WAZUH_CLIENT_KEYS_PATH, SHARED_CONFIGURATIONS_PATH, WAZUH_CONF_PATH
 from wazuh_testing.logger import logger
 from wazuh_testing.tools import socket_controller
 from wazuh_testing.tools.monitors import queue_monitor
@@ -37,7 +40,28 @@ from wazuh_testing.utils.manage_agents import remove_agents
 import wazuh_testing.utils.configuration as wazuh_configuration
 from wazuh_testing.utils.services import control_service
 
+WAZUH_MERGED_MG_PATH = os.path.join(SHARED_CONFIGURATIONS_PATH, 'merged.mg')
+WAZUH_SHARED_AGENT_CONF_PATH = os.path.join(SHARED_CONFIGURATIONS_PATH, 'agent.conf')
+AUTHD_PENDING_PURGES_PATH = os.path.join(WAZUH_PATH, 'queue', 'authd', 'pending-purges')
+# The manager configuration directory is fixed: a custom installation home never moves it.
+MANAGER_CONF_DIR = '/etc/wazuh-manager'
+MANAGER_CERTS_DIR = os.path.join(MANAGER_CONF_DIR, 'certs')
+
 # - - - - - - - - - - - - - - - - - - - - - - - - -Pytest configuration - - - - - - - - - - - - - - - - - - - - - - -
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    """Stash each phase's TestReport on the item (item.rep_setup/rep_call/rep_teardown).
+
+    Standard pytest recipe: fixtures can't see their own test's outcome directly (it isn't known
+    yet during setup, and a plain teardown has no result object), so truncate_monitored_files
+    reads item.rep_call.failed here to decide whether to preserve ossec.log on a failure instead
+    of wiping it.
+    """
+    outcome = yield
+    rep = outcome.get_result()
+    setattr(item, f"rep_{rep.when}", rep)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -85,7 +109,7 @@ def pytest_collection_modifyitems(
     deselected_tests = []
     _host_types = set(["server", "agent"])
     _platforms = set(
-        [platforms.LINUX, platforms.WINDOWS, platforms.MACOS, platforms.SOLARIS]
+        [platforms.LINUX, platforms.WINDOWS, platforms.MACOS]
     )
 
     for item in items:
@@ -123,14 +147,46 @@ def pytest_collection_modifyitems(
     items[:] = selected_tests
 
 
+@pytest.hookimpl(optionalhook=True)
+def pytest_html_results_summary(prefix, summary, postfix):
+    """Add custom information to the HTML report summary section.
+
+    Args:
+        prefix: Content to be added before the summary table
+        summary: The summary table element
+        postfix: Content to be added after the summary table
+    """
+    commit_sha = os.getenv('GITHUB_SHA', os.getenv('GIT_COMMIT', 'unknown'))
+    branch_name = os.getenv('GITHUB_REF_NAME', os.getenv('GIT_BRANCH', 'unknown'))
+
+    prefix.extend([
+        html.p(html.strong("Branch: "), branch_name),
+        html.p(html.strong("Commit SHA: "), commit_sha)
+    ])
+
+
 # - - - - - - - - - - - - - - - - - - - - - - -End of Pytest configuration - - - - - - - - - - - - - - - - - - - - - - -
 
 
 @pytest.fixture(scope="session")
 def load_wazuh_basic_configuration():
     """Load a new basic configuration to the manager"""
-    # Load ossec.conf with all disabled settings
+    # Load wazuh configuration file with all disabled settings
     minimal_configuration = configuration.get_minimal_configuration()
+
+    # The framework's template still points auth at etc/certs/authd.pem, which no 5.x installation
+    # has: the credential resolver issues remoted.pem and remoted-key.pem at installation (or the CI
+    # workflow provisions them with wazuh-certs-tool), and authd reuses that pair. Its certificate paths
+    # are also relative ('etc/certs/...'), which resolve against the installation home, while the
+    # certificates live in the fixed manager configuration directory. The strict loader checks the files
+    # at service start, so a stale path would abort the whole restart. It also names an indexer client
+    # pair, which no installation configures or stages, and the credential resolver refuses to start
+    # without a configured pair. Fix all three here until the template is updated in
+    # qa-integration-framework.
+    minimal_configuration = [re.sub(r'(?<![\w/])etc/certs/', MANAGER_CERTS_DIR + '/',
+                                    line.replace('etc/certs/authd.pem', 'etc/certs/remoted.pem')
+                                        .replace('etc/certs/authd-key.pem', 'etc/certs/remoted-key.pem'))
+                             for line in minimal_configuration if 'indexer-connector' not in line]
 
     # Make a backup from current configuration
     backup_ossec_configuration = configuration.get_wazuh_conf()
@@ -140,7 +196,7 @@ def load_wazuh_basic_configuration():
 
     yield
 
-    # Restore the ossec.conf backup
+    # Restore the wazuh configuration file backup
     configuration.write_wazuh_conf(backup_ossec_configuration)
 
 
@@ -157,7 +213,7 @@ def backup_wazuh_configuration() -> None:
 
 
 @pytest.fixture()
-def set_wazuh_configuration(test_configuration: dict) -> None:
+def set_wazuh_configuration(request: pytest.FixtureRequest, test_configuration: dict) -> None:
     """Set wazuh configuration
 
     Args:
@@ -167,8 +223,22 @@ def set_wazuh_configuration(test_configuration: dict) -> None:
     backup_config = configuration.get_wazuh_conf()
 
     # Configuration for testing
+    template = None
+    template_spec = getattr(request.module, "wazuh_configuration_template", None)
+    use_minimal_template = getattr(request.module, "use_minimal_wazuh_configuration", False)
+
+    if use_minimal_template:
+        template = configuration.get_minimal_configuration()
+    elif template_spec is not None:
+        if template_spec == "minimal":
+            template = configuration.get_minimal_configuration()
+        elif isinstance(template_spec, list):
+            template = template_spec
+        else:
+            template = file.read_file_lines(os.fspath(template_spec))
+
     test_config = configuration.set_section_wazuh_conf(
-        test_configuration.get("sections")
+        test_configuration.get("sections"), template=template
     )
 
     # Set new configuration
@@ -237,7 +307,7 @@ def restart_wazuh_function(request):
         daemons = []
 
     if len(daemons) == 0:
-        logger.debug(f"Restarting all daemon")
+        logger.debug("Restarting all daemon")
         control_service("restart")
     else:
         for daemon in daemons:
@@ -249,7 +319,7 @@ def restart_wazuh_function(request):
 
     # Stop all daemons by default (daemons = None)
     if len(daemons) == 0:
-        logger.debug(f"Stopping all daemons")
+        logger.debug("Stopping all daemons")
         control_service("stop")
     else:
         # Stop a list daemons in order (as Wazuh does)
@@ -284,8 +354,17 @@ def file_monitoring(request):
     logger.debug(f"Trucanted {file_to_monitor}")
 
 
-def truncate_monitored_files_implementation() -> None:
-    """Truncate all the log files and json alerts files before and after the test execution"""
+def truncate_monitored_files_implementation(request: pytest.FixtureRequest = None) -> None:
+    """Truncate all the log files and json alerts files before the test execution, and after it too --
+    unless the test failed and `request` was given, in which case the post-test truncation is skipped
+    so ossec.log (etc.) survives on disk exactly as it was at the moment of failure, for post-mortem
+    diagnosis instead of being wiped by this same fixture's own teardown a moment later.
+
+    Args:
+        request (pytest.FixtureRequest, optional): Needed only to check the test's outcome
+            (item.rep_call, set by pytest_runtest_makereport) for the skip-on-failure behavior above.
+            Omitted by module-scoped callers, where a single outcome doesn't apply to the whole module.
+    """
     if services.get_service() == WAZUH_MANAGER:
         log_files = [
             WAZUH_LOG_PATH,
@@ -294,6 +373,11 @@ def truncate_monitored_files_implementation() -> None:
             WAZUH_API_LOG_FILE_PATH,
             WAZUH_API_JSON_LOG_FILE_PATH,
             WAZUH_CLIENT_KEYS_PATH,
+            # authd's purge state, alongside client.keys: it stores the highest agent id ever handed
+            # out, and authd refuses to walk that counter backwards. Left in place, the mark survives
+            # the client.keys truncation and every later test gets ids continuing from the previous
+            # one instead of starting at 001.
+            AUTHD_PENDING_PURGES_PATH,
         ]
     else:
         log_files = [WAZUH_LOG_PATH]
@@ -304,15 +388,19 @@ def truncate_monitored_files_implementation() -> None:
 
     yield
 
+    if request is not None and getattr(request.node, 'rep_call', None) is not None and request.node.rep_call.failed:
+        logger.warning(f"Test failed: preserving {log_files} for diagnosis instead of truncating them.")
+        return
+
     for log_file in log_files:
         if os.path.isfile(os.path.join(ROOT_PREFIX, log_file)):
             file.truncate_file(log_file)
 
 
 @pytest.fixture()
-def truncate_monitored_files() -> None:
+def truncate_monitored_files(request: pytest.FixtureRequest) -> None:
     """Wrapper of `truncate_monitored_files_implementation` which contains the general implementation."""
-    yield from truncate_monitored_files_implementation()
+    yield from truncate_monitored_files_implementation(request)
 
 
 @pytest.fixture(scope="module")
@@ -332,8 +420,6 @@ def daemons_handler_implementation(request: pytest.FixtureRequest) -> None:
         all_daemons (boolean): Configure to restart all wazuh services. Default `False`.
         ignore_errors (boolean): Configure if errors in daemon handling should be ignored. This option is available
         in order to use this fixture along with invalid configuration. Default `False`
-        extra_sockets (list, optional): Additional wazuh-analysisd sockets (e.g. LOGTEST_SOCKET_PATH) that are not
-            part of its default socket set but that the module needs ready before proceeding. Default `[]`
 
     Args:
         request (pytest.FixtureRequest): Provide information about the current test function which made the request.
@@ -341,7 +427,6 @@ def daemons_handler_implementation(request: pytest.FixtureRequest) -> None:
     daemons = []
     ignore_errors = False
     all_daemons = False
-    extra_sockets = []
 
     if config := getattr(request.module, "daemons_handler_configuration", None):
         if "daemons" in config:
@@ -357,9 +442,6 @@ def daemons_handler_implementation(request: pytest.FixtureRequest) -> None:
         if "ignore_errors" in config:
             logger.debug(f"Ignore error set to {config['ignore_errors']}")
             ignore_errors = config["ignore_errors"]
-
-        if "extra_sockets" in config:
-            extra_sockets = config["extra_sockets"]
     else:
         logger.debug("Wazuh control set to 'all_daemons'")
         all_daemons = True
@@ -368,16 +450,12 @@ def daemons_handler_implementation(request: pytest.FixtureRequest) -> None:
         if all_daemons:
             logger.debug("Restarting wazuh using wazuh-control")
             services.control_service("restart")
-            services.wait_expected_daemon_status(target_daemon="wazuh-analysisd", running_condition=True,
-                                                extra_sockets=extra_sockets)
         else:
             for daemon in daemons:
-                logger.debug(f"Restarting {daemon}")
-                # Restart daemon instead of starting due to legacy used fixture in the test suite.
-                services.control_service("restart", daemon=daemon)
-                daemon_extra_sockets = extra_sockets if daemon == ANALYSISD_DAEMON else []
-                services.wait_expected_daemon_status(target_daemon=daemon, running_condition=True,
-                                                        extra_sockets=daemon_extra_sockets)
+                if daemon is not None:
+                    logger.debug(f"Restarting {daemon}")
+                    # Restart daemon instead of starting due to legacy used fixture in the test suite.
+                    services.control_service("restart", daemon=daemon)
 
     except ValueError as value_error:
         logger.error(f"{str(value_error)}")
@@ -387,22 +465,38 @@ def daemons_handler_implementation(request: pytest.FixtureRequest) -> None:
         logger.error(f"{str(called_process_error)}")
         if not ignore_errors:
             raise called_process_error
-    except TimeoutError as timeout_error:
-        logger.error(f"{str(timeout_error)}")
-        if not ignore_errors:
-            raise timeout_error
+
+    # On a fresh install the service can report running before the logger has created
+    # ossec.log (first-ever start, e.g. right after the MSI install on the Windows
+    # runners), and monitors built right after this fixture require the file to exist.
+    # Wait for it instead of racing the first log write.
+    for _ in range(30):
+        if os.path.isfile(os.path.join(ROOT_PREFIX, WAZUH_LOG_PATH)):
+            break
+        time.sleep(1)
+    else:
+        logger.warning(f"{WAZUH_LOG_PATH} was not created after starting the daemons")
 
     yield
 
-    if all_daemons:
-        logger.debug("Stopping wazuh using wazuh-control")
-        services.control_service("stop")
-    else:
-        if daemons == API_DAEMONS_REQUIREMENTS:
-            daemons.reverse()  # Stop in reverse, otherwise the next start will fail
-        for daemon in daemons:
-            logger.debug(f"Stopping {daemon}")
-            services.control_service("stop", daemon=daemon)
+    # Suites set ignore_errors because their cases start the service on configurations it
+    # rejects. Stopping a service left in that state can fail as well (systemctl reporting
+    # "Job for wazuh-agent.service canceled." and exiting 1), so the same tolerance applies.
+    try:
+        if all_daemons:
+            logger.debug("Stopping wazuh using wazuh-control")
+            services.control_service("stop")
+        else:
+            if daemons == API_DAEMONS_REQUIREMENTS:
+                daemons.reverse()  # Stop in reverse, otherwise the next start will fail
+            for daemon in daemons:
+                if daemon is not None:
+                    logger.debug(f"Stopping {daemon}")
+                    services.control_service("stop", daemon=daemon)
+    except (ValueError, subprocess.CalledProcessError) as stop_error:
+        logger.error(f"{str(stop_error)}")
+        if not ignore_errors:
+            raise stop_error
 
 
 @pytest.fixture()
@@ -524,22 +618,26 @@ def configure_sockets_environment_implementation(
         try:
             services.control_service("stop")
         except Exception as e:
-            logger.warning(f"Setup step failed: {e}")
+            logger.error(f"Setup step failed: {e}")
+            raise
 
         try:
             services.wait_expected_daemon_status(running_condition=False)
         except Exception as e:
-            logger.warning(f"Setup step failed: {e}")
+            logger.error(f"Setup step failed: {e}")
+            raise
 
 
         # Clean leftover daemons. Missing files are the expected case when the
         # previous teardown ran cleanly, so swallow FileNotFoundError silently.
         for daemon, mitm, daemon_first in monitored_sockets_params:
-            pid_file = f"/var/ossec/var/run/{daemon}.pid"
-            try:
-                os.unlink(pid_file)
-            except FileNotFoundError:
-                pass
+
+            if daemon is not None:
+                pid_file = os.path.join(VAR_RUN_PATH, f"{daemon}.pid")
+                try:
+                    os.unlink(pid_file)
+                except FileNotFoundError:
+                    pass
 
             if mitm is not None and mitm.family == "AF_UNIX":
                 try:
@@ -561,15 +659,17 @@ def configure_sockets_environment_implementation(
                 started_mitms.append(mitm)
 
             services.control_service("start", daemon=daemon, debug_mode=True)
-            started_daemons.append(daemon)
+
+            if daemon is not None:
+                started_daemons.append(daemon)
 
             # Use a 60s timeout (vs the framework default of 10s) because
             # test_authd_key_request_worker has been observed to need >30s for
-            # wazuh-authd to publish its pid file when started right after the
-            # previous module killed wazuh-authd (likely TIME_WAIT on port 1515
+            # wazuh-manager-authd to publish its pid file when started right after the
+            # previous module killed wazuh-manager-authd (likely TIME_WAIT on port 1515
             # or post-fork init taking longer than expected). If the timeout
             # still hits, the next step is to capture /var/ossec/logs/ossec.log
-            # to see what wazuh-authd is doing after goDaemon().
+            # to see what wazuh-manager-authd is doing after goDaemon().
             services.wait_expected_daemon_status(
                 target_daemon=daemon,
                 running_condition=True,
@@ -621,12 +721,14 @@ def configure_sockets_environment_implementation(
         try:
             database.delete_dbs()
         except Exception as e:
-            logger.warning(f"Cleanup step failed: {e}")
+            logger.error(f"Cleanup step failed: {e}")
+            raise
 
         try:
             services.control_service("start")
         except Exception as e:
-            logger.warning(f"Cleanup step failed: {e}")
+            logger.error(f"Cleanup step failed: {e}")
+            raise
 
 
 @pytest.fixture(scope="module")
@@ -751,6 +853,52 @@ def mock_agent_packages(mock_agent_with_custom_system) -> list:
     yield package_names
 
     mocking.delete_mocked_packages(agent_id=mock_agent_with_custom_system)
+
+
+@pytest.fixture(autouse=True)
+def ensure_merged_mg() -> None:
+    """Write the default dummy merged.mg whose SHA-256 matches a freshly-constructed
+    RemotedSimulator's default config_hash, so the HTTPS startup gate
+    (startup_gate_check_manager_config_hash()) can release immediately on the first
+    /control notify instead of waiting for a /download round trip.
+
+    It also writes an empty agent.conf when there is none, as a real unmerge leaves one next to
+    merged.mg: wazuh-agentd validates it at startup and discards merged.mg when it is missing.
+
+    On Linux the files are created with group-writable permissions (0o660) and
+    owned by root:wazuh so that wazuh-agentd can overwrite them when receiving
+    a new merged.mg from the manager (or simulator).
+    """
+    os.makedirs(os.path.dirname(WAZUH_MERGED_MG_PATH), exist_ok=True)
+    files = {WAZUH_MERGED_MG_PATH: RemotedSimulator.DEFAULT_MERGED_MG_CONTENT}
+    if not os.path.exists(WAZUH_SHARED_AGENT_CONF_PATH):
+        files[WAZUH_SHARED_AGENT_CONF_PATH] = b'<agent_config>\n</agent_config>\n'
+
+    for path, content in files.items():
+        with open(path, 'wb') as f:
+            f.write(content)
+        if sys.platform != platforms.WINDOWS:
+            import grp
+            os.chmod(path, 0o660)
+            try:
+                wazuh_gid = grp.getgrnam('wazuh').gr_gid
+                os.chown(path, -1, wazuh_gid)
+            except (KeyError, PermissionError):
+                pass
+
+
+@pytest.fixture()
+def clean_merged_mg():
+    """Remove merged.mg before the test so the agent starts with no local file.
+
+    After the test, any merged.mg left by the simulator push is also removed
+    to avoid leaking state between tests.
+    """
+    if os.path.exists(WAZUH_MERGED_MG_PATH):
+        os.remove(WAZUH_MERGED_MG_PATH)
+    yield
+    if os.path.exists(WAZUH_MERGED_MG_PATH):
+        os.remove(WAZUH_MERGED_MG_PATH)
 
 
 @pytest.fixture()
@@ -881,11 +1029,39 @@ def autostart_simulators(request: pytest.FixtureRequest) -> None:
 def simulate_agents(test_metadata):
 
     agents_amount = test_metadata.get("agents_number", 1)
-    agents = create_agents(agents_amount, "localhost")
+    agents = create_agents(agents_amount, "localhost", retry_enrollment=True)
 
     yield agents
 
     # Delete simulated agents
     control_service("start")
-    remove_agents([a.id for a in agents], "manage_agents")
+    remove_agents([a.id for a in agents], "api")
     control_service("stop")
+
+@pytest.fixture(scope="session", autouse=True)
+def fix_ossec_conf_multiple_roots():
+    """Temporary fix: DEB/RPM packages install ossec.conf with two <ossec_config> root
+    blocks. The test framework's XML parser only supports a single root element, so we
+    merge both blocks by removing the closing tag of the first block and the opening tag
+    of the second block before the test session begins.
+    """
+    if sys.platform == WINDOWS:
+        return
+
+    try:
+        with open(WAZUH_CONF_PATH, 'r') as f:
+            content = f.read()
+
+        # Only act when two root blocks are present
+        if content.count('</ossec_config>') < 2:
+            return
+
+        # Remove the boundary between the two blocks: </ossec_config>...<ossec_config>
+        import re
+        fixed = re.sub(r'</ossec_config>\s*<ossec_config>', '', content, count=1)
+
+        with open(WAZUH_CONF_PATH, 'w') as f:
+            f.write(fixed)
+    except OSError:
+        # Not installed or no permission — tests will fail on their own if needed
+        pass

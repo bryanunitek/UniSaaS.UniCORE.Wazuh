@@ -1,7 +1,6 @@
 /*
  * Wazuh content manager.
- * Copyright (C) 2015, Wazuh Inc.
- * May 1, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -25,7 +24,7 @@ extern "C"
 {
 #endif
 
-#include "common/commonDefs.h"
+#include "commonDefs.h"
 
     EXPORTED void content_manager_start(full_log_fnc_t callbackLog);
 

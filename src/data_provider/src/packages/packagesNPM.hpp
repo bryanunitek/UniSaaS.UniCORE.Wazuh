@@ -1,7 +1,6 @@
 /*
  * Wazuh data provider.
- * Copyright (C) 2015, Wazuh Inc.
- * July 11, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,7 +11,9 @@
 #ifndef _PACKAGES_NPM_HPP
 #define _PACKAGES_NPM_HPP
 
-#include "fileSystem.hpp"
+#include <ifilesystem_wrapper.hpp>
+#include <filesystem_wrapper.hpp>
+
 #include "stdFileSystemHelper.hpp"
 #include "json.hpp"
 #include "packageMetadataFile.hpp"
@@ -21,19 +22,22 @@
 #include <fstream>
 #include <iostream>
 #include <set>
+#include <memory>
 
-template<typename TFileSystem = RealFileSystem, typename TJsonReader = PackageMetadataJsonReader>
+template<typename TJsonReader = PackageMetadataJsonReader>
 class NPM final
-    : public TFileSystem
-    , public TJsonReader
+    : public TJsonReader
 {
+    private:
+        std::unique_ptr<IFileSystemWrapper> m_fileSystemWrapper;
+
         void parsePackage(const std::filesystem::path& folderPath, std::function<void(nlohmann::json&)>& callback)
         {
             // Map to match fields
             static const std::map<std::string, std::string> NPM_FIELDS
             {
                 {"name", "name"},
-                {"version", "version"},
+                {"version", "version_"},
                 {"description", "description"},
                 {"homepage", "source"},
             };
@@ -41,29 +45,28 @@ class NPM final
 
             try
             {
-                // Only read regular files of a bounded size
-                if (TFileSystem::exists(path) &&
-                        (!TFileSystem::is_regular_file(path) || TFileSystem::file_size(path) > PACKAGE_METADATA_MAX_FILE_SIZE))
+                // Only read regular files; the reader also enforces the size limit on the opened file
+                if (m_fileSystemWrapper->exists(path) && !m_fileSystemWrapper->is_regular_file(path))
                 {
                     std::cerr << "Skipping NPM package metadata: " << path.string()
-                              << ", not a regular file within the size limit" << std::endl;
+                              << ", not a regular file" << std::endl;
                 }
-                else if (TFileSystem::is_regular_file(path))
+                else if (m_fileSystemWrapper->is_regular_file(path))
                 {
                     // Read json from filesystem path.
                     const auto packageJson = TJsonReader::readJson(path);
                     nlohmann::json packageInfo;
 
-                    packageInfo["groups"] = UNKNOWN_VALUE;
+                    packageInfo["category"] = UNKNOWN_VALUE;
                     packageInfo["description"] = UNKNOWN_VALUE;
                     packageInfo["architecture"] = UNKNOWN_VALUE;
-                    packageInfo["format"] = "npm";
+                    packageInfo["type"] = "npm";
                     packageInfo["source"] = UNKNOWN_VALUE;
-                    packageInfo["location"] = path.string();
+                    packageInfo["path"] = path.string();
                     packageInfo["priority"] = UNKNOWN_VALUE;
                     packageInfo["size"] = 0;
                     packageInfo["vendor"] = UNKNOWN_VALUE;
-                    packageInfo["install_time"] = UNKNOWN_VALUE;
+                    packageInfo["installed"] = UNKNOWN_VALUE;
                     // The multiarch field won't have a default value
 
                     // Iterate over fields
@@ -75,7 +78,7 @@ class NPM final
                         }
                     }
 
-                    if (packageInfo.contains("name") && packageInfo.contains("version"))
+                    if (packageInfo.contains("name") && packageInfo.contains("version_"))
                     {
                         callback(packageInfo);
                     }
@@ -84,6 +87,24 @@ class NPM final
             catch (const std::exception& e)
             {
                 std::cerr << "Error reading NPM package: " << path.string() << ", " << e.what() << std::endl;
+            }
+        }
+
+        void exploreScopeFolder(const std::filesystem::path& scopeFolder, std::function<void(nlohmann::json&)>& callback)
+        {
+            try
+            {
+                for (const auto& packageFolder : m_fileSystemWrapper->list_directory(scopeFolder))
+                {
+                    if (m_fileSystemWrapper->is_directory(packageFolder))
+                    {
+                        parsePackage(packageFolder, callback);
+                    }
+                }
+            }
+            catch (const std::exception& e)
+            {
+                std::cerr << "Error reading NPM scope folder: " << scopeFolder.string() << ", " << e.what() << std::endl;
             }
         }
 
@@ -97,13 +118,20 @@ class NPM final
                     // Exist and is a directory
                     const auto nodeModulesFolder {std::filesystem::path(expandedPath) / "node_modules"};
 
-                    if (TFileSystem::exists(nodeModulesFolder))
+                    if (m_fileSystemWrapper->exists(nodeModulesFolder))
                     {
-                        for (const auto& packageFolder : TFileSystem::directory_iterator(nodeModulesFolder))
+                        for (const auto& packageFolder : m_fileSystemWrapper->list_directory(nodeModulesFolder))
                         {
-                            if (TFileSystem::is_directory(packageFolder))
+                            if (m_fileSystemWrapper->is_directory(packageFolder))
                             {
-                                parsePackage(packageFolder, callback);
+                                if (std::filesystem::path(packageFolder).filename().native().rfind('@', 0) == 0)
+                                {
+                                    exploreScopeFolder(packageFolder, callback);
+                                }
+                                else
+                                {
+                                    parsePackage(packageFolder, callback);
+                                }
                             }
                         }
                     }
@@ -116,7 +144,10 @@ class NPM final
         }
 
     public:
-        NPM() = default;
+        NPM(std::unique_ptr<IFileSystemWrapper> fileSystemWrapper = nullptr)
+            : m_fileSystemWrapper(fileSystemWrapper ? std::move(fileSystemWrapper) : std::make_unique<file_system::FileSystemWrapper>())
+        {
+        }
         ~NPM() = default;
 
         void getPackages(const std::set<std::string>& osRootFolders, std::function<void(nlohmann::json&)> callback)

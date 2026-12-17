@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -176,3 +176,113 @@ def test_filter_and_sort_bucket_files(bucket_file):
     # Check the order of the files
     assert filtered_sorted_files[0]["Key"] == "AWSLogs/xxxxxxx/Config/us-east-1/2024/05/18/some_log_file_1"
     assert filtered_sorted_files[1]["Key"] == "AWSLogs/xxxxxxx/Config/us-east-1/2024/05/19/some_log_file_2"
+
+
+def test_aws_config_bucket_format_created_date():
+    """Test '_format_created_date' returns date in DB_DATE_FORMAT ('%Y%m%d')."""
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    assert instance._format_created_date('2023/1/1') == '20230101'
+
+
+def test_filter_bucket_files_yields_all_files_when_only_logs_after_is_none():
+    """Test '_filter_bucket_files' yields all files sorted by date when only_logs_after is None."""
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    assert instance.only_logs_after is None
+
+    result = list(instance._filter_bucket_files(bucket_files))
+
+    assert len(result) == 3
+    assert result[0]["Key"] == "AWSLogs/xxxxxxx/Config/us-east-1/2024/05/17/some_log_file_3"
+    assert result[1]["Key"] == "AWSLogs/xxxxxxx/Config/us-east-1/2024/05/18/some_log_file_1"
+    assert result[2]["Key"] == "AWSLogs/xxxxxxx/Config/us-east-1/2024/05/19/some_log_file_2"
+
+
+@patch('builtins.print')
+@patch('aws_bucket.AWSBucket.reformat_msg')
+def test_aws_config_bucket_reformat_msg_security_groups_unexpected_type_prints_warning(mock_reformat, mock_print):
+    """reformat_msg prints WARNING when securityGroups is neither str, list, nor dict."""
+    event = copy.deepcopy(aws_bucket.AWS_BUCKET_MSG_TEMPLATE)
+    event['aws']['configuration'] = {'securityGroups': 42}
+
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    instance.reformat_msg(event)
+
+    mock_print.assert_called_once()
+    assert 'WARNING' in mock_print.call_args.args[0]
+
+
+@patch('builtins.print')
+@patch('aws_bucket.AWSBucket.reformat_msg')
+def test_aws_config_bucket_reformat_msg_availability_zones_unexpected_type_prints_warning(mock_reformat, mock_print):
+    """reformat_msg prints WARNING when availabilityZones is neither str, list, nor dict."""
+    event = copy.deepcopy(aws_bucket.AWS_BUCKET_MSG_TEMPLATE)
+    event['aws']['configuration'] = {'availabilityZones': 42}
+
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    instance.reformat_msg(event)
+
+    mock_print.assert_called_once()
+    assert 'WARNING' in mock_print.call_args.args[0]
+
+
+@patch('builtins.print')
+@patch('aws_bucket.AWSBucket.reformat_msg')
+def test_aws_config_bucket_reformat_msg_state_unexpected_type_prints_warning(mock_reformat, mock_print):
+    """reformat_msg prints WARNING when state is neither str nor dict."""
+    event = copy.deepcopy(aws_bucket.AWS_BUCKET_MSG_TEMPLATE)
+    event['aws']['configuration'] = {'state': 42}
+
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    instance.reformat_msg(event)
+
+    mock_print.assert_called_once()
+    assert 'WARNING' in mock_print.call_args.args[0]
+
+
+@patch('builtins.print')
+@patch('aws_bucket.AWSBucket.reformat_msg')
+def test_aws_config_bucket_reformat_msg_created_time_invalid_format_prints_warning(mock_reformat, mock_print):
+    """reformat_msg prints WARNING when createdTime string doesn't match the expected datetime format."""
+    event = copy.deepcopy(aws_bucket.AWS_BUCKET_MSG_TEMPLATE)
+    event['aws']['configuration'] = {'createdTime': 'invalid-date-string'}
+
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    instance.reformat_msg(event)
+
+    mock_print.assert_called_once()
+    assert 'WARNING' in mock_print.call_args.args[0]
+
+
+@patch('builtins.print')
+@patch('aws_bucket.AWSBucket.reformat_msg')
+def test_aws_config_bucket_reformat_msg_iam_instance_profile_unexpected_type_prints_warning(mock_reformat, mock_print):
+    """reformat_msg prints WARNING when iamInstanceProfile is neither str nor dict."""
+    event = copy.deepcopy(aws_bucket.AWS_BUCKET_MSG_TEMPLATE)
+    event['aws']['configuration'] = {'iamInstanceProfile': 42}
+
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    instance.reformat_msg(event)
+
+    mock_print.assert_called_once()
+    assert 'WARNING' in mock_print.call_args.args[0]
+
+
+@pytest.mark.parametrize('only_logs_after', [None, datetime(2024, 5, 18)])
+def test_filter_and_sort_bucket_files_without_valid_date(only_logs_after):
+    """Test '_filter_bucket_files' sorts the files without a valid date last instead of failing, so they reach the
+    check that skips them, or leaves them out when only_logs_after is set."""
+    instance = utils.get_mocked_bucket(class_=config.AWSConfigBucket)
+    instance.only_logs_after = only_logs_after
+    invalid_files = [
+        {"Key": "AWSLogs/xxxxxxx/Config/us-east-1/2024/99/99/some_log_file_4", "LastModified": datetime(2024, 5, 19)},
+        {"Key": "AWSLogs/xxxxxxx/Config/us-east-1/zzzz/some_log_file_5", "LastModified": datetime(2024, 5, 19)},
+    ]
+
+    filtered_sorted_files = [file['Key'] for file in instance._filter_bucket_files(invalid_files + bucket_files)]
+
+    expected = [file['Key'] for file in sorted(bucket_files, key=lambda file: file['Key'])]
+    if only_logs_after:
+        assert filtered_sorted_files == expected[1:]
+    else:
+        assert filtered_sorted_files == expected + [file['Key'] for file in invalid_files]
+

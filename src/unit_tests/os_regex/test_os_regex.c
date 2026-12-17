@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,8 +14,8 @@
 #include <string.h>
 #include <stdint.h>
 
-#include "../../os_regex/os_regex.h"
-#include "../../os_regex/os_regex_internal.h"
+#include "os_regex.h"
+#include "os_regex_internal.h"
 #include "../wrappers/common.h"
 
 // Tests

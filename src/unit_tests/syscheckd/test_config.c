@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,13 +14,14 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../syscheckd/include/syscheck.h"
-#include "../config/syscheck-config.h"
+#include "syscheck.h"
+#include "syscheck-config.h"
 
 #include "../wrappers/common.h"
 #include "../wrappers/posix/pthread_wrappers.h"
 #include "../wrappers/wazuh/os_regex/os_regex_wrappers.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
+#include "../rootcheck/include/rootcheck.h"
 
 /* redefinitons/wrapping */
 typedef struct entry_struct_s {
@@ -53,6 +54,13 @@ static int restart_syscheck(void **state)
 }
 
 /* setup and teardown */
+
+// For tests that do not load the global syscheck configuration
+static int teardown_test_mode(void **state) {
+    test_mode = 1;
+
+    return 0;
+}
 
 static int setup_group(void **state) {
     test_mode = 1;
@@ -123,7 +131,6 @@ void test_Read_Syscheck_Config_success(void **state)
     assert_int_equal(syscheck.skip_fs.dev, 1);
     assert_int_equal(syscheck.skip_fs.sys, 1);
     assert_int_equal(syscheck.skip_fs.proc, 1);
-    assert_int_equal(syscheck.scan_on_start, 1);
     assert_int_equal(syscheck.time, 43200);
     assert_non_null(syscheck.ignore);
     assert_non_null(syscheck.ignore_regex);
@@ -145,11 +152,7 @@ void test_Read_Syscheck_Config_success(void **state)
     assert_null(syscheck.realtime);
     assert_int_equal(syscheck.audit_healthcheck, 1);
     assert_int_equal(syscheck.process_priority, 10);
-    assert_int_equal(syscheck.allow_remote_prefilter_cmd, true);
-    assert_non_null(syscheck.prefilter_cmd);    // It should be a valid binary absolute path
     assert_int_equal(syscheck.sync_interval, 600);
-    assert_int_equal(syscheck.sync_queue_size, 16384);
-    assert_int_equal(syscheck.sync_thread_pool, 1);
     assert_int_equal(syscheck.max_eps, 200);
     assert_int_equal(syscheck.disk_quota_enabled, true);
     assert_int_equal(syscheck.disk_quota_limit, 1024 * 1024);
@@ -200,7 +203,6 @@ void test_Read_Syscheck_Config_undefined(void **state)
     assert_int_equal(syscheck.skip_fs.dev, 0);
     assert_int_equal(syscheck.skip_fs.sys, 0);
     assert_int_equal(syscheck.skip_fs.proc, 0);
-    assert_int_equal(syscheck.scan_on_start, 0);
     assert_int_equal(syscheck.time, 43200);
     assert_null(syscheck.ignore);
     assert_null(syscheck.ignore_regex);
@@ -215,11 +217,7 @@ void test_Read_Syscheck_Config_undefined(void **state)
     assert_null(syscheck.realtime);
     assert_int_equal(syscheck.audit_healthcheck, 0);
     assert_int_equal(syscheck.process_priority, 10);
-    assert_int_equal(syscheck.allow_remote_prefilter_cmd, false);
-    assert_null(syscheck.prefilter_cmd);
     assert_int_equal(syscheck.sync_interval, 600);
-    assert_int_equal(syscheck.sync_queue_size, 16384);
-    assert_int_equal(syscheck.sync_thread_pool, 1);
     assert_int_equal(syscheck.max_eps, 200);
     assert_int_equal(syscheck.disk_quota_enabled, true);
     assert_int_equal(syscheck.disk_quota_limit, 2 * 1024 * 1024);
@@ -254,7 +252,6 @@ void test_Read_Syscheck_Config_unparsed(void **state)
     assert_int_equal(syscheck.skip_fs.dev, 1);
     assert_int_equal(syscheck.skip_fs.sys, 1);
     assert_int_equal(syscheck.skip_fs.proc, 1);
-    assert_int_equal(syscheck.scan_on_start, 1);
     assert_int_equal(syscheck.time, 43200);
     assert_null(syscheck.ignore);
     assert_null(syscheck.ignore_regex);
@@ -270,11 +267,7 @@ void test_Read_Syscheck_Config_unparsed(void **state)
     assert_null(syscheck.realtime);
     assert_int_equal(syscheck.audit_healthcheck, 1);
     assert_int_equal(syscheck.process_priority, 10);
-    assert_int_equal(syscheck.allow_remote_prefilter_cmd, false);
-    assert_null(syscheck.prefilter_cmd);
     assert_int_equal(syscheck.sync_interval, 300);
-    assert_int_equal(syscheck.sync_queue_size, 16384);
-    assert_int_equal(syscheck.sync_thread_pool, 1);
     assert_int_equal(syscheck.max_eps, 50);
     assert_int_equal(syscheck.disk_quota_enabled, true);
     assert_int_equal(syscheck.disk_quota_limit, 1024 * 1024);
@@ -282,6 +275,92 @@ void test_Read_Syscheck_Config_unparsed(void **state)
     assert_int_equal(syscheck.file_size_limit, 50 * 1024);
     assert_int_equal(syscheck.diff_folder_size, 0);
 }
+
+void test_Read_Syscheck_Config_invalid_diff_limit(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_string(__wrap__mwarn, formatted_msg, "(1235): Invalid value for element 'limit': 1.5GB.");
+    expect_string(__wrap__mwarn, formatted_msg, "(1235): Invalid value for element 'limit': 50 MB.");
+
+    Read_Syscheck_Config("test_syscheck_invalid_diff_limit.conf");
+
+    assert_int_equal(syscheck.disk_quota_limit, 1024 * 1024);
+    assert_int_equal(syscheck.file_size_limit, 50 * 1024);
+    assert_non_null(syscheck.nodiff);
+    assert_string_equal(syscheck.nodiff[0], "/etc/secret.conf");
+}
+
+void test_Read_Syscheck_Config_diff_nodiff_mixed(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+
+    Read_Syscheck_Config("test_syscheck_diff_nodiff_mixed.conf");
+
+    assert_non_null(syscheck.nodiff);
+    assert_string_equal(syscheck.nodiff[0], "/etc/a.conf");
+    assert_string_equal(syscheck.nodiff[1], "/etc/b.conf");
+    assert_string_equal(syscheck.nodiff[2], "/etc/c.conf");
+    assert_null(syscheck.nodiff[3]);
+
+    assert_non_null(syscheck.nodiff_regex);
+    assert_non_null(syscheck.nodiff_regex[0]);
+    assert_non_null(syscheck.nodiff_regex[1]);
+    assert_non_null(syscheck.nodiff_regex[2]);
+    assert_null(syscheck.nodiff_regex[3]);
+}
+
+#ifdef TEST_WINAGENT
+void test_Read_Syscheck_Config_registry_wildcards(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+
+    assert_int_equal(Read_Syscheck_Config("test_syscheck_registry_wildcards.conf"), 0);
+
+    // The wildcard is kept as a pattern per arch, and only the explicit entry is in the registry list
+    assert_non_null(syscheck.registry_wildcards);
+    assert_string_equal(syscheck.registry_wildcards[0].entry, "HKEY_LOCAL_MACHINE\\Software\\fim17-w?ld\\*");
+    assert_int_equal(syscheck.registry_wildcards[0].arch, ARCH_64BIT);
+    assert_string_equal(syscheck.registry_wildcards[0].tag, "fim17");
+    assert_int_equal(syscheck.registry_wildcards[0].diff_size_limit, syscheck.file_size_limit);
+    assert_string_equal(syscheck.registry_wildcards[1].entry, "HKEY_LOCAL_MACHINE\\Software\\fim17-w?ld\\*");
+    assert_int_equal(syscheck.registry_wildcards[1].arch, ARCH_32BIT);
+    assert_null(syscheck.registry_wildcards[2].entry);
+
+    assert_string_equal(syscheck.registry[0].entry, "HKEY_LOCAL_MACHINE\\Software\\Explicit");
+    assert_int_equal(syscheck.registry[0].arch, ARCH_32BIT);
+    assert_int_equal(syscheck.registry[0].wildcard, 0);
+    assert_null(syscheck.registry[1].entry);
+}
+
+void test_Test_Syscheck_registry_wildcards(void **state)
+{
+    (void) state;
+
+    // Free_Syscheck() cleans the directories list
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    // Initializes and frees a configuration on the stack, as for a shared configuration pushed by the manager
+    assert_int_equal(Test_Syscheck("test_syscheck_registry_wildcards.conf"), 0);
+}
+#endif
 
 void test_read_data_unit_short_values(void **state)
 {
@@ -318,11 +397,11 @@ void test_getSyscheckConfig(void **state)
     assert_int_equal(cJSON_GetArraySize(ret), 1);
 
     cJSON *sys_items = cJSON_GetObjectItem(ret, "syscheck");
-    #if defined(TEST_SERVER) || defined(TEST_AGENT)
-    assert_int_equal(cJSON_GetArraySize(sys_items), 21);
-    #elif defined(TEST_WINAGENT)
-    assert_int_equal(cJSON_GetArraySize(sys_items), 29);
-    #endif
+#if defined(TEST_AGENT)
+    assert_int_equal(cJSON_GetArraySize(sys_items), 18);
+#elif defined(TEST_WINAGENT)
+    assert_int_equal(cJSON_GetArraySize(sys_items), 26);
+#endif
 
     cJSON *disabled = cJSON_GetObjectItem(sys_items, "disabled");
     assert_string_equal(cJSON_GetStringValue(disabled), "no");
@@ -357,14 +436,12 @@ void test_getSyscheckConfig(void **state)
     assert_string_equal(cJSON_GetStringValue(skip_sys), "yes");
     cJSON *skip_proc = cJSON_GetObjectItem(sys_items, "skip_proc");
     assert_string_equal(cJSON_GetStringValue(skip_proc), "yes");
-    cJSON *scan_on_start = cJSON_GetObjectItem(sys_items, "scan_on_start");
-    assert_string_equal(cJSON_GetStringValue(scan_on_start), "yes");
 
     cJSON *sys_dir = cJSON_GetObjectItem(sys_items, "directories");
 
-#if defined(TEST_SERVER) || defined(TEST_AGENT)
+#if defined(TEST_AGENT)
     assert_int_equal(cJSON_GetArraySize(sys_dir), 6);
-    #elif defined(TEST_WINAGENT)
+#elif defined(TEST_WINAGENT)
     assert_int_equal(cJSON_GetArraySize(sys_dir), 13);
 #endif
 
@@ -373,9 +450,9 @@ void test_getSyscheckConfig(void **state)
     assert_int_equal(cJSON_GetArraySize(sys_nodiff), 1);
 
     cJSON *sys_ignore = cJSON_GetObjectItem(sys_items, "ignore");
-#if defined(TEST_SERVER) || defined(TEST_AGENT)
+#if defined(TEST_AGENT)
     assert_int_equal(cJSON_GetArraySize(sys_ignore), 12);
-    #elif defined(TEST_WINAGENT)
+#elif defined(TEST_WINAGENT)
     assert_int_equal(cJSON_GetArraySize(sys_ignore), 2);
 #endif
 
@@ -410,15 +487,6 @@ void test_getSyscheckConfig(void **state)
     assert_string_equal(cJSON_GetStringValue(whodata_provider), "audit");
 #endif
 
-    cJSON *allow_remote_prefilter_cmd = cJSON_GetObjectItem(sys_items, "allow_remote_prefilter_cmd");
-    assert_string_equal(cJSON_GetStringValue(allow_remote_prefilter_cmd), "yes");
-    cJSON *prefilter_cmd = cJSON_GetObjectItem(sys_items, "prefilter_cmd");
-#ifndef TEST_WINAGENT
-    assert_string_equal(cJSON_GetStringValue(prefilter_cmd), "/bin/ls");
-#else
-    assert_string_equal(cJSON_GetStringValue(prefilter_cmd), "c:\\windows\\system32\\cmd.exe");
-#endif
-
     cJSON *sys_synchronization = cJSON_GetObjectItem(sys_items, "synchronization");
     cJSON *synchronization_enabled = cJSON_GetObjectItem(sys_synchronization, "enabled");
     assert_string_equal(cJSON_GetStringValue(synchronization_enabled), "yes");
@@ -427,11 +495,10 @@ void test_getSyscheckConfig(void **state)
 
     cJSON *sys_max_eps = cJSON_GetObjectItem(sys_items, "max_eps");
     assert_int_equal(sys_max_eps->valueint, 200);
+    cJSON *sys_notify_first_scan = cJSON_GetObjectItem(sys_items, "notify_first_scan");
+    assert_string_equal(cJSON_GetStringValue(sys_notify_first_scan), "no");
     cJSON *sys_process_priority = cJSON_GetObjectItem(sys_items, "process_priority");
     assert_int_equal(sys_process_priority->valueint, 10);
-
-    cJSON *database = cJSON_GetObjectItem(sys_items, "database");
-    assert_string_equal(cJSON_GetStringValue(database), "disk");
 }
 
 void test_getSyscheckConfig_no_audit(void **state)
@@ -457,9 +524,9 @@ void test_getSyscheckConfig_no_audit(void **state)
 
     cJSON *sys_items = cJSON_GetObjectItem(ret, "syscheck");
     #ifndef TEST_WINAGENT
-    assert_int_equal(cJSON_GetArraySize(sys_items), 17);
+    assert_int_equal(cJSON_GetArraySize(sys_items), 15);
     #else
-    assert_int_equal(cJSON_GetArraySize(sys_items), 21);
+    assert_int_equal(cJSON_GetArraySize(sys_items), 19);
     #endif
 
     cJSON *disabled = cJSON_GetObjectItem(sys_items, "disabled");
@@ -495,8 +562,6 @@ void test_getSyscheckConfig_no_audit(void **state)
     assert_string_equal(cJSON_GetStringValue(skip_sys), "no");
     cJSON *skip_proc = cJSON_GetObjectItem(sys_items, "skip_proc");
     assert_string_equal(cJSON_GetStringValue(skip_proc), "no");
-    cJSON *scan_on_start = cJSON_GetObjectItem(sys_items, "scan_on_start");
-    assert_string_equal(cJSON_GetStringValue(scan_on_start), "no");
 
     cJSON *sys_dir = cJSON_GetObjectItem(sys_items, "directories");
 #ifndef TEST_WINAGENT
@@ -532,19 +597,11 @@ void test_getSyscheckConfig_no_audit(void **state)
     assert_int_equal(cJSON_GetArraySize(win_registry_ignore_regex), 1);
 #endif
 
-    cJSON *allow_remote_prefilter_cmd = cJSON_GetObjectItem(sys_items, "allow_remote_prefilter_cmd");
-    assert_string_equal(cJSON_GetStringValue(allow_remote_prefilter_cmd), "no");
-    cJSON *prefilter_cmd = cJSON_GetObjectItem(sys_items, "prefilter_cmd");
-    assert_null(prefilter_cmd);
-
     cJSON *sys_synchronization = cJSON_GetObjectItem(sys_items, "synchronization");
     cJSON *synchronization_enabled = cJSON_GetObjectItem(sys_synchronization, "enabled");
     assert_string_equal(cJSON_GetStringValue(synchronization_enabled), "no");
     cJSON *synchronization_interval = cJSON_GetObjectItem(sys_synchronization, "interval");
     assert_int_equal(synchronization_interval->valueint, 600);
-
-    cJSON *database = cJSON_GetObjectItem(sys_items, "database");
-    assert_string_equal(cJSON_GetStringValue(database), "memory");
 }
 
 #ifndef TEST_WINAGENT
@@ -586,7 +643,7 @@ void test_getSyscheckConfig_no_directories(void **state)
     assert_int_equal(cJSON_GetArraySize(ret), 1);
 
     cJSON *sys_items = cJSON_GetObjectItem(ret, "syscheck");
-    assert_int_equal(cJSON_GetArraySize(sys_items), 18);
+    assert_int_equal(cJSON_GetArraySize(sys_items), 16);
     cJSON *disabled = cJSON_GetObjectItem(sys_items, "disabled");
     assert_string_equal(cJSON_GetStringValue(disabled), "yes");
     cJSON *frequency = cJSON_GetObjectItem(sys_items, "frequency");
@@ -627,27 +684,22 @@ void test_getSyscheckConfig_no_directories(void **state)
     assert_string_equal(cJSON_GetStringValue(skip_sys), "yes");
     cJSON *skip_proc = cJSON_GetObjectItem(sys_items, "skip_proc");
     assert_string_equal(cJSON_GetStringValue(skip_proc), "yes");
-    cJSON *scan_on_start = cJSON_GetObjectItem(sys_items, "scan_on_start");
-    assert_string_equal(cJSON_GetStringValue(scan_on_start), "yes");
     cJSON *windows_audit_interval = cJSON_GetObjectItem(sys_items, "windows_audit_interval");
     assert_int_equal(windows_audit_interval->valueint, 0);
     cJSON *registry = cJSON_GetObjectItem(sys_items, "registry");
     assert_int_equal(cJSON_GetArraySize(registry), 0);
-    cJSON *allow_remote_prefilter_cmd = cJSON_GetObjectItem(sys_items, "allow_remote_prefilter_cmd");
-    assert_string_equal(cJSON_GetStringValue(allow_remote_prefilter_cmd), "no");
     cJSON *max_eps = cJSON_GetObjectItem(sys_items, "max_eps");
     assert_int_equal(max_eps->valueint, 50);
+    cJSON *notify_first_scan = cJSON_GetObjectItem(sys_items, "notify_first_scan");
+    assert_string_equal(cJSON_GetStringValue(notify_first_scan), "no");
     cJSON *process_priority = cJSON_GetObjectItem(sys_items, "process_priority");
     assert_int_equal(process_priority->valueint, 10);
 
     cJSON *synchronization = cJSON_GetObjectItem(sys_items, "synchronization");
-    assert_int_equal(cJSON_GetArraySize(synchronization), 8);
     cJSON *enabled = cJSON_GetObjectItem(synchronization, "enabled");
     assert_string_equal(cJSON_GetStringValue(enabled), "yes");
     cJSON *interval = cJSON_GetObjectItem(synchronization, "interval");
     assert_int_equal(interval->valueint, 300);
-    cJSON *sync_max_eps = cJSON_GetObjectItem(synchronization, "max_eps");
-    assert_int_equal(sync_max_eps->valueint, 10);
 }
 #endif
 
@@ -677,6 +729,19 @@ void test_SyscheckConf_DirectoriesWithCommas(void **state) {
     #endif
 }
 
+void test_getSyscheckConfig_lock_not_ready(void **state)
+{
+    (void) state;
+
+    /* Windows reaches this in-process and can beat fim_initialize() to it.
+     * Declining is what keeps it off an rwlock nothing has initialized. */
+    __atomic_store_n(&syscheck_directories_lock_ready, 0, __ATOMIC_RELEASE);
+
+    assert_null(getSyscheckConfig());
+
+    syscheck_set_directories_lock_ready();
+}
+
 void test_getSyscheckInternalOptions(void **state)
 {
     (void) state;
@@ -691,6 +756,9 @@ void test_getSyscheckInternalOptions(void **state)
     expect_any_always(__wrap__mdebug1, formatted_msg);
 
     Read_Syscheck_Config("test_syscheck.conf");
+#ifdef __linux__
+    rootcheck.max_pid = 65536;
+#endif
 
     ret = getSyscheckInternalOptions();
     *state = ret;
@@ -700,9 +768,14 @@ void test_getSyscheckInternalOptions(void **state)
     cJSON *items = cJSON_GetObjectItem(ret, "internal");
     assert_int_equal(cJSON_GetArraySize(items), 2);
     cJSON *sys_items = cJSON_GetObjectItem(items, "syscheck");
-    assert_int_equal(cJSON_GetArraySize(sys_items), 6);
+    assert_int_equal(cJSON_GetArraySize(sys_items), 9);
     cJSON *root_items = cJSON_GetObjectItem(items, "rootcheck");
+#ifdef __linux__
+    assert_int_equal(cJSON_GetArraySize(root_items), 2);
+    assert_int_equal(cJSON_GetObjectItem(root_items, "max_pid")->valueint, 65536);
+#else
     assert_int_equal(cJSON_GetArraySize(root_items), 1);
+#endif
 }
 
 void test_fim_create_directory_add_new_entry(void **state) {
@@ -915,15 +988,26 @@ void test_fim_adjust_path_convert_system32 (void **state) {
 }
 
 int main(void) {
+    /* getSyscheckConfig() declines until fim_initialize() publishes this.
+     * fim_initialize() does this once directories_lock is real. */
+    syscheck_set_directories_lock_ready();
+
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_success, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_undefined, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_unparsed, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid_diff_limit, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_diff_nodiff_mixed, setup_read_config, restart_syscheck),
+#ifdef TEST_WINAGENT
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_wildcards, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Test_Syscheck_registry_wildcards, setup_read_config, teardown_test_mode),
+#endif
         cmocka_unit_test(test_read_data_unit_short_values),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig_no_audit, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig_no_directories, setup_read_config, restart_syscheck),
+        cmocka_unit_test(test_getSyscheckConfig_lock_not_ready),
         cmocka_unit_test_setup_teardown(test_getSyscheckInternalOptions, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_SyscheckConf_DirectoriesWithCommas, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_fim_create_directory_add_new_entry, setup_entry, teardown_entry),

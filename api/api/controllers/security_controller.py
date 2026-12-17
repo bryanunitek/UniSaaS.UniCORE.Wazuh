@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -18,10 +18,8 @@ from api.models.base_model_ import Body
 from api.models.configuration_model import SecurityConfigurationModel
 from api.models.security_model import (CreateUserModel, PolicyModel, RoleModel,
                                        RuleModel, UpdateUserModel)
-from api.util import (deprecate_endpoint, parse_api_param, raise_if_exc,
-                      remove_nones_to_dict)
-from wazuh import security, __version__
-from wazuh.core.cluster.control import get_system_nodes_or_none
+from api.util import parse_api_param, raise_if_exc, remove_nones_to_dict
+from wazuh import security
 from wazuh.core.cluster.dapi.dapi import DistributedAPI
 from wazuh.core.exception import WazuhException, WazuhPermissionError
 from wazuh.core.results import AffectedItemsWazuhResult, WazuhResult
@@ -30,50 +28,6 @@ from wazuh.rbac import preprocessor
 
 logger = logging.getLogger('wazuh-api')
 auth_re = re.compile(r'basic (.*)', re.IGNORECASE)
-
-
-@deprecate_endpoint(link=f'https://documentation.wazuh.com/{__version__}/user-manual/api/reference.html#'
-                         f'operation/api.controllers.security_controller.login_user')
-async def deprecated_login_user(user: str, raw: bool = False) -> ConnexionResponse:
-    """User/password authentication to get an access token.
-    This method should be called to get an API token. This token will expire at some time.
-
-    Parameters
-    ----------
-    user : str
-        Name of the user who wants to be authenticated.
-    raw : bool, optional
-        Respond in raw format. Default `False`
-
-    Returns
-    -------
-    ConnexionResponse
-        Raw or JSON response with the generated access token.
-    """
-    await settle_login_attempt(request)
-    f_kwargs = {'user_id': user}
-
-    dapi = DistributedAPI(f=preprocessor.get_permissions,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='local_master',
-                          is_async=False,
-                          logger=logger
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    token = None
-    try:
-        token = generate_token(user_id=user, data=data.dikt)
-    except WazuhException as e:
-        raise_if_exc(e)
-
-    return ConnexionResponse(body=token,
-                             content_type='text/plain',
-                             status_code=200) if raw else \
-           ConnexionResponse(body=dumps(WazuhResult({'data': TokenResponseModel(token=token)})),
-                             content_type=JSON_CONTENT_TYPE,
-                             status_code=200)
-
 
 async def login_user(user: str, raw: bool = False) -> ConnexionResponse:
     """User/password authentication to get an access token.
@@ -104,7 +58,8 @@ async def login_user(user: str, raw: bool = False) -> ConnexionResponse:
 
     token = None
     try:
-        token = generate_token(user_id=user, data=data.dikt)
+        token = await generate_token(issued_at_ms=request.context['token_info']['auth_time_ms'],
+                                     user_id=user, data=data.dikt)
     except WazuhException as e:
         raise_if_exc(e)
 
@@ -134,6 +89,10 @@ async def run_as_login(user: str, raw: bool = False) -> ConnexionResponse:
         Raw or JSON response with the generated access token.
     """
     await settle_login_attempt(request)
+    Body.validate_content_type(request, expected_content_type=JSON_CONTENT_TYPE)
+    # The request body validator rejects anything that is not a JSON object, so this is always a
+    # dict. It must never be None: `remove_nones_to_dict` would drop the key and `get_permissions`
+    # would fall back to the account's statically linked roles instead of resolving the context.
     auth_context = await request.json()
     f_kwargs = {'user_id': user, 'auth_context': auth_context}
 
@@ -147,7 +106,8 @@ async def run_as_login(user: str, raw: bool = False) -> ConnexionResponse:
 
     token = None
     try:
-        token = generate_token(user_id=user, data=data.dikt, auth_context=auth_context)
+        token = await generate_token(issued_at_ms=request.context['token_info']['auth_time_ms'],
+                                     user_id=user, data=data.dikt, auth_context=auth_context)
     except WazuhException as e:
         raise_if_exc(e)
 
@@ -226,10 +186,16 @@ async def logout_user(pretty: bool = False, wait_for_complete: bool = False) -> 
         API response.
     """
 
+    # A run_as token names the account that called the run_as login, shared by every end user it
+    # logs in: its authorization context is what identifies the current user.
+    token_info = request.context['token_info']
+    f_kwargs = {'run_as': token_info['run_as'], 'hash_auth_context': token_info.get('hash_auth_context')}
+
     dapi = DistributedAPI(f=security.revoke_current_user_tokens,
+                          f_kwargs=f_kwargs,
                           request_type='local_master',
                           is_async=False,
-                          current_user=request.context['token_info']['sub'],
+                          current_user=token_info['sub'],
                           wait_for_complete=wait_for_complete,
                           logger=logger
                           )
@@ -313,7 +279,9 @@ async def edit_run_as(user_id: str, allow_run_as: bool, pretty: bool = False,
     ConnexionResponse
         API response.
     """
-    f_kwargs = {'user_id': user_id, 'allow_run_as': allow_run_as}
+    f_kwargs = {'user_id': user_id, 'allow_run_as': allow_run_as,
+                'current_user': request.context['token_info']['sub'],
+                'run_as': request.context['token_info']['run_as']}
 
     dapi = DistributedAPI(f=security.edit_run_as,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
@@ -381,7 +349,8 @@ async def update_user(user_id: str, pretty: bool = False, wait_for_complete: boo
     f_kwargs = await UpdateUserModel.get_kwargs(request,
                                                 additional_kwargs=
                                                 {'user_id': user_id,
-                                                  'current_user': request.context['token_info']['sub']})
+                                                  'current_user': request.context['token_info']['sub'],
+                                                  'run_as': request.context['token_info']['run_as']})
 
     dapi = DistributedAPI(f=security.update_user,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
@@ -1204,16 +1173,13 @@ async def revoke_all_tokens(pretty: bool = False) -> ConnexionResponse:
     """
     f_kwargs = {}
 
-    nodes = await get_system_nodes_or_none()
     dapi = DistributedAPI(f=security.wrapper_revoke_tokens,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master' if nodes is not None else 'local_any',
+                          request_type='local_master',
                           is_async=False,
-                          broadcasting=nodes is not None,
                           wait_for_complete=True,
                           logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
+                          rbac_permissions=request.context['token_info']['rbac_policies']
                           )
     data = raise_if_exc(await dapi.distribute_function())
     if type(data) == AffectedItemsWazuhResult and len(data.affected_items) == 0:
@@ -1254,15 +1220,16 @@ async def get_security_config(pretty: bool = False, wait_for_complete: bool = Fa
 
 
 async def security_revoke_tokens():
-    """Revokes all tokens on all nodes after a change in security configuration."""
-    nodes = await get_system_nodes_or_none()
+    """Revokes all tokens after a change in security configuration.
+
+    Tokens only exist on the master node, since the API daemon does not run on
+    worker nodes and their RBAC database is never initialized.
+    """
     dapi = DistributedAPI(f=revoke_tokens,
-                          request_type='distributed_master' if nodes is not None else 'local_any',
+                          request_type='local_master',
                           is_async=False,
                           wait_for_complete=True,
-                          broadcasting=nodes is not None,
-                          logger=logger,
-                          nodes=nodes
+                          logger=logger
                           )
     raise_if_exc(await dapi.distribute_function())
 

@@ -1,5 +1,11 @@
 #!/bin/bash
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
+
+# Testing-only flag to bypass the manager reachability check (used by WPK
+# smoke tests that upgrade without a real manager available).
+if [ "$1" = "--skip-manager-check" ]; then
+    export WAZUH_UPGRADE_TEST_SKIP_MANAGER_CHECK=1
+fi
 
 clean_upgrade_dir() {
     for file in ./var/upgrade/*; do

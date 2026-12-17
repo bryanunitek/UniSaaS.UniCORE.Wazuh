@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * November 3, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -93,7 +92,10 @@ class BSDPortWrapper final : public IPortWrapper
                 getnameinfo(reinterpret_cast<sockaddr*>(&socketAddressIn), sizeof(socketAddressIn), ipAddress, sizeof(ipAddress), nullptr, 0, NI_NUMERICHOST);
             }
 
-            return Utils::substrOnFirstOccurrence(ipAddress, "%");
+            std::string result = Utils::substrOnFirstOccurrence(ipAddress, "%");
+            // Sanitize IPv6 addresses by replacing ":::" with "::"
+            Utils::replaceAll(result, ":::", "::");
+            return result;
         }
         int32_t localPort() const override
         {
@@ -119,7 +121,10 @@ class BSDPortWrapper final : public IPortWrapper
                 getnameinfo(reinterpret_cast<sockaddr*>(&socketAddressIn), sizeof(socketAddressIn), ipAddress, sizeof(ipAddress), nullptr, 0, NI_NUMERICHOST);
             }
 
-            return Utils::substrOnFirstOccurrence(ipAddress, "%");
+            std::string result = Utils::substrOnFirstOccurrence(ipAddress, "%");
+            // Sanitize IPv6 addresses by replacing ":::" with "::"
+            Utils::replaceAll(result, ":::", "::");
+            return result;
         }
         int32_t remotePort() const override
         {

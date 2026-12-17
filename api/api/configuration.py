@@ -1,33 +1,22 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import copy
-import datetime
-import logging
 import os
-import signal
 from typing import Dict, Tuple, Any, List
 
 import yaml
-from cryptography import x509
-from cryptography.hazmat.backends import default_backend as crypto_default_backend
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
 from jsonschema import validate, ValidationError
 
-import wazuh.core.utils as core_utils
 from api.api_exception import APIError
-from api.constants import CONFIG_FILE_PATH, SECURITY_CONFIG_PATH, API_SSL_PATH
+from api.constants import CONFIG_FILE_PATH, SECURITY_CONFIG_PATH, CERTS_PATH
 from api.validator import api_config_schema, security_config_schema
 
-CACHE_DEPRECATED_MESSAGE = 'The `cache` API configuration option was deprecated in {release} and will be removed ' \
-                           'in the next minor release.'
-
-# Fields that must preserve case sensitivity when converting to lowercase
-PRESERVE_CASE_SENSITIVITY_FIELDS = {'https.key', 'https.cert', 'https.ca'}
+# Fields that must preserve case sensitivity when converting to lowercase: file paths, and the
+# OpenSSL cipher list, whose keywords are case-sensitive (`!kRSA` excludes RSA key exchange,
+# `!KRSA` is unknown and silently dropped)
+PRESERVE_CASE_SENSITIVITY_FIELDS = {'https.key', 'https.cert', 'https.ca', 'https.ssl_ciphers'}
 
 default_security_configuration = {
     "auth_token_exp_timeout": 900,
@@ -37,8 +26,6 @@ default_security_configuration = {
 default_api_configuration = {
     "host": ["0.0.0.0", "::"],
     "port": 55000,
-    "drop_privileges": True,
-    "experimental_features": False,
     "max_upload_size": 10485760,
     "auth_context_max_payload_size": 65536,
     "authentication_pool_size": 2,
@@ -47,11 +34,10 @@ default_api_configuration = {
     },
     "https": {
         "enabled": True,
-        "key": "server.key",
-        "cert": "server.crt",
+        "key": "apid-key.pem",
+        "cert": "apid.pem",
         "use_ca": False,
-        "ca": "ca.crt",
-        "ssl_protocol": "auto",
+        "ca": "root-ca.pem",
         "ssl_ciphers": ""
     },
     "logs": {
@@ -72,24 +58,10 @@ default_api_configuration = {
     "access": {
         "max_login_attempts": 50,
         "block_time": 300,
-        "max_request_per_minute": 300
+        "max_request_per_minute": 300,
+        "max_unauthenticated_request_per_minute": 10
     },
     "upload_configuration": {
-        "remote_commands": {
-            "localfile": {
-                "allow": True,
-                "exceptions": []
-            },
-            "wodle_command": {
-                "allow": True,
-                "exceptions": []
-            }
-        },
-        "limits": {
-            "eps": {
-                "allow": True
-            }
-        },
         "agents": {
             "allow_higher_versions": {
                 "allow": True
@@ -97,14 +69,6 @@ default_api_configuration = {
         },
         "indexer": {
             "allow": True
-        },
-        "integrations": {
-            "virustotal": {
-                "public_key": {
-                    "allow": True,
-                    "minimum_quota": 240
-                }
-            }
         }
     }
 }
@@ -200,84 +164,6 @@ def fill_dict(default: Dict, config: Dict, json_schema: Dict) -> Dict:
     return _update_default_config(default, config)
 
 
-def generate_private_key(private_key_path: str, public_exponent: int = 65537,
-                         key_size: int = 2048) -> rsa.RSAPrivateKey:
-    """Generate a private key in 'CONFIG_PATH/ssl/server.key'.
-
-    Parameters
-    ----------
-    private_key_path : str
-        Path where the private key will be generated.
-    public_exponent : int, optional
-        Key public exponent. Default `65537`
-    key_size : int, optional
-        Key size. Default `2048`
-
-    Returns
-    -------
-    rsa.RSAPrivateKey
-        Private key.
-    """
-    key = rsa.generate_private_key(
-        public_exponent,
-        key_size,
-        crypto_default_backend()
-    )
-    with open(private_key_path, 'wb') as f:
-        f.write(key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption()
-        ))
-    os.chmod(private_key_path, 0o400)
-
-    return key
-
-
-def generate_self_signed_certificate(private_key: rsa.RSAPrivateKey, certificate_path: str):
-    """Generate a self-signed certificate using a generated private key. The certificate will be created in
-    'CONFIG_PATH/ssl/server.crt'.
-
-    Parameters
-    ----------
-    private_key : RSAPrivateKey
-        Private key.
-    certificate_path : str
-        Path where the self-signed certificate will be generated.
-    """
-    # Generate private key
-    # Various details about who we are. For a self-signed certificate, the subject and issuer are always the same
-    subject = issuer = x509.Name([
-        x509.NameAttribute(NameOID.COUNTRY_NAME, u"US"),
-        x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, u"California"),
-        x509.NameAttribute(NameOID.LOCALITY_NAME, u"San Francisco"),
-        x509.NameAttribute(NameOID.ORGANIZATION_NAME, u"Wazuh"),
-        x509.NameAttribute(NameOID.COMMON_NAME, u"wazuh.com"),
-    ])
-    cert = x509.CertificateBuilder().subject_name(
-        subject
-    ).issuer_name(
-        issuer
-    ).public_key(
-        private_key.public_key()
-    ).serial_number(
-        x509.random_serial_number()
-    ).not_valid_before(
-        datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc)
-    ).not_valid_after(
-        # Our certificate will be valid for one year
-        core_utils.get_utc_now() + datetime.timedelta(days=365)
-    ).add_extension(
-        x509.SubjectAlternativeName([x509.DNSName(u"localhost")]),
-        critical=False,
-        # Sign our certificate with our private key
-    ).sign(private_key, hashes.SHA256(), crypto_default_backend())
-    # Write our certificate out to disk.
-    with open(certificate_path, 'wb') as f:
-        f.write(cert.public_bytes(serialization.Encoding.PEM))
-    os.chmod(certificate_path, 0o400)
-
-
 def read_yaml_config(config_file: str = CONFIG_FILE_PATH, default_conf: dict = None) -> Dict:
     """Read user API configuration and merge it with the default one.
 
@@ -313,7 +199,7 @@ def read_yaml_config(config_file: str = CONFIG_FILE_PATH, default_conf: dict = N
                         conf[k] = False
 
     if default_conf is None:
-        default_conf = default_api_configuration
+        default_conf = copy.deepcopy(default_api_configuration)
 
     if config_file and os.path.exists(config_file):
         try:
@@ -332,24 +218,19 @@ def read_yaml_config(config_file: str = CONFIG_FILE_PATH, default_conf: dict = N
         # Convert string values to lowercase except for specific fields
         dict_to_lowercase(configuration, skip_keys=PRESERVE_CASE_SENSITIVITY_FIELDS)
 
-        # Check if cache is enabled
-        if configuration.get('cache', {}).get('enabled', {}):
-            logger = logging.getLogger('wazuh-api')
-            logger.warning(CACHE_DEPRECATED_MESSAGE.format(release="4.8.0"))
-
         schema = security_config_schema if config_file == SECURITY_CONFIG_PATH else api_config_schema
-        configuration = fill_dict(default_conf, configuration, schema)
+        try:
+            configuration = fill_dict(default_conf, configuration, schema)
+        except APIError as e:
+            # Name the file that was read, which `-t -c <file>` may have chosen.
+            if e.code != 2000:
+                raise
+            raise APIError(2000, details=e.details, config_file=config_file) from None
 
     # Append Wazuh prefixes to all relative paths in configuration
-    append_wazuh_prefixes(configuration, {API_SSL_PATH: [('https', 'key'), ('https', 'cert'), ('https', 'ca')]})
+    append_wazuh_prefixes(configuration, {CERTS_PATH: [('https', 'key'), ('https', 'cert'), ('https', 'ca')]})
 
     return configuration
-
-
-def init_auth_worker():
-    """Set authentication pool worker to ignore SIGINT signals to avoid 
-    throwing exceptions when shutting down the API in foreground mode."""
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 # Check if the default configuration is valid according to its jsonschema, so we are forced to update the schema if any

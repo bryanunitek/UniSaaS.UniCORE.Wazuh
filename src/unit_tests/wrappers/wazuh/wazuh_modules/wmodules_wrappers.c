@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <stdint.h>
 #include <cmocka.h>
 #include <string.h>
 
@@ -20,6 +21,20 @@ int __wrap_wm_sendmsg(int usec, int queue, const char *message, const char *locm
     check_expected(message);
     check_expected(locmsg);
     check_expected(loc);
+
+    return mock();
+}
+
+// Checks the descriptor the caller passes in under the name "queue", like __wrap_wm_sendmsg().
+int __wrap_wm_sendmsg_with_reconnect(int usec, int *queue_ptr, const char *message, const char *locmsg, char loc, const char *tag) {
+    int queue = *queue_ptr;
+
+    check_expected(usec);
+    check_expected(queue);
+    check_expected(message);
+    check_expected(locmsg);
+    check_expected(loc);
+    check_expected(tag);
 
     return mock();
 }

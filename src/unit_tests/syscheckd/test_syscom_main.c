@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -18,7 +18,7 @@
 #include <string.h>
 
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
-#include "../../syscheckd/include/syscheck.h"
+#include "syscheck.h"
 
 #define TEST_SOCKET 100
 #define TEST_PEER   101

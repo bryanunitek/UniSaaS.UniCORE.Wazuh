@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,6 +14,8 @@
 #include <tuple>
 #include "json.hpp"
 #include "browser_extensions_wrapper.hpp"
+
+#include <ifilesystem_wrapper.hpp>
 
 namespace chrome
 {
@@ -153,11 +155,13 @@ namespace chrome
         public:
             /// @brief Constructor that initializes the ChromeExtensionsProvider with a wrapper for Chrome extensions.
             /// @param chromeExtensionsWrapper A shared pointer to an IChromeExtensionsWrapper instance that provides
+            /// @param fileSystemWrapper A unique pointer to an IFileSystemWrapper instance that provides
             /// methods to interact with Chrome extensions.
             /// This constructor allows the ChromeExtensionsProvider to use a specific implementation of IChromeExtensionsWrapper
             /// to collect data about Chrome extensions.
             explicit ChromeExtensionsProvider(
-                std::shared_ptr<IBrowserExtensionsWrapper> chromeExtensionsWrapper);
+                std::shared_ptr<IBrowserExtensionsWrapper> chromeExtensionsWrapper,
+                std::unique_ptr<IFileSystemWrapper> fileSystemWrapper = nullptr);
             /// @brief Default constructor for ChromeExtensionsProvider, initializes with a default IChromeExtensionsWrapper.
             /// This constructor creates a ChromeExtensionsProvider instance using a default-constructed shared pointer to an
             /// IChromeExtensionsWrapper, allowing the provider to function without requiring an explicit wrapper instance.
@@ -263,6 +267,11 @@ namespace chrome
             std::string m_currentUid;
             // Owner required for the files read from the current user's profiles
             std::string m_currentOwnerUid;
+
+            /**
+             * @brief Pointer to the file system wrapper implementation.
+             */
+            std::unique_ptr<IFileSystemWrapper> m_fileSystemWrapper;
     };
 
 } // namespace chrome

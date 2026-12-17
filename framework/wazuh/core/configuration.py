@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -6,9 +6,11 @@ import json
 import logging
 import os
 import re
-import subprocess
-import sys
+import selectors
+import signal
+import subprocess  # nosec B404 - runs the fixed verify-agent-conf binary with a list argv, never a shell
 import tempfile
+import time
 from configparser import NoOptionError, RawConfigParser
 from io import StringIO
 from os import path as os_path
@@ -19,7 +21,9 @@ from typing import List, Union
 from defusedxml.ElementTree import tostring
 from defusedxml.minidom import parseString
 from wazuh.core import common, wazuh_socket
+from wazuh.core.InputValidator import InputValidator
 from wazuh.core.exception import WazuhError, WazuhInternalError, WazuhResourceNotFound
+from wazuh.core.manager_conf import load_manager_conf, schema as manager_conf_schema
 from wazuh.core.utils import cut_array, load_wazuh_xml, safe_move
 
 logger = logging.getLogger('wazuh')
@@ -35,33 +39,13 @@ logger = logging.getLogger('wazuh')
 CONF_SECTIONS = MappingProxyType({
     'active-response': {'type': 'duplicate', 'list_options': []},
     'command': {'type': 'duplicate', 'list_options': []},
-    'agentless': {'type': 'duplicate', 'list_options': []},
     'localfile': {'type': 'duplicate', 'list_options': ["filter", "ignore"]},
     'remote': {'type': 'duplicate', 'list_options': []},
-    'syslog_output': {'type': 'duplicate', 'list_options': []},
-    'integration': {'type': 'duplicate', 'list_options': []},
 
-    'alerts': {'type': 'merge', 'list_options': []},
     'client': {'type': 'merge', 'list_options': []},
-    'email_alerts': {
-        'type': 'merge',
-        'list_options': ['email_to']
-    },
-    'reports': {
-        'type': 'merge',
-        'list_options': ['email_to']
-    },
     'global': {
         'type': 'merge',
-        'list_options': ['white_list']
-    },
-    'open-scap': {
-        'type': 'merge',
-        'list_options': ['content']
-    },
-    'cis-cat': {
-        'type': 'merge',
-        'list_options': ['content']
+        'list_options': []
     },
     'syscollector': {
         'type': 'merge',
@@ -69,13 +53,7 @@ CONF_SECTIONS = MappingProxyType({
     },
     'rootcheck': {
         'type': 'merge',
-        'list_options': ['rootkit_files', 'rootkit_trojans', 'windows_audit', 'system_audit', 'windows_apps',
-                         'windows_malware']
-    },
-    'ruleset': {
-        'type': 'merge',
-        'list_options': ['include', 'rule', 'rule_dir', 'decoder', 'decoder_dir', 'list', 'rule_exclude',
-                         'decoder_exclude']
+        'list_options': ['windows_audit', 'system_audit', 'windows_apps', 'windows_malware']
     },
     'syscheck': {
         'type': 'merge',
@@ -86,17 +64,13 @@ CONF_SECTIONS = MappingProxyType({
         'list_options': []
     },
 
+    'logging': {
+        'type': 'last',
+        'list_options': []
+    },
     'cluster': {
         'type': 'last',
         'list_options': ['nodes']
-    },
-    'osquery': {
-        'type': 'merge',
-        'list_options': ['pack']
-    },
-    'labels': {
-        'type': 'duplicate',
-        'list_options': ['label']
     },
     'sca': {
         'type': 'merge',
@@ -117,11 +91,6 @@ CONF_SECTIONS = MappingProxyType({
 })
 
 GETCONFIG_COMMAND = "getconfig"
-UPDATE_CHECK_OSSEC_FIELD = 'update_check'
-GLOBAL_KEY = 'global'
-YES_VALUE = 'yes'
-CTI_URL_FIELD = 'cti-url'
-DEFAULT_CTI_URL = 'https://cti.wazuh.com'
 
 
 def _insert(json_dst: dict, section_name: str, option: str, value: str):
@@ -167,7 +136,9 @@ def _insert_section(json_dst: dict, section_name: str, section_data: dict):
         Section be added.
     """
 
-    if CONF_SECTIONS.get(section_name, {}).get('type') == 'duplicate':
+    # A section this table does not describe (for example <labels> or a wodle such as aws-s3) is kept as written,
+    # one entry per occurrence, as a 'duplicate' section is: dropping it would hide part of the configuration.
+    if CONF_SECTIONS.get(section_name, {}).get('type', 'duplicate') == 'duplicate':
         if section_name in json_dst:
             json_dst[section_name].append(section_data)  # Append new values
         else:
@@ -206,21 +177,7 @@ def _read_option(section_name: str, opt: str) -> tuple:
 
     opt_name = opt.tag.lower()
 
-    if section_name == 'open-scap':
-        if opt.attrib:
-            opt_value = {}
-            for a in opt.attrib:
-                opt_value[a] = opt.attrib[a]
-            # profiles
-            profiles_list = []
-            for profiles in opt.iter():
-                profiles_list.append(profiles.text)
-
-            if profiles_list:
-                opt_value['profiles'] = profiles_list
-        else:
-            opt_value = opt.text
-    elif section_name == 'syscheck' and opt_name == 'directories':
+    if section_name == 'syscheck' and opt_name == 'directories':
         opt_value = []
 
         json_attribs = {}
@@ -232,21 +189,15 @@ def _read_option(section_name: str, opt: str) -> tuple:
                 json_path = json_attribs.copy()
                 json_path['path'] = path.strip()
                 opt_value.append(json_path)
-    elif (section_name == 'syscheck' and opt_name in ('synchronization', 'whodata')) or \
-        (section_name == 'cluster' and opt_name == 'haproxy_helper'):
+    elif (section_name == 'syscheck' and opt_name in ('synchronization', 'whodata')):
         opt_value = {}
         for child in opt:
             child_section, child_config = _read_option(child.tag.lower(), child)
             opt_value[child_section] = child_config.split(',') if child_config.find(',') > 0 else child_config
     elif (section_name == 'cluster' and opt_name == 'nodes') or \
-            (section_name == 'haproxy_helper' and opt_name == 'excluded_nodes') or \
             (section_name == 'sca' and opt_name == 'policies') or \
             (section_name == 'indexer' and opt_name == 'hosts')    :
         opt_value = [child.text for child in opt]
-    elif section_name == 'labels' and opt_name == 'label':
-        opt_value = {'value': opt.text}
-        for a in opt.attrib:
-            opt_value[a] = opt.attrib[a]
     elif section_name == 'localfile' and opt_name == 'query':
         # Remove new lines, empty spaces and backslashes
         regex = rf'<{opt_name}>(.*)</{opt_name}>'
@@ -256,6 +207,27 @@ def _read_option(section_name: str, opt: str) -> tuple:
                                     ).strip()).group(1)
     elif section_name == 'remote' and opt_name == 'protocol':
         opt_value = [elem.strip() for elem in opt.text.split(',')]
+    elif section_name == 'remote' and opt_name == 'legacy':
+        # <remote><legacy> nests the classic TCP/UDP options (including <protocol>, a
+        # comma-separated list). The generic branch below would recurse with the
+        # child's own tag as section_name, losing the fact that it's inside 'legacy',
+        # so 'protocol' is special-cased here instead of relying on that recursion.
+        opt_value = {}
+        for child in opt:
+            child_name = child.tag.lower()
+            if child_name == 'protocol':
+                opt_value[child_name] = [elem.strip() for elem in child.text.split(',')]
+            else:
+                _, opt_value[child_name] = _read_option(child_name, child)
+    elif section_name == 'remote' and opt_name == 'https':
+        # <remote><https> only has scalar leaf options (port, bind_addr, certificate,
+        # key, ca, verification_mode, ciphers, groups, max_body_size). The generic branch below
+        # wraps every child value in a list, which is meant for repeatable elements, so
+        # it's bypassed here the same way as <legacy>.
+        opt_value = {}
+        for child in opt:
+            child_name = child.tag.lower()
+            _, opt_value[child_name] = _read_option(child_name, child)
     else:
         if opt.attrib or list(opt):
             opt_value = {}
@@ -320,28 +292,6 @@ def _conf2json(src_xml: str, dst_json: dict):
                 _insert(section_json, section_name, option_name, option_value)
 
         _insert_section(dst_json, section_name, section_json)
-
-
-def _ossecconf2json(xml_conf: str) -> dict:
-    """Return ossec.conf in JSON from XML.
-
-    Parameters
-    ----------
-    xml_conf : str
-        Configuration to be parsed to JSON.
-
-    Returns
-    -------
-    dict
-        Final JSON with the ossec.conf content.
-    """
-    final_json = {}
-
-    for root in list(xml_conf):
-        if root.tag.lower() == "ossec_config":
-            _conf2json(root, final_json)
-
-    return final_json
 
 
 def _agentconf2json(xml_conf: str) -> dict:
@@ -482,116 +432,6 @@ def _rcl2json(filepath: str) -> dict:
     return data
 
 
-def _rootkit_files2json(filepath: str) -> dict:
-    """Return the rootkit file as dictionary.
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the rootkit file.
-
-    Raises
-    ------
-    WazuhError(1101)
-        Requested component does not exist.
-
-    Returns
-    -------
-    dict
-        Rootkit file as dictionary.
-    """
-
-    data = []
-
-    # file_name ! Name ::Link to it
-    regex_comment = re.compile(r"^\s*#")
-    regex_check = re.compile(r"^(.+)!(.+)::(.+)")
-
-    try:
-        with open(filepath) as f:
-            for line in f:
-                if re.search(regex_comment, line):
-                    continue
-
-                if match_check := re.search(regex_check, line):
-                    new_check = {'filename': match_check.group(1).strip(), 'name': match_check.group(2).strip(),
-                                 'link': match_check.group(3).strip()}
-                    data.append(new_check)
-
-    except Exception as e:
-        raise WazuhError(1101, str(e))
-
-    return data
-
-
-def _rootkit_trojans2json(filepath: str) -> dict:
-    """Return the rootkit trojans file as dictionary.
-
-
-    Parameters
-    ----------
-    filepath : str
-        Path to the rootkit trojans file.
-
-    Raises
-    ------
-    WazuhError(1101)
-        Requested component does not exist.
-
-    Returns
-    -------
-    dict
-        Rootkit trojans file as dictionary.
-    """
-
-    data = []
-
-    # file_name !string_to_search!Description
-    regex_comment = re.compile(r"^\s*#")
-    regex_check = re.compile(r"^(.+)!(.+)!(.+)")
-    regex_binary_check = re.compile(r"^(.+)!(.+)!")
-
-    try:
-        with open(filepath) as f:
-            for line in f:
-                if re.search(regex_comment, line):
-                    continue
-
-                match_check = re.search(regex_check, line)
-                match_binary_check = re.search(regex_binary_check, line)
-                if match_check:
-                    new_check = {'filename': match_check.group(1).strip(), 'name': match_check.group(2).strip(),
-                                 'description': match_check.group(3).strip()}
-                    data.append(new_check)
-                elif match_binary_check:
-                    new_check = {'filename': match_binary_check.group(1).strip(),
-                                 'name': match_binary_check.group(2).strip()}
-                    data.append(new_check)
-
-    except Exception as e:
-        raise WazuhError(1101, str(e))
-
-    return data
-
-
-def _ar_conf2json(file_path: str) -> dict:
-    """Return the lines of the ar.conf file.
-
-    Parameters
-    ----------
-    file_path : str
-        Path to the ar.conf file.
-
-    Returns
-    -------
-    dict
-        ar.conf file as dictionary.
-    """
-    with open(file_path) as f:
-        data = [line.strip('\n') for line in f.readlines()]
-    return data
-
-
 def _merged_mg2json(file_path: str) -> List[dict]:
     """Parse the merged.mg file.
 
@@ -642,76 +482,52 @@ def _merged_mg2json(file_path: str) -> List[dict]:
 
 
 # Main functions
-def get_ossec_conf(section: str = None, field: str = None, conf_file: str = common.OSSEC_CONF,
-                   from_import: bool = False, distinct: bool = False) -> dict:
-    """Return ossec.conf (manager) as dictionary.
+def get_manager_conf(section: str = None, field: str = None, conf_file: str = None) -> dict:
+    """Return the effective manager configuration (etc/wazuh-manager.conf, schema defaults applied) as a dictionary.
 
     Parameters
     ----------
     section : str
-        Filters by section (i.e. rules).
+        Filters by section (a top-level key of the schema).
     field : str
-        Filters by field in section (i.e. included).
+        Filters by field in section.
     conf_file : str
-        Path of the configuration file to read. Default: common.OSSEC_CONF
-    from_import : bool
-        This flag indicates whether this function has been called from a module load (True) or from a function (False).
-    distinct : bool
-        Look for distinct values.
+        Path of the configuration file to read. Default: common.MANAGER_CONF
 
     Raises
     ------
     WazuhError(1101)
-        Requested component does not exist.
+        The configuration file cannot be read.
     WazuhError(1102)
-        Invalid section.
+        Invalid section (not defined by the schema).
     WazuhError(1103)
         Invalid field in section.
     WazuhError(1106)
         Requested section not present in configuration.
+    WazuhError(1130)
+        The file does not match the schema.
+    WazuhError(1131)
+        XML syntax error.
 
     Returns
     -------
     dict
-        ossec.conf (manager) as dictionary.
+        Effective configuration as dictionary.
     """
-    try:
-        # Read XML
-        xml_data = load_wazuh_xml(conf_file)
-
-        # Parse XML to JSON
-        data = _ossecconf2json(xml_data)
-    except Exception as e:
-        if not from_import:
-            raise WazuhError(1101, extra_message=str(e))
-        else:
-            print(f"wazuh-apid: There is an error in the ossec.conf file: {str(e)}")
-            sys.exit(0)
+    data = load_manager_conf(conf_file)
 
     if section:
+        if section not in manager_conf_schema().get('properties', {}):
+            raise WazuhError(1102, extra_message=section)
         try:
             data = {section: data[section]}
         except KeyError as e:
-            if section not in CONF_SECTIONS.keys():
-                raise WazuhError(1102, extra_message=e.args[0])
-            else:
-                raise WazuhError(1106, extra_message=e.args[0])
+            raise WazuhError(1106, extra_message=e.args[0])
 
     if section and field:
         try:
-            if isinstance(data[section], list):
-                data = {section: [{field: item[field]} for item in data[section]]}
-            else:
-                field_data = data[section][field]
-                if distinct and section == 'ruleset':
-                    if field in ('decoder_dir', 'rule_dir'):
-                        # Remove duplicates
-                        values = []
-                        [values.append(x) for x in field_data if x not in values]
-                        field_data = values
-
-                data = {section: {field: field_data}}
-        except KeyError:
+            data = {section: {field: data[section][field]}}
+        except (KeyError, TypeError):
             raise WazuhError(1103)
 
     return data
@@ -736,10 +552,14 @@ def get_agent_conf(group_id: str = None, offset: int = 0, limit: int = common.DA
 
     Raises
     ------
+    WazuhError(1722)
+        Incorrect format for group_id.
     WazuhResourceNotFound(1710)
         Group was not found.
     WazuhError(1006)
-        agent.conf does not exist or there is a problem with the permissions.
+        The file resolves outside the group directory.
+    WazuhResourceNotFound(1006)
+        The file does not exist.
     WazuhError(1101)
         Requested component does not exist.
 
@@ -748,17 +568,23 @@ def get_agent_conf(group_id: str = None, offset: int = 0, limit: int = common.DA
     dict or str
         agent.conf as dictionary.
     """
+    if not InputValidator().group(group_id):
+        raise WazuhError(1722)
     if not os_path.exists(os_path.join(common.SHARED_PATH, group_id)):
         raise WazuhResourceNotFound(1710, group_id)
     agent_conf = os_path.join(common.SHARED_PATH, group_id if group_id is not None else '', filename)
 
     # Ensure the resolved path stays inside the group directory.
     base_path = os_path.join(common.SHARED_PATH, group_id if group_id is not None else '')
-    if os_path.commonpath([os_path.realpath(agent_conf), os_path.realpath(base_path)]) != os_path.realpath(base_path):
-        raise WazuhError(1006, agent_conf)
+    shared_path = os_path.realpath(common.SHARED_PATH)
+    base_path = os_path.realpath(base_path)
+    if os_path.commonpath([base_path, shared_path]) != shared_path or \
+            os_path.commonpath([os_path.realpath(agent_conf), base_path]) != base_path:
+        raise WazuhError(1006, filename)
 
+    # Name the file as requested: the absolute path would disclose the installation layout.
     if not os_path.exists(agent_conf):
-        raise WazuhError(1006, agent_conf)
+        raise WazuhResourceNotFound(1006, filename)
 
     try:
         # Read RAW file
@@ -778,57 +604,6 @@ def get_agent_conf(group_id: str = None, offset: int = 0, limit: int = common.DA
     return {'total_affected_items': len(data), 'affected_items': cut_array(data, offset=offset, limit=limit)}
 
 
-def get_agent_conf_multigroup(multigroup_id: str = None, offset: int = 0, limit: int = common.DATABASE_LIMIT,
-                              filename: str = None) -> dict:
-    """Return agent.conf as dictionary.
-
-    Parameters
-    ----------
-    multigroup_id : str
-        ID of the group with the agent.conf we want to get.
-    offset : int
-        First element to return in the collection.
-    limit : int
-        Maximum number of elements to return.
-    filename : str
-        Name of the file to get. Default: 'agent.conf'
-
-    Raises
-    ------
-    WazuhResourceNotFound(1710)
-        Group was not found.
-    WazuhError(1006)
-        agent.conf does not exist or there is a problem with the permissions.
-    WazuhError(1101)
-        Requested component does not exist.
-
-    Returns
-    -------
-    dict
-        agent.conf as dictionary.
-    """
-    # Check if a multigroup_id is provided and it exists
-    if multigroup_id and not os_path.exists(os_path.join(common.MULTI_GROUPS_PATH, multigroup_id)) or not multigroup_id:
-        raise WazuhResourceNotFound(1710, extra_message=multigroup_id if multigroup_id else "No multigroup provided")
-
-    agent_conf_name = filename if filename else 'agent.conf'
-    agent_conf = os_path.join(common.MULTI_GROUPS_PATH, multigroup_id, agent_conf_name)
-
-    if not os_path.exists(agent_conf):
-        raise WazuhError(1006, extra_message=os_path.join("WAZUH_PATH", "var", "multigroups", agent_conf))
-
-    try:
-        # Read XML
-        xml_data = load_wazuh_xml(agent_conf)
-
-        # Parse XML to JSON
-        data = _agentconf2json(xml_data)
-    except Exception:
-        raise WazuhError(1101)
-
-    return {'totalItems': len(data), 'items': cut_array(data, offset=offset, limit=limit)}
-
-
 def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, raw: bool = False) -> dict | str:
     """Return the configuration file content.
 
@@ -845,10 +620,14 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
 
     Raises
     ------
+    WazuhError(1722)
+        Incorrect format for group_id.
     WazuhResourceNotFound(1710)
         Group was not found.
     WazuhError(1006)
-        The file does not exist or there is a problem with the permissions.
+        The file resolves outside the group directory.
+    WazuhResourceNotFound(1006)
+        The file does not exist.
     WazuhError(1104)
         Invalid file type.
 
@@ -857,18 +636,24 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
     dict or str
         File content as plain text or dictionary.
     """
+    if not InputValidator().group(group_id):
+        raise WazuhError(1722)
     if not os_path.exists(os_path.join(common.SHARED_PATH, group_id)):
         raise WazuhResourceNotFound(1710, group_id)
 
-    file_path = os_path.join(common.SHARED_PATH, group_id if not filename == 'ar.conf' else '', filename)
+    file_path = os_path.join(common.SHARED_PATH, group_id, filename)
 
     # Ensure the resolved path stays inside the group directory.
     base_path = os_path.join(common.SHARED_PATH, group_id if not filename == 'ar.conf' else '')
-    if os_path.commonpath([os_path.realpath(file_path), os_path.realpath(base_path)]) != os_path.realpath(base_path):
-        raise WazuhError(1006, file_path)
+    shared_path = os_path.realpath(common.SHARED_PATH)
+    base_path = os_path.realpath(base_path)
+    if os_path.commonpath([base_path, shared_path]) != shared_path or \
+            os_path.commonpath([os_path.realpath(file_path), base_path]) != base_path:
+        raise WazuhError(1006, filename)
 
+    # Name the file as requested: the absolute path would disclose the installation layout.
     if not os_path.exists(file_path):
-        raise WazuhError(1006, file_path)
+        raise WazuhResourceNotFound(1006, filename)
 
     if raw:
         with open(file_path, 'r') as raw_data:
@@ -877,8 +662,6 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
 
     types = {
         'conf': get_agent_conf,
-        'rootkit_files': _rootkit_files2json,
-        'rootkit_trojans': _rootkit_trojans2json,
         'rcl': _rcl2json
     }
 
@@ -893,12 +676,6 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
     else:
         if filename == 'agent.conf':
             data = get_agent_conf(group_id, limit=None, filename=filename, raw=raw)
-        elif filename == 'rootkit_files.txt':
-            data = _rootkit_files2json(file_path)
-        elif filename == 'rootkit_trojans.txt':
-            data = _rootkit_trojans2json(file_path)
-        elif filename == 'ar.conf':
-            data = _ar_conf2json(file_path)
         elif filename == 'merged.mg':
             data = _merged_mg2json(file_path)
         else:
@@ -908,7 +685,7 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
 
 
 def parse_internal_options(high_name: str, low_name: str) -> str:
-    """Parse internal_options.conf file.
+    """Parse wazuh-manager-internal-options.conf file.
 
     Parameters
     ----------
@@ -922,12 +699,12 @@ def parse_internal_options(high_name: str, low_name: str) -> str:
     WazuhInternalError(1107)
         Internal options file not found.
     WazuhInternalError(1108)
-        Value not found in internal_options.conf.
+        Value not found in wazuh-manager-internal-options.conf.
 
     Returns
     -------
     str
-        Value of the internal_options.conf option.
+        Value of the wazuh-manager-internal-options.conf option.
     """
 
     def get_config(config_path: str) -> dict:
@@ -954,13 +731,6 @@ def parse_internal_options(high_name: str, low_name: str) -> str:
     if not os_path.exists(common.INTERNAL_OPTIONS_CONF):
         raise WazuhInternalError(1107)
 
-    # Check if the option exists at local internal options
-    if os_path.exists(common.LOCAL_INTERNAL_OPTIONS_CONF):
-        try:
-            return get_config(common.LOCAL_INTERNAL_OPTIONS_CONF).get('root', f'{high_name}.{low_name}')
-        except NoOptionError:
-            pass
-
     try:
         return get_config(common.INTERNAL_OPTIONS_CONF).get('root', f'{high_name}.{low_name}')
     except NoOptionError as e:
@@ -968,7 +738,7 @@ def parse_internal_options(high_name: str, low_name: str) -> str:
 
 
 def get_internal_options_value(high_name: str, low_name: str, max_: int, min_: int) -> int:
-    """Get value of a specific internal option from internal_options.conf.
+    """Get value of a specific internal option from wazuh-manager-internal-options.conf.
 
     Parameters
     ----------
@@ -991,7 +761,7 @@ def get_internal_options_value(high_name: str, low_name: str, max_: int, min_: i
     Returns
     -------
     int
-        Value of the internal_options.conf option.
+        Value of the wazuh-manager-internal-options.conf option.
     """
     option = parse_internal_options(high_name, low_name)
     if not option.isdigit():
@@ -1004,8 +774,252 @@ def get_internal_options_value(high_name: str, low_name: str, max_: int, min_: i
     return option
 
 
-def upload_group_configuration(group_id: str, file_content: str) -> str:
+# A leading XML declaration (`<?xml version="1.0" encoding="UTF-8"?>`), optionally after a byte order mark and
+# whitespace.
+XML_DECLARATION_REGEX = re.compile(r'\A\ufeff?\s*<\?xml(?:\s[^<>]*)?\?>')
+# verify-agent-conf's "<reader> remote configuration in '<file>' is corrupted." (RCONFIG_ERROR).
+REMOTE_CONFIG_CORRUPTED_CODE = '1207'
+# verify-agent-conf parses a few kilobytes in milliseconds; the bound exists so a verifier that never returns cannot
+# hold an API worker. It follows the API's `intervals.request_timeout`, staying this margin below it: the caller is
+# told 1115 "not applied" while its request is still alive, never a timeout for an upload that is applied afterwards,
+# and raising request_timeout raises the bound for a manager that needs longer.
+VERIFY_AGENT_CONF_TIMEOUT_MARGIN = 1
+# The bound when the API configuration cannot be read: the default request_timeout (10 s) less the margin.
+VERIFY_AGENT_CONF_TIMEOUT = 9
+# The tool stops at the first failing reader, so its ERROR lines are the last thing it prints, after any warnings:
+# the tail of a long output is kept as well as its head. The middle is read and discarded, so a chatty verifier
+# never blocks on a full pipe nor grows the worker's memory.
+VERIFY_AGENT_CONF_OUTPUT_LIMIT = 64 * 1024
+# What replaces the discarded middle of a truncated output.
+OUTPUT_GAP_MARKER = b'\n[...]\n'
+
+
+def _kill_process_group(process: subprocess.Popen):
+    """Kill a child started with start_new_session=True together with everything it spawned, then reap it."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+    process.wait()
+
+
+def _run_bounded(command: list, timeout: float, output_limit: int) -> tuple:
+    """Run a validator with a hard deadline and a bounded copy of its output.
+
+    stdout and stderr are merged. The child runs in its own session, so on timeout (or any error while waiting) its
+    whole process group is killed and reaped before returning.
+
+    Parameters
+    ----------
+    command : list
+        argv of the program (never run through a shell).
+    timeout : float
+        Seconds the program may run, output included.
+    output_limit : int
+        Bytes of output kept: the first half of the limit and the last half, joined by OUTPUT_GAP_MARKER when
+        something in between was dropped. The rest is drained and dropped.
+
+    Raises
+    ------
+    subprocess.TimeoutExpired
+        The program did not finish in time; it has been killed. `output` holds the kept output.
+    OSError
+        The program could not be started.
+
+    Returns
+    -------
+    tuple
+        (exit code, kept output as bytes, whether the output was truncated).
+    """
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # nosec B603
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    head_limit = output_limit // 2
+    tail_limit = output_limit - head_limit
+    head = bytearray()
+    tail = bytearray()
+    truncated = False
+
+    def kept() -> bytes:
+        return bytes(head + OUTPUT_GAP_MARKER + tail) if truncated else bytes(head + tail)
+
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout, output=kept())
+                if not selector.select(remaining):
+                    continue
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                room = head_limit - len(head)
+                head += chunk[:room]
+                tail += chunk[room:]
+                if len(tail) > tail_limit:
+                    truncated = True
+                    del tail[:len(tail) - tail_limit]
+        try:
+            returncode = process.wait(timeout=max(deadline - time.monotonic(), 0))
+        except subprocess.TimeoutExpired as e:
+            e.output = kept()
+            raise
+    except BaseException:
+        _kill_process_group(process)
+        raise
+    finally:
+        process.stdout.close()
+    return returncode, kept(), truncated
+
+
+def _verify_agent_conf_timeout() -> int:
+    """Seconds verify-agent-conf may run: the API's request_timeout less VERIFY_AGENT_CONF_TIMEOUT_MARGIN, at least 1.
+
+    Returns
+    -------
+    int
+        The bound, or VERIFY_AGENT_CONF_TIMEOUT when the API configuration holds no usable request_timeout.
+    """
+    try:
+        # Imported here: the API configuration module imports the framework.
+        from api import configuration as api_configuration
+        request_timeout = api_configuration.api_conf['intervals']['request_timeout']
+        return max(int(request_timeout) - VERIFY_AGENT_CONF_TIMEOUT_MARGIN, 1)
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+        return VERIFY_AGENT_CONF_TIMEOUT
+
+
+def _run_verify_agent_conf(conf_path: str) -> tuple:
+    """Run bin/verify-agent-conf on a file, bounded in time and output.
+
+    Raises
+    ------
+    WazuhError(1115)
+        The verifier did not finish within `_verify_agent_conf_timeout()` seconds (it has been killed).
+
+    Returns
+    -------
+    tuple
+        (exit code, kept part of the merged output as bytes, whether the output was truncated).
+    """
+    command = [os_path.join(common.WAZUH_PATH, 'bin', 'verify-agent-conf'), '-f', conf_path]
+    timeout = _verify_agent_conf_timeout()
+    try:
+        return _run_bounded(command, timeout, VERIFY_AGENT_CONF_OUTPUT_LIMIT)
+    except subprocess.TimeoutExpired:
+        logger.error(f"verify-agent-conf did not finish within {timeout} seconds and was killed")
+        raise WazuhError(1115, extra_message=f'the configuration could not be verified within '
+                                             f'{timeout} seconds; it was not applied')
+
+
+def _section_path(tag: str, attributes, parent: tuple) -> tuple:
+    """Position key of an element: the tag (read case-insensitively, as the mask is applied) and the attributes of the
+    element and of each of its ancestors."""
+    return parent + ((tag.lower(), tuple(sorted(attributes))),)
+
+
+def _format_section_path(path: tuple) -> str:
+    """Human-readable form of a `_section_path` key, e.g. `agent_config[os="Linux"]/github/api_auth/api_token`."""
+    return '/'.join(tag + ''.join(f'[{name}="{value}"]' for name, value in attributes) for tag, attributes in path)
+
+
+def _restore_masked_values(document, current_conf_path: str, sensitive_names: tuple, mask_text: str):
+    """Put the current value back in every credential option of `document` that holds only the mask.
+
+    The API serves a group's agent.conf with its credential options (`sensitive_names`) masked as `mask_text` to a
+    caller without the read-secrets action. Sending that text back unchanged must keep the secrets, never store the
+    mask over them. A masked option is matched with the current file's option at the same place: same element names
+    and attributes from the top of the file down, and the same rank among the options found there. That needs the
+    current file to hold exactly as many options at that place as the new text; anything else is ambiguous and is
+    refused rather than guessed. A mask inside a comment is not an option and stays as written.
+
+    Parameters
+    ----------
+    document : xml.dom.minidom.Document
+        Parsed new configuration, wrapped in a single root element. Updated in place.
+    current_conf_path : str
+        Path of the group's current agent.conf.
+    sensitive_names : tuple
+        Names of the credential options, matched case-insensitively.
+    mask_text : str
+        The mask the API serves in place of a credential.
+
+    Raises
+    ------
+    WazuhError(1133)
+        A masked option has no unambiguous counterpart in the current file.
+    """
+    names = {name.lower() for name in sensitive_names}
+    if not names or not mask_text:
+        return
+
+    def text_of(element) -> str:
+        return ''.join(node.data for node in element.childNodes
+                       if node.nodeType in (node.TEXT_NODE, node.CDATA_SECTION_NODE))
+
+    def is_masked(element) -> bool:
+        return element.tagName.lower() in names and \
+            not any(node.nodeType == node.ELEMENT_NODE for node in element.childNodes) and \
+            text_of(element).strip() == mask_text
+
+    # Every element of the new text by position, and the positions that hold a mask
+    new_elements = {}
+    masked = []
+
+    def walk_new(element, parent: tuple):
+        for child in element.childNodes:
+            if child.nodeType != child.ELEMENT_NODE:
+                continue
+            path = _section_path(child.tagName, child.attributes.items(), parent)
+            new_elements.setdefault(path, []).append(child)
+            if is_masked(child):
+                masked.append((path, len(new_elements[path]) - 1, child))
+            walk_new(child, path)
+
+    walk_new(document.documentElement, ())
+    if not masked:
+        return
+
+    # The current file, read as every reader of a group file reads it. A file that cannot be read holds no counterpart
+    current_elements = {}
+    try:
+        current_root = load_wazuh_xml(current_conf_path)
+    except Exception:
+        current_root = None
+
+    def walk_current(element, parent: tuple):
+        for child in element:
+            if not isinstance(child.tag, str):
+                continue
+            path = _section_path(child.tag, child.attrib.items(), parent)
+            current_elements.setdefault(path, []).append(child)
+            walk_current(child, path)
+
+    if current_root is not None:
+        walk_current(current_root, ())
+
+    for path, rank, element in masked:
+        candidates = current_elements.get(path, [])
+        if len(candidates) != len(new_elements[path]) or len(candidates[rank]) != 0:
+            raise WazuhError(1133, extra_message=_format_section_path(path))
+        for node in list(element.childNodes):
+            element.removeChild(node)
+        element.appendChild(document.createTextNode(candidates[rank].text or ''))
+
+
+def upload_group_configuration(group_id: str, file_content: str, sensitive_names: tuple = (),
+                               mask_text: str = None) -> str:
     """Update group configuration.
+
+    A credential option (named in `sensitive_names`) whose value is exactly `mask_text`, as the API serves it to a
+    caller without the read-secrets action, keeps the value the group's current agent.conf holds at the same place
+    (see `_restore_masked_values`).
 
     Parameters
     ----------
@@ -1013,17 +1027,25 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
         Group to update.
     file_content : str
         File content of the new configuration in a string.
+    sensitive_names : tuple
+        Names of the credential options whose mask is restored. Empty: none is.
+    mask_text : str
+        The mask the API serves in place of a credential.
 
     Raises
     ------
+    WazuhError(1722)
+        Incorrect format for group_id.
     WazuhResourceNotFound(1710)
         Group was not found.
     WazuhError(1113)
-        XML syntax error.
+        XML syntax error, or the content has no XML elements at all (plain text or a comment-only body).
+    WazuhError(1133)
+        A credential option sent back masked has no unambiguous counterpart in the current file.
     WazuhError(1114)
         Wazuh syntax error.
     WazuhError(1115)
-        Error executing verify-agent-conf.
+        verify-agent-conf failed without a parsable reason, or did not finish within its time bound.
     WazuhInternalError(1743)
         Error running Wazuh syntax validator.
     WazuhInternalError(1016)
@@ -1034,7 +1056,11 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
     str
         Confirmation message.
     """
-    if not os_path.exists(os_path.join(common.SHARED_PATH, group_id)):
+    if not InputValidator().group(group_id):
+        raise WazuhError(1722)
+    shared_path = os_path.realpath(common.SHARED_PATH)
+    group_path = os_path.realpath(os_path.join(common.SHARED_PATH, group_id))
+    if not os_path.exists(group_path) or os_path.commonpath([group_path, shared_path]) != shared_path:
         raise WazuhResourceNotFound(1710, group_id)
     # path of temporary files for parsing xml input
     handle, tmp_file_path = tempfile.mkstemp(prefix='api_tmp_file_', suffix='.xml', dir=common.OSSEC_TMP_PATH)
@@ -1052,8 +1078,15 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
             for character, replacement in custom_entities.items():
                 file_content = re.sub(replacement.replace('\\', '\\\\'), character, file_content)
 
+            # A standard XML declaration is only valid at the very start of a document, and the content is wrapped
+            # below, so drop a leading one. Nothing else is stripped: a DTD or an entity is still refused.
+            file_content = XML_DECLARATION_REGEX.sub('', file_content, count=1)
+
             # Beautify xml file using a defusedxml.minidom.parseString
             xml = parseString(f'<root>\n{file_content}\n</root>')
+
+            # A credential sent back masked keeps its current value (1133 when there is no unambiguous one)
+            _restore_masked_values(xml, os_path.join(group_path, 'agent.conf'), sensitive_names, mask_text)
 
             # Remove first line (XML specification: <? xmlversion="1.0" ?>), <root> and </root> tags, and empty lines
             pretty_xml = '\n'.join(filter(lambda x: x.strip(), xml.toprettyxml(indent='  ').split('\n')[2:-2])) + '\n'
@@ -1068,32 +1101,51 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
                 pretty_xml = re.sub(replacement, character.replace('\\', '\\\\'), pretty_xml)
 
             tmp_file.write(pretty_xml)
+    except WazuhError:
+        # remove created temporary file
+        if os.path.exists(tmp_file_path):
+            remove(tmp_file_path)
+        raise
     except Exception as e:
+        # remove created temporary file
+        if os.path.exists(tmp_file_path):
+            remove(tmp_file_path)
         raise WazuhError(1113, str(e))
 
     try:
+        if not any(n.nodeType == n.ELEMENT_NODE for n in xml.documentElement.childNodes):
+            raise WazuhError(1114, 'Configuration must contain at least one element')
+
         # check Wazuh xml format
         try:
-            subprocess.check_output([os_path.join(common.WAZUH_PATH, "bin", "verify-agent-conf"), '-f', tmp_file_path],
-                                    stderr=subprocess.STDOUT)
-        except subprocess.CalledProcessError as e:
+            returncode, raw_output, truncated = _run_verify_agent_conf(tmp_file_path)
+        except WazuhError:
+            raise
+        except Exception as e:
+            raise WazuhInternalError(1743, str(e))
+        if returncode != 0:
             # extract error message from output.
             # Example of raw output
             # 2019/01/08 14:51:09 verify-agent-conf: ERROR: (1230):
             # Invalid element in the configuration: 'agent_conf'.\n2019/01/08 14:51:09 verify-agent-conf: ERROR: (1207):
-            # Syscheck remote configuration in '/var/ossec/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
+            # Syscheck remote configuration in '/var/wazuh-manager/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
             # \n\n
             # Example of desired output:
             # Invalid element in the configuration: 'agent_conf'.
-            # Syscheck remote configuration in '/var/ossec/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
+            # Syscheck remote configuration in '/var/wazuh-manager/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
+            #
+            # The tool runs its readers in turn and the first one to fail adds a (1207) line naming itself, whatever
+            # the cause: an unknown section is reported by the Syscheck reader. That line says nothing the others do
+            # not, so it is kept only when it is the only one. The temporary file is reported as the group's file.
+            output = raw_output.decode(errors='replace').replace(tmp_file_path, f"{group_id}/agent.conf")
             output_regex = re.findall(pattern=r"\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} verify-agent-conf: ERROR: "
-                                              r"\(\d+\): ([\w \/ \_ \- \. ' :]+)", string=e.output.decode())
-            if output_regex:
-                raise WazuhError(1114, ' '.join(output_regex))
+                                              r"\((\d+)\): ([\w \/ \_ \- \. ' :]+)", string=output)
+            messages = [message for code, message in output_regex if code != REMOTE_CONFIG_CORRUPTED_CODE] or \
+                       [message for _, message in output_regex]
+            if messages:
+                raise WazuhError(1114, ' '.join(messages))
             else:
-                raise WazuhError(1115, e.output.decode())
-        except Exception as e:
-            raise WazuhInternalError(1743, str(e))
+                raise WazuhError(1115, output + (' [output truncated]' if truncated else ''))
 
         # move temporary file to group folder
         try:
@@ -1111,7 +1163,8 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
         raise e
 
 
-def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.conf') -> str:
+def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.conf', sensitive_names: tuple = (),
+                      mask_text: str = None) -> str:
     """Update a group file.
 
     Parameters
@@ -1122,9 +1175,15 @@ def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.con
         Upload data.
     file_name : str
         File name to update. Default: 'agent.conf'
+    sensitive_names : tuple
+        Names of the credential options whose mask is restored (see `upload_group_configuration`).
+    mask_text : str
+        The mask the API serves in place of a credential.
 
     Raises
     ------
+    WazuhError(1722)
+        Incorrect format for group_id.
     WazuhResourceNotFound(1710)
         Group was not found.
     WazuhError(1112)
@@ -1137,6 +1196,8 @@ def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.con
     str
         Confirmation message in string.
     """
+    if not InputValidator().group(group_id):
+        raise WazuhError(1722)
     # Check if the group exists
     if not os_path.exists(os_path.join(common.SHARED_PATH, group_id)):
         raise WazuhResourceNotFound(1710, group_id)
@@ -1145,20 +1206,18 @@ def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.con
         if len(file_data) == 0:
             raise WazuhError(1112)
 
-        return upload_group_configuration(group_id, file_data)
+        return upload_group_configuration(group_id, file_data, sensitive_names=sensitive_names, mask_text=mask_text)
     else:
         raise WazuhError(1111)
 
 
-def get_active_configuration(agent_id: str, component: str, configuration: str) -> dict:
-    """Get an agent's component active configuration.
+def get_active_configuration(component: str, configuration: str) -> dict:
+    """Get manager component active configuration.
 
     Parameters
     ----------
-    agent_id : str
-        Agent ID. All possible values from 000 onwards.
     component : str
-        Selected agent's component.
+        Selected component.
     configuration : str
         Configuration to get, written on disk.
 
@@ -1175,25 +1234,22 @@ def get_active_configuration(agent_id: str, component: str, configuration: str) 
     WazuhInternalError(1118)
         If the socket is not able to receive a response.
     WazuhError(1117)
-        If there's no such file or directory in agent node, or the socket cannot send the request.
+        If there's no such file or directory, or the socket cannot send the request.
     WazuhError(1116)
         If the reply from the node contains an error.
 
     Returns
     -------
     dict
-        The active configuration the agent is currently using.
+        The active configuration the manager is currently using.
     """
-    sockets_json_protocol = {'remote', 'analysis', 'wdb'}
-    component_socket_mapping = {'agent': 'analysis', 'agentless': 'agentless', 'analysis': 'analysis', 'auth': 'auth',
-                                'com': 'com', 'csyslog': 'csyslog', 'integrator': 'integrator',
-                                'logcollector': 'logcollector', 'mail': 'mail', 'monitor': 'monitor',
-                                'request': 'remote', 'syscheck': 'syscheck', 'wazuh-db': 'wdb', 'wmodules': 'wmodules'}
-    component_socket_dir_mapping = {'agent': 'sockets', 'agentless': 'sockets', 'analysis': 'sockets',
-                                    'auth': 'sockets', 'com': 'sockets', 'csyslog': 'sockets', 'integrator': 'sockets',
-                                    'logcollector': 'sockets', 'mail': 'sockets', 'monitor': 'sockets',
-                                    'request': 'sockets', 'syscheck': 'sockets', 'wazuh-db': 'db',
-                                    'wmodules': 'sockets'}
+    sockets_json_protocol = {'remote.sock', 'wdb.sock'}
+    # Only the daemons of the 5.x manager answer `getconfig`; the sections they return are the effective
+    # ones of etc/wazuh-manager.conf (native booleans and integers, durations as written).
+    component_socket_mapping = {'auth': 'auth.sock', 'request': 'remote.sock',
+                                'wazuh-manager-db': 'wdb.sock', 'wmodules': 'wmodules.sock'}
+    component_socket_dir_mapping = {'auth': 'sockets', 'request': 'sockets',
+                                    'wazuh-manager-db': 'sockets', 'wmodules': 'sockets'}
 
     if not component or not configuration:
         raise WazuhError(1307)
@@ -1267,45 +1323,15 @@ def get_active_configuration(agent_id: str, component: str, configuration: str) 
 
             return response['error'], response['data']
 
-    def get_active_configuration_agent():
-        """Get agent active configuration"""
-        # Always communicate with remote socket
-        dest_socket = common.REMOTED_SOCKET
-
-        # Simple socket message
-        msg = f"{str(agent_id).zfill(3)} {component} {GETCONFIG_COMMAND} {configuration}"
-
-        # Socket connection
-        try:
-            s = wazuh_socket.WazuhSocket(dest_socket)
-        except WazuhInternalError:
-            raise
-        except Exception as unhandled_exc:
-            raise WazuhInternalError(1121, extra_message=str(unhandled_exc))
-
-        # Send message
-        s.send(msg.encode())
-
-        # Receive response
-        try:
-            # Receive data length
-            rec_msg_ok, rec_msg = s.receive().decode().split(" ", 1)
-        except ValueError:
-            raise WazuhInternalError(1118, extra_message="Data could not be received")
-        finally:
-            s.close()
-
-        return rec_msg_ok, rec_msg
-
-    rec_error, rec_data = get_active_configuration_agent() if agent_id != '000' else get_active_configuration_manager()
+    rec_error, rec_data = get_active_configuration_manager()
 
     if rec_error == 'ok' or rec_error == 0:
         data = json.loads(rec_data) if isinstance(rec_data, str) else rec_data
 
-        # Include password if auth->use_password enabled and authd.pass file exists
-        if data.get('auth', {}).get('use_password') == 'yes':
+        # Include password if auth.use_password is enabled (a boolean in the effective section) and authd.pass exists
+        if data.get('auth', {}).get('use_password') is True:
             try:
-                with open(os_path.join(common.WAZUH_PATH, "etc", "authd.pass"), 'r') as f:
+                with open(common.AUTHD_PASS, 'r') as f:
                     data['authd.pass'] = f.read().rstrip()
             except IOError:
                 pass
@@ -1314,56 +1340,3 @@ def get_active_configuration(agent_id: str, component: str, configuration: str) 
     else:
         raise WazuhError(1117 if "No such file or directory" in rec_data or "Cannot send request" in rec_data else 1116,
                          extra_message=f'{component}:{configuration}')
-
-
-def write_ossec_conf(new_conf: str):
-    """Replace the current wazuh configuration (ossec.conf) with the provided configuration.
-
-    Parameters
-    ----------
-    new_conf : str
-        The new configuration to be applied.
-
-    Raises
-    ------
-    WazuhError(1126)
-        Error updating ossec configuration.
-    """
-    try:
-        with open(common.OSSEC_CONF, 'w') as f:
-            f.writelines(new_conf)
-    except Exception as e:
-        raise WazuhError(1126, extra_message=str(e))
-
-
-def update_check_is_enabled() -> bool:
-    """Read the ossec.conf and check UPDATE_CHECK_OSSEC_FIELD value.
-
-    Returns
-    -------
-    bool
-        True if UPDATE_CHECK_OSSEC_FIELD is 'yes' or isn't present, else False.
-    """
-    try:
-        global_configurations = get_ossec_conf(section=GLOBAL_KEY).get(GLOBAL_KEY, {})
-        return global_configurations.get(UPDATE_CHECK_OSSEC_FIELD, YES_VALUE) == YES_VALUE
-    except WazuhError as e:
-        if e.code != 1106:
-            raise e
-        return True
-
-
-def get_cti_url() -> str:
-    """Get the CTI service URL from the configuration.
-
-    Returns
-    -------
-    str
-        CTI service URL. The default value is returned if CTI_URL_FIELD isn't present.
-    """
-    try:
-        return get_ossec_conf(section=GLOBAL_KEY).get(GLOBAL_KEY, {}).get(CTI_URL_FIELD, DEFAULT_CTI_URL)
-    except WazuhError as e:
-        if e.code != 1106:
-            raise e
-        return DEFAULT_CTI_URL

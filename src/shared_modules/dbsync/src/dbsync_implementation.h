@@ -1,7 +1,6 @@
 /*
  * Wazuh DBSYNC
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,6 +11,7 @@
 #ifndef _DBSYNC_IMPLEMENTATION_H
 #define _DBSYNC_IMPLEMENTATION_H
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,7 +65,8 @@ namespace DbSync
                                          const nlohmann::json&  json);
 
             void closeTransaction(const DBSYNC_HANDLE handle,
-                                  const TXN_HANDLE txnHandle);
+                                  const TXN_HANDLE txnHandle,
+                                  const bool deleteUnsynced = true);
 
             void getDeleted(const DBSYNC_HANDLE   handle,
                             const TXN_HANDLE      txnHandle,
@@ -81,6 +82,16 @@ namespace DbSync
             void release();
 
             void releaseContext(const DBSYNC_HANDLE handle);
+
+            void closeAndDeleteDatabase(const DBSYNC_HANDLE handle, const std::string& path);
+
+            std::string recreateReason(const DBSYNC_HANDLE handle);
+
+            static bool isShuttingDown()
+            {
+                return s_shuttingDown.load(std::memory_order_acquire);
+            }
+
         private:
 
             struct TransactionContext final
@@ -135,11 +146,13 @@ namespace DbSync
             std::shared_ptr<DbEngineContext> dbEngineContext(const DBSYNC_HANDLE handle);
 
             DBSyncImplementation() = default;
-            ~DBSyncImplementation() = default;
+            ~DBSyncImplementation();
             DBSyncImplementation(const DBSyncImplementation&) = delete;
             DBSyncImplementation& operator=(const DBSyncImplementation&) = delete;
+
             std::map<DBSYNC_HANDLE, std::shared_ptr<DbEngineContext>> m_dbSyncContexts;
             std::mutex m_mutex;
+            static std::atomic<bool> s_shuttingDown;
     };
 }
 

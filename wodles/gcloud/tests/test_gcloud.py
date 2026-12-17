@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute
 # it and/or modify it under the terms of GPLv2
@@ -98,6 +98,31 @@ def test_gcloud_ko(mock_logger, mock_data, mock_json, mock_messages, mock_permis
         gcloud.main()
     assert err.type == SystemExit
     assert err.value.code == errcode
+
+
+# ---------------------------------------------------------------------------
+# __main__ block
+# ---------------------------------------------------------------------------
+
+@patch('gcloud.ThreadPoolExecutor')
+@patch('gcloud.tools.get_stdout_logger')
+@patch('gcloud.cpu_count', side_effect=TypeError)
+def test_main_block_invokes_main(mock_cpu_count, mock_logger, mock_threads):
+    """Running gcloud.py as __main__ calls main()."""
+    import runpy
+
+    gcloud_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'gcloud.py')
+    kwargs = get_wodle_config(integration_type='access_logs')
+
+    # Patch at the source-module level so runpy's fresh namespace picks them up
+    with patch('tools.get_script_arguments', return_value=Namespace(**kwargs)), \
+            patch('tools.get_stdout_logger', mock_logger), \
+            patch('buckets.access_logs.GCSAccessLogs'), \
+            patch('os.cpu_count', side_effect=TypeError), \
+            pytest.raises(SystemExit) as err:
+        runpy.run_path(gcloud_path, run_name='__main__')
+
+    assert err.value.code == 0
 
 
 # ---------------------------------------------------------------------------

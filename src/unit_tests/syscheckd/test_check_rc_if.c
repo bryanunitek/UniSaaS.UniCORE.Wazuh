@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -199,7 +199,7 @@ static void test_socket_fail(void **state)
     (void)state;
 
     will_return(__wrap_socket, -1);
-    expect_string(__wrap__mterror, tag, "rootcheck");
+    expect_string(__wrap__mterror, tag, "wazuh-rootcheck");
     expect_string(__wrap__mterror, formatted_msg, "Error checking interfaces (socket)");
 
     check_rc_if();
@@ -211,7 +211,7 @@ static void test_ifconf_fail(void **state)
     ifconf_ret = -1;
 
     will_return(__wrap_socket, 3);
-    expect_string(__wrap__mterror, tag, "rootcheck");
+    expect_string(__wrap__mterror, tag, "wazuh-rootcheck");
     expect_string(__wrap__mterror, formatted_msg, "Error checking interfaces (ioctl)");
 
     check_rc_if();

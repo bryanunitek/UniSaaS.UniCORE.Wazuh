@@ -1,9 +1,11 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import logging
+import json
 import os
+import re
 import sys
 from unittest.mock import MagicMock, patch
 
@@ -17,157 +19,62 @@ with patch('wazuh.core.common.getgrnam'):
 
                 from wazuh.core.cluster import utils
                 from wazuh.core.exception import WazuhError, WazuhException, WazuhInternalError, WazuhPermissionError, \
-                    WazuhResourceNotFound, WazuhHAPHelperError
+                    WazuhResourceNotFound
                 from wazuh.core.results import WazuhResult
 
 default_cluster_config = {
-    'disabled': True,
     'node_type': 'master',
     'name': 'wazuh',
     'node_name': 'node01',
-    'key': '',
+    'key': 'fd3350b86d239654e34866ab3c4988a8',
     'port': 1516,
-    'bind_addr': '0.0.0.0',
-    'nodes': ['NODE_IP'],
+    'bind_addr': '127.0.0.1',
+    'nodes': ['127.0.0.1'],
     'hidden': 'no'
 }
 
 
 def test_read_cluster_config():
-    """Verify that read_cluster function returns, in this case, the default configuration."""
-    config = utils.read_cluster_config()
-    assert config == default_cluster_config
+    """read_cluster_config() returns the effective `cluster` section of etc/wazuh-manager.conf and maps read errors to 3006."""
+    effective = dict(default_cluster_config, hidden=False)
 
-    with patch('wazuh.core.cluster.utils.get_ossec_conf', side_effect=WazuhError(1001)):
+    with patch('wazuh.core.cluster.utils.get_manager_conf', side_effect=WazuhError(1001)):
         with pytest.raises(WazuhError, match='.* 3006 .*'):
             utils.read_cluster_config()
 
-    with patch('wazuh.core.configuration.load_wazuh_xml', return_value=SystemExit):
-        with pytest.raises(SystemExit) as pytest_wrapped_e:
-            utils.read_cluster_config(from_import=True)
-        assert pytest_wrapped_e.type == SystemExit
-        assert pytest_wrapped_e.value.code == 0
-
-    with patch('wazuh.core.cluster.utils.get_ossec_conf', side_effect=KeyError(1)):
+    # An unreadable configuration file is wrapped in 3006, not turned into a process exit.
+    with patch('wazuh.core.cluster.utils.get_manager_conf', side_effect=Exception('broken conf')):
         with pytest.raises(WazuhError, match='.* 3006 .*'):
             utils.read_cluster_config()
 
-    with patch('wazuh.core.cluster.utils.get_ossec_conf', return_value={'cluster': default_cluster_config}):
+    with patch('wazuh.core.cluster.utils.get_manager_conf', side_effect=KeyError(1)):
+        with pytest.raises(WazuhError, match='.* 3006 .*'):
+            utils.read_cluster_config()
+
+    with patch('wazuh.core.cluster.utils.get_manager_conf', return_value={'cluster': effective}) as get_conf:
         utils.read_config.cache_clear()
-        default_cluster_config.pop('hidden')
-        default_cluster_config['disabled'] = 'no'
         config = utils.read_cluster_config()
+        assert config == effective
+        assert config['hidden'] is False
+        get_conf.assert_called_once_with(section='cluster', conf_file=utils.common.MANAGER_CONF)
+
         config_simple = utils.read_config()
         assert config == config_simple
-        assert config == default_cluster_config
+        utils.read_config.cache_clear()
 
-        default_cluster_config['node_type'] = 'client'
-        config = utils.read_cluster_config()
-        assert config == default_cluster_config
-
-        default_cluster_config['disabled'] = 'None'
-        with pytest.raises(WazuhError, match='.* 3004 .*'):
+    with patch('wazuh.core.cluster.utils.get_manager_conf', side_effect=WazuhError(1130, '/cluster/port')):
+        with pytest.raises(WazuhError, match='.* 3006 .*'):
             utils.read_cluster_config()
 
-        default_cluster_config['disabled'] = 'yes'
-        config = utils.read_cluster_config()
-        assert config == default_cluster_config
-
-        default_cluster_config['port'] = 'None'
-        with pytest.raises(WazuhError, match='.* 3004 .*'):
+    with patch('wazuh.core.cluster.utils.get_manager_conf', side_effect=KeyError(1)):
+        with pytest.raises(WazuhError, match='.* 3006 .*'):
             utils.read_cluster_config()
 
-
-@pytest.mark.parametrize(
-        'config',
-        (
-            {
-                utils.HAPROXY_DISABLED: 'no',
-                utils.HAPROXY_ADDRESS: 'test',
-                utils.HAPROXY_PASSWORD: 'test',
-                utils.HAPROXY_USER: 'test'
-            },
-            {
-                utils.HAPROXY_DISABLED: 'no',
-                utils.HAPROXY_ADDRESS: 'test',
-                utils.HAPROXY_PASSWORD: 'test',
-                utils.HAPROXY_USER: 'test',
-                utils.FREQUENCY: '60',
-                utils.AGENT_CHUNK_SIZE: '120',
-                utils.IMBALANCE_TOLERANCE: '0.1'
-            }
-        )
-)
-def test_parse_haproxy_helper_config(config: dict):
-    """Verify that parse_haproxy_helper_config function returns the default configuration."""
-
-    ret_val = utils.parse_haproxy_helper_config(config)
-
-    for key in ((config.keys()) | utils.HELPER_DEFAULTS.keys()):
-        assert key in ret_val
-
-        assert isinstance(ret_val[utils.HAPROXY_DISABLED], bool)
-
-        if key in [
-            utils.FREQUENCY,
-            utils.AGENT_CHUNK_SIZE,
-            utils.AGENT_RECONNECTION_STABILITY_TIME,
-            utils.AGENT_RECONNECTION_TIME,
-            utils.REMOVE_DISCONNECTED_NODE_AFTER,
-            utils.HAPROXY_PORT
-        ]:
-            assert isinstance(ret_val[key], int)
-
-        if key in [utils.IMBALANCE_TOLERANCE]:
-            assert isinstance(ret_val[key], float)
+    utils.read_config.cache_clear()
 
 
-@pytest.mark.parametrize(
-    'config, exception_type, expected_error_code',
-    [
-        (
-            {
-                utils.HAPROXY_DISABLED: 'no',
-                utils.HAPROXY_ADDRESS: 'test',
-                utils.HAPROXY_PASSWORD: 'test',
-                utils.HAPROXY_USER: 'test',
-                utils.FREQUENCY: 'bad',
-            },
-            WazuhError,
-            '3004'
-        ),
-        (
-            {
-                utils.HAPROXY_DISABLED: 'no',
-                utils.HAPROXY_ADDRESS: 'test',
-                utils.HAPROXY_PASSWORD: 'test',
-                utils.HAPROXY_USER: 'test',
-                utils.IMBALANCE_TOLERANCE: 'bad'
-            },
-            WazuhError,
-            '3004'
-        ),
-        (
-            {
-                utils.HAPROXY_DISABLED: 'no',
-                utils.HAPROXY_ADDRESS: 'test',
-                utils.HAPROXY_PASSWORD: 'test',
-                utils.HAPROXY_USER: 'test',
-                utils.HAPROXY_PROTOCOL: 'https'
-            },
-            WazuhHAPHelperError,
-            '3042'
-        )
-    ]
-)
-def test_parse_haproxy_helper_config_ko(config: dict, exception_type: WazuhException, expected_error_code: str):
-    """Verify that parse_haproxy_helper_config function raises when config has an invalid type."""
-
-    with pytest.raises(exception_type, match=f'.* {expected_error_code} .*'):
-        utils.parse_haproxy_helper_config(config)
-
-
-def test_get_manager_status():
+@patch('wazuh.core.cluster.utils.read_config', return_value={'node_type': 'master'})
+def test_get_manager_status(mock_read_config):
     """Check that get_manager_status function returns the manager status.
 
     For this test, the status can be stopped or failed.
@@ -203,7 +110,8 @@ def test_get_manager_status():
                 assert value == 'failed'
 
             called += 1
-            status = utils.get_manager_status()
+            with patch('wazuh.core.cluster.utils.restart_in_progress', return_value=True):
+                status = utils.get_manager_status()
             for value in status.values():
                 assert value == 'restarting'
 
@@ -216,6 +124,128 @@ def test_get_manager_status():
             status = utils.get_manager_status()
             for value in status.values():
                 assert value == 'running'
+
+
+@pytest.mark.parametrize('marker, lock_pid, holder_alive, expected', [
+    (False, '1234', True, False),
+    (True, '1234', True, True),
+    (True, '1234', False, False),
+    (True, None, False, False),
+    (True, 'not-a-pid', True, False),
+    (True, '0', True, False),
+    (True, '-1234', True, False),
+    (True, '\u00b2', True, False),
+    (True, '1' * 5000, True, False),
+])
+def test_restart_in_progress(tmp_path, marker, lock_pid, holder_alive, expected):
+    """Check that a restart marker only counts while the control script holding the start-script lock is alive.
+
+    Parameters
+    ----------
+    marker : bool
+        Whether var/run/.restart exists.
+    lock_pid : str or None
+        Content of var/start-script-lock/pid, or None for no lock.
+    holder_alive : bool
+        Whether a process with that pid exists.
+    expected : bool
+        Expected result.
+    """
+    (tmp_path / 'var' / 'run').mkdir(parents=True)
+    if marker:
+        (tmp_path / 'var' / 'run' / '.restart').touch()
+    if lock_pid is not None:
+        (tmp_path / 'var' / 'start-script-lock').mkdir()
+        (tmp_path / 'var' / 'start-script-lock' / 'pid').write_text(f'{lock_pid}\n')
+
+    with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)), \
+            patch('wazuh.core.cluster.utils.process_exists', return_value=holder_alive) as process_exists_mock:
+        assert utils.restart_in_progress() is expected
+
+    if expected:
+        process_exists_mock.assert_called_once_with(1234)
+
+
+def test_restart_paths_match_control_script():
+    """Check that restart_in_progress() reads the marker and the lock pid where wazuh-manager-control writes them.
+
+    Nothing else ties the two: if the script renamed either one, the API would never report 'restarting' again, and
+    no error would show it.
+    """
+    script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), *[os.pardir] * 5, 'src', 'init',
+                               'wazuh-server.sh')
+    with open(script_path) as script_file:
+        script = script_file.read()
+
+    lock = re.search(r'^LOCK="\$\{DIR\}/(.+)"$', script, re.MULTILINE)
+    lock_pid = re.search(r'^LOCK_PID="\$\{LOCK\}/(.+)"$', script, re.MULTILINE)
+    assert lock and lock_pid, 'LOCK and LOCK_PID are not set where expected in wazuh-server.sh'
+    assert os.path.join(lock.group(1), lock_pid.group(1)) == utils.START_LOCK_PID
+    assert re.search(r'^\s*service_write \$\{DIR\}/' + re.escape(utils.RESTART_MARKER) + r' replace ', script,
+                     re.MULTILINE), 'restart_service() does not write the marker restart_in_progress() reads'
+
+
+def test_restart_in_progress_binary_pid(tmp_path):
+    """Check that a pid file holding bytes that aren't text doesn't count, instead of raising."""
+    (tmp_path / 'var' / 'run').mkdir(parents=True)
+    (tmp_path / 'var' / 'run' / '.restart').touch()
+    (tmp_path / 'var' / 'start-script-lock').mkdir()
+    (tmp_path / 'var' / 'start-script-lock' / 'pid').write_bytes(b'\xff\xfe1234')
+
+    with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)):
+        assert utils.restart_in_progress() is False
+
+
+def test_restart_in_progress_unreadable_lock(tmp_path):
+    """Check that a marker whose lock pid can't be read does not count: the control script makes it readable."""
+    (tmp_path / 'var' / 'run').mkdir(parents=True)
+    (tmp_path / 'var' / 'run' / '.restart').touch()
+    (tmp_path / 'var' / 'start-script-lock').mkdir()
+
+    with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)), \
+            patch('builtins.open', side_effect=PermissionError):
+        assert utils.restart_in_progress() is False
+
+
+@pytest.mark.parametrize('kill_effect, expected', [
+    (None, True),
+    (PermissionError, True),
+    (ProcessLookupError, False),
+    (OverflowError, False),
+])
+def test_process_exists(kill_effect, expected):
+    """Check that signal 0 tells a live process, whoever runs it, from a missing one.
+
+    Parameters
+    ----------
+    kill_effect : Exception or None
+        What os.kill raises.
+    expected : bool
+        Expected result.
+    """
+    with patch('wazuh.core.cluster.utils.os.kill', side_effect=kill_effect) as kill_mock:
+        assert utils.process_exists(1234) is expected
+
+    kill_mock.assert_called_once_with(1234, 0)
+
+
+@pytest.mark.parametrize('node_type, apid_reported', [
+    ('master', True),
+    ('worker', False)
+])
+def test_get_manager_status_apid(node_type, apid_reported):
+    """Check that the API daemon is only reported on master nodes.
+
+    Parameters
+    ----------
+    node_type : str
+        Cluster node type of the reporting node.
+    apid_reported : bool
+        Whether the API daemon is expected in the returned status.
+    """
+    with patch('wazuh.core.cluster.utils.read_config', return_value={'node_type': node_type}):
+        assert ('wazuh-manager-apid' in utils.get_manager_status()) == apid_reported
+
 
 @pytest.mark.parametrize('exc', [
     PermissionError,
@@ -239,90 +269,299 @@ def test_get_cluster_status():
     """Check if cluster is enabled and running. Also check that cluster is shown as not running when a
     WazuhInternalError is raised."""
     status = utils.get_cluster_status()
-    assert {'enabled': 'no', 'running': 'no'} == status
+    assert {'running': 'no'} == status
 
     with patch('wazuh.core.cluster.utils.get_manager_status', side_effect=WazuhInternalError(1913)):
         status = utils.get_cluster_status()
-        assert {'enabled': 'no', 'running': 'no'} == status
+        assert {'running': 'no'} == status
 
 
-def test_manager_restart():
-    """Verify that manager_restart send to the manager the restart request."""
-    with patch('wazuh.core.cluster.utils.open', side_effect=None):
-        with patch('fcntl.lockf', side_effect=None):
-            with pytest.raises(WazuhInternalError, match='.* 1901 .*'):
-                utils.manager_restart()
+@pytest.mark.parametrize('function, action, message', [
+    (utils.manager_restart, 'restart', 'Restart request sent'),
+    (utils.manager_reload, 'reload', 'Reload request sent'),
+])
+def test_manager_restart_reload_control_socket(function, action, message):
+    """With the control socket available, the action is sent there and its answer must start with 'ok'."""
+    with patch('wazuh.core.cluster.utils.open', side_effect=None), patch('fcntl.lockf', side_effect=None), \
+            patch('os.path.exists', return_value=True), \
+            patch('wazuh.core.cluster.utils._run_service_control') as run_helper, \
+            patch('socket.socket.connect', side_effect=None), patch('socket.socket.close', side_effect=None):
+        # send/recv fails (socket error)
+        with pytest.raises(WazuhInternalError, match='.* 1014 .*'):
+            function()
 
-            with patch('os.path.exists', return_value=True):
-                with pytest.raises(WazuhInternalError, match='.* 1902 .*'):
-                    utils.manager_restart()
+        with patch('socket.socket.send', side_effect=None) as send:
+            # Response doesn't start with 'ok'
+            with patch('socket.socket.recv', return_value=b'err Service control rejected action\n'):
+                with pytest.raises(WazuhInternalError, match='.* 1014 .*'):
+                    function()
 
-                with patch('socket.socket.connect', side_effect=None):
-                    with pytest.raises(WazuhInternalError, match='.* 1014 .*'):
-                        utils.manager_restart()
+            with patch('socket.socket.recv', return_value=b'ok accepted\n'):
+                assert WazuhResult({'message': message}) == function()
+            send.assert_called_with(action.encode())
 
-                    with patch('socket.socket.send', side_effect=None):
-                        status = utils.manager_restart()
-                        assert WazuhResult({'message': 'Restart request sent'}) == status
+    run_helper.assert_not_called()
+
+
+HELPER_ACCEPT = """#!/bin/sh
+echo "$@" > "$0.args"
+[ "$(cut -d' ' -f5 /proc/$$/stat)" = "$$" ] && echo yes > "$0.pgroup"
+printf 1 >&3
+exec 3>&-
+{after}
+"""
+
+
+@pytest.fixture
+def service_control(tmp_path):
+    """Install a stand-in service-control helper under a temporary installation directory.
+
+    Returns a function that writes the helper's body and gives its path.
+    """
+    (tmp_path / 'bin').mkdir()
+    (tmp_path / 'var' / 'run').mkdir(parents=True)
+    helper = tmp_path / 'bin' / utils.SERVICE_CONTROL_NAME
+
+    def write(body):
+        helper.write_text(body)
+        helper.chmod(0o755)
+        return helper
+
+    with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)), \
+            patch('wazuh.core.common.CONTROL_SOCKET', str(tmp_path / 'queue' / 'sockets' / 'control.sock')), \
+            patch('wazuh.core.cluster.utils.api_operation_lockfile', str(tmp_path / 'var' / 'run' / '.lock')), \
+            patch('wazuh.core.cluster.utils.threading.Thread',
+                  side_effect=lambda target, args, daemon: MagicMock(start=lambda: target(*args))):
+        yield write
+
+
+@pytest.mark.parametrize('function, action, message', [
+    (utils.manager_restart, 'restart', 'Restart request sent'),
+    (utils.manager_reload, 'reload', 'Reload request sent'),
+])
+def test_manager_restart_reload_without_control_socket(service_control, function, action, message):
+    """Without the control socket, the action is run through the service-control helper, in its own process group."""
+    helper = service_control(HELPER_ACCEPT.format(after='exit 0'))
+
+    assert WazuhResult({'message': message}) == function()
+    assert open(f'{helper}.args').read().strip() == action
+    assert open(f'{helper}.pgroup').read().strip() == 'yes'
+
+
+def test_manager_restart_helper_spawn_without_setsid(service_control):
+    """The helper is spawned with attributes every interpreter supports.
+
+    The bundled interpreter is built without POSIX_SPAWN_SETSID, so `posix_spawn(..., setsid=True)` raises
+    NotImplementedError there. Simulate that interpreter on any host: the fallback must still run the helper.
+    """
+    helper = service_control(HELPER_ACCEPT.format(after='exit 0'))
+    real_posix_spawn = os.posix_spawn
+
+    def posix_spawn_without_setsid(*args, **kwargs):
+        if kwargs.get('setsid'):
+            raise NotImplementedError('posix_spawn: setsid unavailable on this platform')
+        return real_posix_spawn(*args, **kwargs)
+
+    with patch('wazuh.core.cluster.utils.os.posix_spawn', side_effect=posix_spawn_without_setsid):
+        assert WazuhResult({'message': 'Restart request sent'}) == utils.manager_restart()
+
+    assert open(f'{helper}.args').read().strip() == 'restart'
+
+
+def test_manager_restart_helper_spawn_not_implemented(service_control):
+    """A spawn attribute the interpreter lacks is a 1903 internal error, never an unhandled exception."""
+    service_control(HELPER_ACCEPT.format(after='exit 0'))
+
+    with patch('wazuh.core.cluster.utils.os.posix_spawn', side_effect=NotImplementedError('unavailable')), \
+            pytest.raises(WazuhInternalError, match='.* 1903 .*') as exc:
+        utils.manager_restart()
+
+    assert 'unavailable' in exc.value.message
+
+
+def test_manager_restart_connection_refused(service_control, tmp_path):
+    """A control socket that refuses the connection (modulesd is gone) also falls back to the helper."""
+    helper = service_control(HELPER_ACCEPT.format(after='exit 0'))
+    stale = tmp_path / 'queue' / 'sockets' / 'control.sock'
+    stale.parent.mkdir(parents=True)
+    stale.write_text('')
+
+    assert WazuhResult({'message': 'Restart request sent'}) == utils.manager_restart()
+    assert open(f'{helper}.args').read().strip() == 'restart'
+
+
+@pytest.mark.parametrize('function, action', [(utils.manager_restart, 'restart'), (utils.manager_reload, 'reload')])
+def test_manager_restart_reload_helper_refuses(service_control, function, action):
+    """A refusal of the helper is a 1904 error that names the action, the exit code and the helper's reason."""
+    service_control('#!/bin/sh\necho "wazuh-manager-service-control: unauthorized caller" >&2\nexit 1\n')
+
+    with pytest.raises(WazuhError, match='.* 1904 .*') as exc:
+        function()
+
+    assert exc.value.message == (f'The manager service-control helper refused the {action} request '
+                                 '(exit code 1: wazuh-manager-service-control: unauthorized caller)')
+
+
+def test_manager_restart_helper_no_answer(service_control):
+    """A helper that neither accepts nor exits within the timeout is killed and reported."""
+    service_control('#!/bin/sh\nexec sleep 30\n')
+
+    with patch('wazuh.core.cluster.utils.SERVICE_CONTROL_TIMEOUT', 0.2), \
+            pytest.raises(WazuhError, match='.* 1904 .*') as exc:
+        utils.manager_restart()
+
+    assert 'no answer within 0.2 seconds' in exc.value.message
+
+
+def test_manager_restart_helper_missing(service_control):
+    """A helper that cannot be run is a 1903 internal error."""
+    with pytest.raises(WazuhInternalError, match='.* 1903 .*') as exc:
+        utils.manager_restart()
+
+    assert utils.SERVICE_CONTROL_NAME in exc.value.message
+
+
+@pytest.mark.parametrize('function, action, done', [(utils.manager_restart, 'restart', 'restarted'),
+                                                    (utils.manager_reload, 'reload', 'reloaded')])
+def test_manager_restart_reload_helper_check_refuses(service_control, function, action, done):
+    """A refusal of the check the helper runs after accepting (before systemctl) is still answered as a 1904."""
+    service_control(HELPER_ACCEPT.format(
+        after='echo "wazuh-manager-service-control: the manager configuration or credentials check failed; '
+              f'the manager was not {done}" >&2\nexit 1'))
+
+    with pytest.raises(WazuhError, match='.* 1904 .*') as exc:
+        function()
+
+    assert exc.value.message == (f'The manager service-control helper refused the {action} request (exit code 1: '
+                                 'wazuh-manager-service-control: the manager configuration or credentials check '
+                                 f'failed; the manager was not {done})')
+
+
+def test_manager_restart_helper_fails_after_handing_over(service_control, caplog):
+    """Once the helper has become what it runs (systemctl), the request is answered and a failure is only logged."""
+    service_control(HELPER_ACCEPT.format(after="exec sh -c 'sleep 0.3; echo \"cannot restart\" >&2; exit 1'"))
+
+    with caplog.at_level(logging.ERROR, logger='wazuh'):
+        assert WazuhResult({'message': 'Restart request sent'}) == utils.manager_restart()
+
+    assert 'The manager restart run by wazuh-manager-service-control failed (exit code 1): cannot restart' \
+           in caplog.text
+
+
+def test_manager_restart_helper_check_outlasts_the_wait(service_control, caplog):
+    """A check longer than the wait does not hold the answer: the request is accepted and its outcome logged."""
+    service_control(HELPER_ACCEPT.format(after='sleep 0.5\necho "check failed" >&2\nexit 1'))
+
+    with patch('wazuh.core.cluster.utils.SERVICE_CONTROL_CHECK_TIMEOUT', 0.1), \
+            caplog.at_level(logging.ERROR, logger='wazuh'):
+        assert WazuhResult({'message': 'Restart request sent'}) == utils.manager_restart()
+
+    assert 'failed (exit code 1): check failed' in caplog.text
 
 
 def test_get_cluster_items():
     """Verify the cluster files information."""
     utils.get_cluster_items.cache_clear()
 
-    with patch('os.path.abspath', side_effect=FileNotFoundError):
-        with pytest.raises(WazuhException, match='.* 3005 .*'):
+    with patch("os.path.abspath", side_effect=FileNotFoundError):
+        with pytest.raises(WazuhException, match=".* 3005 .*"):
             utils.get_cluster_items()
 
     items = utils.get_cluster_items()
-    assert items == {'files': {'etc/': {'permissions': 416, 'source': 'master', 'files': ['client.keys'],
-                                        'recursive': False, 'restart': False, 'remove_subdirs_if_empty': False,
-                                        'extra_valid': False, 'description': 'client keys file database'},
-                               'etc/shared/': {'permissions': 432, 'source': 'master', 'files': ['all'],
-                                               'recursive': True, 'restart': False, 'remove_subdirs_if_empty': True,
-                                               'extra_valid': False, 'description': 'shared configuration files'},
-                               'var/multigroups/': {'permissions': 432, 'source': 'master', 'files': ['merged.mg'],
-                                                    'recursive': True, 'restart': False,
-                                                    'remove_subdirs_if_empty': True, 'extra_valid': False,
-                                                    'description': 'shared configuration files'},
-                               'etc/rules/': {'permissions': 432, 'source': 'master', 'files': ['all'],
-                                              'recursive': True, 'restart': True, 'remove_subdirs_if_empty': False,
-                                              'extra_valid': False, 'description': 'user rules'},
-                               'etc/decoders/': {'permissions': 432, 'source': 'master', 'files': ['all'],
-                                                 'recursive': True, 'restart': True, 'remove_subdirs_if_empty': False,
-                                                 'extra_valid': False, 'description': 'user decoders'},
-                               'etc/lists/': {'permissions': 432, 'source': 'master', 'files': ['all'],
-                                              'recursive': True, 'restart': True, 'remove_subdirs_if_empty': False,
-                                              'extra_valid': False, 'description': 'user CDB lists'},
-                               'excluded_files': ['ar.conf', 'ossec.conf'],
-                               'excluded_extensions': ['~', '.tmp', '.lock', '.swp']},
-                     'intervals': {'worker': {'sync_integrity': 9, 'sync_agent_info': 10, 'sync_agent_groups': 30,
-                                              'keep_alive': 60, 'connection_retry': 10, 'timeout_agent_groups': 40,
-                                              'max_failed_keepalive_attempts': 2, "agent_groups_mismatch_limit": 5},
-                                   'master': {'timeout_extra_valid': 40, 'recalculate_integrity': 8,
-                                              'check_worker_lastkeepalive': 60,
-                                              'max_allowed_time_without_keepalive': 120, 'process_pool_size': 2,
-                                              'sync_agent_groups': 10, 'timeout_agent_info': 40,
-                                              'max_locked_integrity_time': 1000, 'agent_group_start_delay': 30},
-                                   'communication': {'timeout_cluster_request': 20, 'timeout_dapi_request': 200,
-                                                     'timeout_receiving_file': 120, 'min_zip_size': 31457280,
-                                                     'max_zip_size': 1073741824, 'compress_level': 1,
-                                                     'zip_limit_tolerance': 0.2}},
-                     'distributed_api': {'enabled': True}}
+
+    expected = {
+        "files": {
+            "etc/": {
+                "permissions": 432,
+                "source": "master",
+                "files": ["client.keys", "authd.pass", "enrollment_tokens.json"],
+                "recursive": False,
+                "restart": False,
+                "remove_subdirs_if_empty": False,
+                "extra_valid": False,
+                "description": "client keys file database, enrollment shared password and enrollment tokens",
+            },
+            "etc/shared/": {
+                "permissions": 432,
+                "source": "master",
+                "files": ["all"],
+                "recursive": True,
+                "restart": False,
+                "remove_subdirs_if_empty": True,
+                "extra_valid": False,
+                "description": "shared configuration files",
+            },
+            "var/multigroups/": {
+                "permissions": 432,
+                "source": "master",
+                "files": ["merged.mg"],
+                "recursive": True,
+                "restart": False,
+                "remove_subdirs_if_empty": True,
+                "extra_valid": False,
+                "description": "shared configuration files",
+            },
+            "excluded_files": ["wazuh-manager.conf"],
+            "excluded_extensions": ["~", ".tmp", ".lock", ".swp"],
+        },
+        "intervals": {
+            "worker": {
+                "sync_integrity": 9,
+                "sync_agent_info": 10,
+                "keep_alive": 60,
+                "connection_retry": 10,
+                "timeout_agent_groups": 40,
+                "max_failed_keepalive_attempts": 2,
+                "agent_groups_mismatch_limit": 5,
+            },
+            "common":{
+                "active_response_polling": 30,
+                "active_response_page_size": 1000,
+                "active_response_event_grace": 120,
+            },
+            "master": {
+                "timeout_extra_valid": 40,
+                "recalculate_integrity": 8,
+                "check_worker_lastkeepalive": 60,
+                "max_allowed_time_without_keepalive": 120,
+                "process_pool_size": 2,
+                "sync_agent_groups": 10,
+                "timeout_agent_info": 40,
+                "max_locked_integrity_time": 1000,
+                "agent_group_start_delay": 30,
+                "sync_disconnected_agent_groups": 300,
+                "sync_disconnected_agent_groups_batch_size": 100,
+                "sync_disconnected_agent_groups_min_offline": 600,
+                "sync_disconnected_agent_cluster_name_delay": 300,
+                "metrics_frequency": 600,
+                "metrics_bulk_size": 100,
+            },
+            "communication": {
+                "timeout_cluster_request": 20,
+                "timeout_dapi_request": 200,
+                "timeout_receiving_file": 120,
+                "min_zip_size": 31457280,
+                "max_zip_size": 1073741824,
+                "compress_level": 1,
+                "zip_limit_tolerance": 0.2,
+            },
+        },
+        "distributed_api": {"enabled": True},
+    }
+
+    assert json.dumps(items, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def test_ClusterFilter():
     """Verify that ClusterFilter adds cluster related information into cluster logs"""
     cluster_filter = utils.ClusterFilter(tag='Cluster', subtag='config')
     record = utils.ClusterFilter(tag='Testing', subtag='config')
-    record.update_tag(new_tag='Testing_tag')
-    record.update_subtag(new_subtag='Testing_subtag')
 
     assert cluster_filter.filter(record=record)
 
 
 def test_ClusterLogger():
-    """Verify that ClusterLogger defines the logger used by wazuh-clusterd."""
+    """Verify that ClusterLogger defines the logger used by wazuh-manager-clusterd."""
     current_logger_path = os.path.join(os.path.dirname(__file__), 'testing.log')
     cluster_logger = utils.ClusterLogger(foreground_mode=False, log_path=current_logger_path,
                                          tag='%(asctime)s %(levelname)s: [%(tag)s] [%(subtag)s] %(message)s',
@@ -363,7 +602,7 @@ def test_process_spawn_sleep(pyDaemon_create_pid_mock, get_pid_mock):
     child = 1
     utils.process_spawn_sleep(child)
 
-    pyDaemon_create_pid_mock.assert_called_once_with(f'wazuh-clusterd_child_{child}', get_pid_mock.return_value)
+    pyDaemon_create_pid_mock.assert_called_once_with(f'wazuh-manager-clusterd_child_{child}', get_pid_mock.return_value)
 
 
 @pytest.mark.asyncio
@@ -401,26 +640,6 @@ async def test_forward_function(distributed_api_mock, concurrent_mock):
     distributed_api_mock.assert_called_once()
     concurrent_mock.assert_called_once()
 
-
-@pytest.mark.parametrize(
-    'cluster_config,expected',
-    (
-        [{'disabled': False, 'node_type': 'master'}, True],
-        [{'disabled': False, 'node_type': 'worker'}, False],
-        [{'disabled': True, 'node_type': 'master'}, True],
-        [{'disabled': True, 'node_type': 'worker'}, True],
-    )
-)
-@patch('wazuh.core.cluster.utils.read_cluster_config')
-def test_running_on_master_node(read_cluster_config_mock, cluster_config, expected):
-    """
-    Test that running_on_master function returns the expected value,
-    based on combinations of disabled/enabled and node type.
-    """
-
-    read_cluster_config_mock.return_value = cluster_config
-
-    assert utils.running_in_master_node() == expected
 
 @pytest.mark.parametrize('result', [
     WazuhError(6001),
@@ -469,3 +688,76 @@ def test_safe_join(base_dir, input_paths, should_raise):
         result = utils.safe_join(base_dir, *input_paths)
         norm_base = os.path.normpath(base_dir)
         assert os.path.commonpath([norm_base, result]) == norm_base
+
+
+INSTALLED_LAYOUT = {'wazuh.core.common.WAZUH_PATH': '/var/wazuh-manager', 'wazuh.core.common.CONF_PATH': '/etc/wazuh-manager'}
+CHECKOUT_LAYOUT = {'wazuh.core.common.WAZUH_PATH': '/repo', 'wazuh.core.common.CONF_PATH': '/repo/etc'}
+
+
+def _layout(layout):
+    """Patch WAZUH_PATH and CONF_PATH with the given layout."""
+    return patch.multiple('wazuh.core.common', **{k.rsplit('.', 1)[1]: v for k, v in layout.items()})
+
+
+@pytest.mark.parametrize('layout', [INSTALLED_LAYOUT, CHECKOUT_LAYOUT])
+@pytest.mark.parametrize('rel, conf_relative', [
+    ('etc', ''),
+    ('etc/', ''),
+    ('etc/client.keys', 'client.keys'),
+    ('etc/shared/', 'shared'),
+    ('etc/shared/default/agent.conf', 'shared/default/agent.conf'),
+    ('/etc/client.keys', 'client.keys'),
+])
+def test_local_path_maps_etc_to_conf_path(layout, rel, conf_relative):
+    """Check that wire paths under 'etc' are rooted at CONF_PATH."""
+    with _layout(layout):
+        expected = os.path.normpath(os.path.join(layout['wazuh.core.common.CONF_PATH'], conf_relative))
+        assert utils.local_path(rel) == expected
+
+
+@pytest.mark.parametrize('layout', [INSTALLED_LAYOUT, CHECKOUT_LAYOUT])
+@pytest.mark.parametrize('rel', ['var/multigroups/', 'var/multigroups/a/merged.mg', 'queue/cluster/x', 'etcetera/x',
+                                 'etc.d/x'])
+def test_local_path_maps_the_rest_to_wazuh_path(layout, rel):
+    """Check that every other wire path is rooted at WAZUH_PATH ('etcetera' is not 'etc')."""
+    with _layout(layout):
+        assert utils.local_path(rel) == os.path.normpath(os.path.join(layout['wazuh.core.common.WAZUH_PATH'], rel))
+
+
+@pytest.mark.parametrize('layout', [INSTALLED_LAYOUT, CHECKOUT_LAYOUT])
+@pytest.mark.parametrize('rel', ['etc/../x', 'etc/..', 'etc/shared/../../queue/x', '../etc/passwd',
+                                 'var/../../etc/passwd', 'etc/../../tmp/x'])
+def test_local_path_refuses_traversal(layout, rel):
+    """Check that a wire path escaping its root raises the same error safe_join() raises."""
+    with _layout(layout):
+        with pytest.raises(WazuhInternalError) as exc_info:
+            utils.local_path(rel)
+        assert exc_info.value.code == 3003
+
+
+@pytest.mark.parametrize('layout', [INSTALLED_LAYOUT, CHECKOUT_LAYOUT])
+@pytest.mark.parametrize('rel', ['etc', 'etc/', 'etc/client.keys', 'etc/shared/', 'etc/shared/default/agent.conf',
+                                 'var/multigroups/', 'var/multigroups/a/merged.mg', 'queue/cluster/x'])
+def test_wire_path_is_the_inverse_of_local_path(layout, rel):
+    """Check that wire_path(local_path(x)) gives x back, keeping a directory key's trailing slash."""
+    with _layout(layout):
+        local = utils.local_path(rel)
+        if rel.endswith('/'):
+            local += os.sep
+        assert utils.wire_path(local) == rel
+
+
+@pytest.mark.parametrize('layout', [INSTALLED_LAYOUT, CHECKOUT_LAYOUT])
+@pytest.mark.parametrize('abs_path', ['/tmp/x', '/', '/etc/passwd', '/var/wazuh-manager-other/x', '/repository/etc/x'])
+def test_wire_path_refuses_paths_outside_both_roots(layout, abs_path):
+    """Check that a path under neither CONF_PATH nor WAZUH_PATH has no wire path."""
+    with _layout(layout):
+        with pytest.raises(WazuhInternalError) as exc_info:
+            utils.wire_path(abs_path)
+        assert exc_info.value.code == 3003
+
+
+def test_wire_path_prefers_conf_path_in_a_checkout():
+    """In a repository checkout CONF_PATH is inside WAZUH_PATH; both resolve to the same 'etc' key."""
+    with _layout(CHECKOUT_LAYOUT):
+        assert utils.wire_path('/repo/etc/shared/default/agent.conf') == 'etc/shared/default/agent.conf'

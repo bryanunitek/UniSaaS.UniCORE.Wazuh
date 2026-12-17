@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <time.h>
 
-#include "../../logcollector/journal_log.h"
+#include "journal_log.h"
 
 #include "../wrappers/posix/stat_wrappers.h"
 #include "../wrappers/common.h"

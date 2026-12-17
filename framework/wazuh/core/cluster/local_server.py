@@ -1,17 +1,16 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import asyncio
 import functools
 import json
-import logging
 import os
 import random
 from typing import Tuple, Union, Dict
 
 import uvloop
-from wazuh.core import common
+from wazuh.core import common, exception
 from wazuh.core.cluster import client, cluster, server
 from wazuh.core.cluster import common as c_common
 from wazuh.core.cluster.dapi import dapi
@@ -40,6 +39,24 @@ class LocalServerHandler(server.AbstractServerHandler):
         context_tag.set(self.tag)
         self.logger.debug('Connection received in local server.')
 
+    def log_request_error(self, command: bytes, error: exception.WazuhException) -> None:
+        """Log an error raised while processing a local client's request.
+
+        A `WazuhError` is the caller's own mistake (an unknown node name, a bad filter): the API or the CLI that
+        sent the request reports it, so it is not an error of this node and is only logged at debug level.
+
+        Parameters
+        ----------
+        command : bytes
+            Command being processed.
+        error : WazuhException
+            Error raised.
+        """
+        if isinstance(error, exception.WazuhError):
+            self.logger.debug(f"Request '{command}' refused: {error}")
+        else:
+            super().log_request_error(command, error)
+
     def process_request(self, command: bytes, data: bytes) -> Tuple[bytes, bytes]:
         """Define commands for local servers for both worker and master nodes.
 
@@ -63,8 +80,6 @@ class LocalServerHandler(server.AbstractServerHandler):
             return self.get_nodes(data)
         elif command == b'get_health':
             return self.get_health(data)
-        elif command == b'get_hash':
-            return self.get_ruleset_hashes()
         elif command == b'send_file':
             path, node_name = data.decode().split(' ')
             return self.send_file_request(path, node_name)
@@ -123,19 +138,6 @@ class LocalServerHandler(server.AbstractServerHandler):
         """
         raise NotImplementedError
 
-    def get_ruleset_hashes(self):
-        """Obtain local ruleset paths and hashes.
-
-        Returns
-        -------
-        bytes
-            Result.
-        bytes
-            JSON containing local file paths and their hash.
-        """
-        hashes = cluster.get_ruleset_status(self.server.node.integrity_control)
-        return b'ok', json.dumps(hashes).encode()
-
     def send_file_request(self, path, node_name):
         """Send a file from the API to the cluster.
 
@@ -155,6 +157,65 @@ class LocalServerHandler(server.AbstractServerHandler):
             If the method is not implemented.
         """
         raise NotImplementedError
+
+    @staticmethod
+    def relay_error(future: asyncio.Future) -> Union[exception.WazuhException, None]:
+        """Get the error, if any, of a request relayed to another cluster node.
+
+        A peer answers a failed request with an `err` reply, which `send_request` returns as an exception object
+        instead of raising it; a request that could not be sent or answered raises instead.
+
+        Parameters
+        ----------
+        future : asyncio.Future
+            Relayed request.
+
+        Returns
+        -------
+        WazuhException or None
+            The error to send to the local client, or None if the request succeeded.
+        """
+        if future.cancelled():
+            return exception.WazuhClusterError(3020, extra_message='the relayed request was cancelled')
+        error = future.exception()
+        if error is None and isinstance(future.result(), Exception):
+            error = future.result()
+        if error is None or isinstance(error, exception.WazuhException):
+            return error
+        return exception.WazuhInternalError(1000, extra_message=str(error))
+
+    def send_error_to_local_client(self, command: bytes, error: exception.WazuhException):
+        """Answer the local client with an `err` reply, so it does not wait for a response that will never come.
+
+        The reply has the shape of the one sent when this node raises the error itself.
+
+        Parameters
+        ----------
+        command : bytes
+            Command the local client sent.
+        error : WazuhException
+            Error to send.
+        """
+        self.log_request_error(command, error)
+        send_res = asyncio.create_task(self.log_exceptions(
+            self.send_request(command=b'err', data=json.dumps(error, cls=c_common.WazuhJSONEncoder).encode())))
+        send_res.add_done_callback(self.send_res_callback)
+
+    def get_dapi_relay_response(self, command: bytes, future: asyncio.Future):
+        """Answer the local client if a DAPI request could not be relayed.
+
+        Callback of the DAPI relays. On success the peer answers later through a 'dapi_res' or 'dapi_err'
+        request, so nothing is sent here.
+
+        Parameters
+        ----------
+        command : bytes
+            Command the local client sent.
+        future : asyncio.Future
+            Relayed request.
+        """
+        if (error := self.relay_error(future)) is not None:
+            self.send_error_to_local_client(command, error)
 
     def get_send_file_response(self, future):
         """Forward the 'send_file' response to the API.
@@ -208,7 +269,7 @@ class LocalServer(server.AbstractServer):
         asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
         loop = asyncio.get_running_loop()
         loop.set_exception_handler(c_common.asyncio_exception_handler)
-        socket_path = os.path.join(common.WAZUH_PATH, 'queue', 'cluster', 'c-internal.sock')
+        socket_path = common.CLUSTERD_SOCKET
 
         try:
             local_server = await loop.create_unix_server(
@@ -263,8 +324,9 @@ class LocalServerHandlerMaster(LocalServerHandler):
             node_name, request = data.split(b' ', 1)
             node_name = node_name.decode()
             if node_name in self.server.node.clients:
-                asyncio.create_task(self.log_exceptions(
-                    self.server.node.clients[node_name].send_request(b'dapi', self.name.encode() + b' ' + request)))
+                relay = asyncio.create_task(
+                    self.server.node.clients[node_name].send_request(b'dapi', self.name.encode() + b' ' + request))
+                relay.add_done_callback(functools.partial(self.get_dapi_relay_response, command))
                 return b'ok', b'Request forwarded to worker node'
             else:
                 raise WazuhClusterError(3022)
@@ -303,7 +365,10 @@ class LocalServerHandlerMaster(LocalServerHandler):
         dict
             Dict object containing nodes information.
         """
-        return b'ok', json.dumps(self.server.node.get_health(json.loads(filter_nodes))).encode()
+        return b'ok', json.dumps(
+            self.server.node.get_health(json.loads(filter_nodes)),
+            default=str
+        ).encode()
 
     def send_file_request(self, path, node_name):
         """Send a file from the API to the cluster.
@@ -359,29 +424,6 @@ class LocalServerHandlerWorker(LocalServerHandler):
     The local server handler instance that runs in worker nodes.
     """
 
-    def not_connected_response(self, command: bytes) -> Tuple[bytes, bytes]:
-        """Answer a request with error 3023 when the worker is not connected to the master.
-
-        Being disconnected from the master is a transient, recoverable situation (the worker
-        periodically retries the connection), so it is logged as a warning instead of letting
-        the exception reach the generic handler, which would log it at ERROR level.
-
-        Parameters
-        ----------
-        command : bytes
-            Received command from client.
-
-        Returns
-        -------
-        bytes
-            Result.
-        bytes
-            Response message.
-        """
-        self.logger.warning(f"Request '{command.decode()}' could not be forwarded, "
-                            f"worker is not connected to the master yet. It was answered with code 3023.")
-        return b'err', json.dumps(WazuhClusterError(3023), cls=c_common.WazuhJSONEncoder).encode()
-
     def process_request(self, command: bytes, data: bytes):
         """Define available requests in the local server.
 
@@ -405,38 +447,25 @@ class LocalServerHandlerWorker(LocalServerHandler):
         self.logger.debug2(f"Command received: {command}")
         if command == b'dapi':
             if self.server.node.client is None:
-                return self.not_connected_response(command)
-            asyncio.create_task(self.log_exceptions(
-                self.server.node.client.send_request(b'dapi', self.name.encode() + b' ' + data)))
+                raise WazuhClusterError(3023)
+            request = asyncio.create_task(
+                self.server.node.client.send_request(b'dapi', self.name.encode() + b' ' + data))
+            request.add_done_callback(functools.partial(self.get_dapi_relay_response, command))
             return b'ok', b'Added request to API requests queue'
         elif command == b'sendsync':
             if self.server.node.client is None:
-                return self.not_connected_response(command)
+                raise WazuhClusterError(3023)
             asyncio.create_task(self.log_exceptions(
                 self.server.node.client.send_request(b'sendsync', self.name.encode() + b' ' + data)))
             return None, None
         elif command == b'sendasync':
             if self.server.node.client is None:
-                return self.not_connected_response(command)
+                raise WazuhClusterError(3023)
             asyncio.create_task(self.log_exceptions(
                 self.server.node.client.send_request(b'sendsync', self.name.encode() + b' ' + data)))
             return b'ok', b'Added request to sendsync requests queue'
-        elif command == b'sendrreload':
-            if self.server.node.client is None:
-                return self.not_connected_response(command)
-            asyncio.create_task(self.log_exceptions(self.set_reload_ruleset_flag()))
-            return b'ok', json.dumps({'success': True}).encode()
         else:
             return super().process_request(command, data)
-
-    async def set_reload_ruleset_flag(self):
-        """Set the reload ruleset flag asynchronously for the worker node.
-
-        This method acquires the reload_ruleset_flag lock and sets the flag,
-        indicating that the ruleset should be reloaded.
-        """
-        async with self.server.node.client.reload_ruleset_flag:
-            self.server.node.client.reload_ruleset_flag.set()
 
     def get_nodes(self, arguments) -> Tuple[bytes, bytes]:
         """Forward 'get_nodes' request to the master node.
@@ -492,14 +521,15 @@ class LocalServerHandlerWorker(LocalServerHandler):
         if self.server.node.client is None:
             raise WazuhClusterError(3023)
         else:
-            request = asyncio.create_task(self.log_exceptions(self.server.node.client.send_request(command, arguments)))
+            request = asyncio.create_task(self.server.node.client.send_request(command, arguments))
             request.add_done_callback(functools.partial(self.get_api_response, command))
             return b'ok', b'Sent request to master node'
 
     def get_api_response(self, in_command, future):
         """Forward response sent by the master to the local client.
 
-        Callback of the send_request_to_master method.
+        Callback of the send_request_to_master method. An error, whether the master answered with one or the request
+        could not be relayed, is sent to the local client as an `err` reply, as if this node had raised it.
 
         Parameters
         ----------
@@ -508,6 +538,10 @@ class LocalServerHandlerWorker(LocalServerHandler):
         future : asyncio.Future object
             Request result.
         """
+        if (error := self.relay_error(future)) is not None:
+            self.send_error_to_local_client(in_command, error)
+            return
+
         send_res = asyncio.create_task(self.log_exceptions(
             self.send_request(command=b'dapi_res' if in_command == b'dapi' else b'control_res', data=future.result())))
         send_res.add_done_callback(self.send_res_callback)

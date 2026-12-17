@@ -1,7 +1,6 @@
 /*
  * Wazuh SysCollector
- * Copyright (C) 2015, Wazuh Inc.
- * January 12, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -11,7 +10,8 @@
 #include <iostream>
 #include <fstream>
 #include <regex>
-#include <syscollectorNormalizer.h>
+
+#include "syscollectorNormalizer.hpp"
 
 SysNormalizer::SysNormalizer(const std::string& configFile,
                              const std::string& target)

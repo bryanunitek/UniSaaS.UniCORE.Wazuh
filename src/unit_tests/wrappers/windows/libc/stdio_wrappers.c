@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -13,7 +13,7 @@
 #include <cmocka.h>
 #include <stdio.h>
 #include <string.h>
-#include "headers/defs.h"
+#include "defs.h"
 #include "../../common.h"
 
 

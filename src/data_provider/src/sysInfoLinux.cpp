@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 7, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,23 +12,29 @@
 #include <iostream>
 #include <regex>
 #include <sys/utsname.h>
+#include <unordered_set>
 #include "packages/modernPackageDataRetriever.hpp"
 #include "sharedDefs.h"
 #include "stringHelper.h"
-#include "filesystemHelper.h"
+#include <file_io_utils.hpp>
+#include <filesystem_wrapper.hpp>
 #include "cmdHelper.h"
 #include "osinfo/sysOsParsers.h"
+#include "hardware/cpuInfoLinux.h"
 #include "sysInfo.hpp"
-#include "readproc.h"
+#include "procpsWrapperLinux.hpp"
+#include "processes/processArgs.h"
 #include "networkUnixHelper.h"
 #include "networkHelper.h"
 #include "network/networkLinuxWrapper.h"
+#include "network/networkLinuxAddressResolver.h"
 #include "network/networkFamilyDataAFactory.h"
 #include "ports/portLinuxWrapper.h"
 #include "ports/portImpl.h"
 #include "packages/berkeleyRpmDbHelper.h"
 #include "packages/packageLinuxDataRetriever.h"
 #include "linuxInfoHelper.h"
+#include "timeHelper.h"
 #include "groups_linux.hpp"
 #include "user_groups_linux.hpp"
 #include "auth_failures_linux.hpp"
@@ -44,21 +49,6 @@
 #include "firefox.hpp"
 
 using ProcessInfo = std::unordered_map<int64_t, std::pair<int32_t, std::string>>;
-
-struct ProcTableDeleter
-{
-    void operator()(PROCTAB* proc)
-    {
-        closeproc(proc);
-    }
-    void operator()(proc_t* proc)
-    {
-        freeproc(proc);
-    }
-};
-
-using SysInfoProcessesTable = std::unique_ptr<PROCTAB, ProcTableDeleter>;
-using SysInfoProcess        = std::unique_ptr<proc_t, ProcTableDeleter>;
 
 static void parseLineAndFillMap(const std::string& line, const std::string& separator, std::map<std::string, std::string>& systemInfo)
 {
@@ -92,63 +82,39 @@ static bool getSystemInfo(const std::string& fileName, const std::string& separa
     return ret;
 }
 
-static nlohmann::json getProcessInfo(const SysInfoProcess& process)
+// process->cmd (/proc/<pid>/comm) is capped at TASK_COMM_LEN (15 chars); use the
+// untruncated argv[0] basename instead, falling back to comm for kernel threads,
+// which have no cmdline.
+static std::string getProcessName(const proc_t* process, const std::string& commandLine)
+{
+    const std::string baseName {commandLine.empty() ? std::string {} : std::filesystem::path(commandLine).filename().string()};
+    return baseName.empty() ? process->cmd : baseName;
+}
+
+static std::string getProcessCommandLine(const proc_t* process)
+{
+    return process->cmdline && process->cmdline[0] ? process->cmdline[0] : std::string {};
+}
+
+static nlohmann::json getProcessInfo(const proc_t* process)
 {
     nlohmann::json jsProcessInfo{};
     // Current process information
     jsProcessInfo["pid"]        = std::to_string(process->tid);
     jsProcessInfo["state"]      = &process->state;
-    jsProcessInfo["ppid"]       = process->ppid;
+    jsProcessInfo["parent_pid"] = process->ppid;
     jsProcessInfo["utime"]      = process->utime;
     jsProcessInfo["stime"]      = process->stime;
-    std::string commandLine;
-    std::string commandLineArgs;
+    // getProcessCommandLine() stays argv[0]: the process name and the SCA process rules are
+    // matched against the executable alone. The inventory gets the full command line.
+    const std::string executable {getProcessCommandLine(process)};
+    const auto args {ProcessArgs::fromArgv(process->cmdline)};
 
-    if (process->cmdline && process->cmdline[0])
-    {
-        commandLine = process->cmdline[0];
-
-        for (int idx = 1; process->cmdline[idx]; ++idx)
-        {
-            const auto cmdlineArgSize { sizeof(process->cmdline[idx]) };
-
-            if (strnlen(process->cmdline[idx], cmdlineArgSize) != 0)
-            {
-                commandLineArgs += process->cmdline[idx];
-
-                if (process->cmdline[idx + 1])
-                {
-                    commandLineArgs += " ";
-                }
-            }
-        }
-    }
-
-    // comm is capped at TASK_COMM_LEN; fall back to it whenever cmdline can't give a name.
-    const std::string baseName{commandLine.empty() ? std::string{} : std::filesystem::path(commandLine).filename().string()};
-    jsProcessInfo["name"] = baseName.empty() ? process->cmd : baseName;
-    jsProcessInfo["cmd"]        = commandLine;
-    jsProcessInfo["argvs"]      = commandLineArgs;
-    jsProcessInfo["euser"]      = process->euser;
-    jsProcessInfo["ruser"]      = process->ruser;
-    jsProcessInfo["suser"]      = process->suser;
-    jsProcessInfo["egroup"]     = process->egroup;
-    jsProcessInfo["rgroup"]     = process->rgroup;
-    jsProcessInfo["sgroup"]     = process->sgroup;
-    jsProcessInfo["fgroup"]     = process->fgroup;
-    jsProcessInfo["priority"]   = process->priority;
-    jsProcessInfo["nice"]       = process->nice;
-    jsProcessInfo["size"]       = process->size;
-    jsProcessInfo["vm_size"]    = process->vm_size;
-    jsProcessInfo["resident"]   = process->vm_rss;
-    jsProcessInfo["share"]      = process->share;
-    jsProcessInfo["start_time"] = Utils::timeTick2unixTime(process->start_time);
-    jsProcessInfo["pgrp"]       = process->pgrp;
-    jsProcessInfo["session"]    = process->session;
-    jsProcessInfo["tgid"]       = process->tgid;
-    jsProcessInfo["tty"]        = process->tty;
-    jsProcessInfo["processor"]  = process->processor;
-    jsProcessInfo["nlwp"]       = process->nlwp;
+    jsProcessInfo["name"]         = getProcessName(process, executable);
+    jsProcessInfo["command_line"] = ProcessArgs::commandLine(executable, args);
+    jsProcessInfo["args"]         = ProcessArgs::encode(args);
+    jsProcessInfo["args_count"]   = args.size();
+    jsProcessInfo["start"]        = Utils::rawTimestampToISO8601(static_cast<uint32_t>(Utils::timeTick2unixTime(process->start_time)));
     return jsProcessInfo;
 }
 
@@ -171,17 +137,9 @@ static std::string getSerialNumber()
 
 static std::string getCpuName()
 {
-    std::string retVal { UNKNOWN_VALUE };
     std::map<std::string, std::string> systemInfo;
     getSystemInfo(WM_SYS_CPU_DIR, ":", systemInfo);
-    const auto& it { systemInfo.find("model name") };
-
-    if (it != systemInfo.end())
-    {
-        retVal = it->second;
-    }
-
-    return retVal;
+    return CpuInfoLinux::cpuName(systemInfo);
 }
 
 static int getCpuCores()
@@ -214,15 +172,18 @@ static int getCpuMHz()
     else
     {
         int cpuFreq { 0 };
-        const auto cpusInfo { Utils::enumerateDir(WM_SYS_CPU_FREC_DIR) };
+
+        const file_system::FileSystemWrapper fileSystemWrapper;
+        const auto cpusInfo {fileSystemWrapper.list_directory(WM_SYS_CPU_FREC_DIR)};
+
         constexpr auto CPU_FREQ_DIRNAME_PATTERN {"cpu[0-9]+"};
         const std::regex cpuDirectoryRegex {CPU_FREQ_DIRNAME_PATTERN};
 
         for (const auto& cpu : cpusInfo)
         {
-            if (std::regex_match(cpu, cpuDirectoryRegex))
+            if (std::regex_match(cpu.string(), cpuDirectoryRegex))
             {
-                std::fstream file{WM_SYS_CPU_FREC_DIR + cpu + "/cpufreq/cpuinfo_max_freq", std::ios_base::in};
+                std::fstream file{WM_SYS_CPU_FREC_DIR + cpu.string() + "/cpufreq/cpuinfo_max_freq", std::ios_base::in};
 
                 if (file.is_open())
                 {
@@ -279,18 +240,18 @@ static void getMemory(nlohmann::json& info)
     }
 
     const auto ramTotal { memTotal == 0 ? 1 : memTotal };
-    info["ram_total"] = ramTotal;
-    info["ram_free"] = memFree;
-    info["ram_usage"] = 100 - (100 * memFree / ramTotal);
+    info["memory_total"] = ramTotal * 1024;
+    info["memory_free"] = memFree * 1024;
+    info["memory_used"] = (ramTotal - memFree) * 1024;
 }
 
 nlohmann::json SysInfo::getHardware() const
 {
     nlohmann::json hardware;
-    hardware["board_serial"] = getSerialNumber();
+    hardware["serial_number"] = getSerialNumber();
     hardware["cpu_name"] = getCpuName();
     hardware["cpu_cores"] = getCpuCores();
-    hardware["cpu_mhz"] = double(getCpuMHz());
+    hardware["cpu_speed"] = double(getCpuMHz());
     getMemory(hardware);
     return hardware;
 }
@@ -377,12 +338,15 @@ nlohmann::json SysInfo::getOsInfo() const
 
     if (uname(&uts) >= 0)
     {
-        ret["sysname"] = uts.sysname;
+        ret["os_kernel_name"] = uts.sysname;
         ret["hostname"] = uts.nodename;
-        ret["version"] = uts.version;
+        ret["os_kernel_version"] = uts.version;
         ret["architecture"] = uts.machine;
-        ret["release"] = uts.release;
+        ret["os_kernel_release"] = uts.release;
     }
+
+    // ECS-compliant os.type field (values: linux, macos, unix, windows)
+    ret["os_type"] = "linux";
 
     return ret;
 }
@@ -408,13 +372,29 @@ nlohmann::json SysInfo::getNetworks() const
     std::map<std::string, std::vector<ifaddrs*>> networkInterfaces;
     Utils::NetworkUnixHelper::getNetworks(interfacesAddress, networkInterfaces);
 
-    for (const auto& interface : networkInterfaces)
+    IPv4AddressLinks addressLinks;
+    const auto addressFlags { std::make_shared<IPv4AddressFlags>() };
+
+    try
+    {
+        addressLinks = NetworkLinuxAddressResolver::resolveLinks(NetworkLinuxAddressResolver::dumpIPv4Addresses(), interfacesAddress.get(), addressFlags.get());
+    }
+    catch (...)
+    {
+        // Without the dump, IPv4 entries keep being grouped by their label.
+    }
+
+    // One read of the IPv4 route table, shared by every entry.
+    const auto gatewaysV4 { std::make_shared<const IPv4Gateways>(NetworkLinuxInterface::loadGatewaysV4()) };
+    const auto gatewaysV6 { std::make_shared<const IPv6Gateways>(NetworkLinuxInterface::loadGatewaysV6(NetworkLinuxAddressResolver::dumpIPv6DefaultGateways)) };
+
+    for (const auto& interface : NetworkLinuxAddressResolver::groupByLink(interfacesAddress.get(), networkInterfaces, addressLinks))
     {
         nlohmann::json ifaddr {};
 
         for (auto addr : interface.second)
         {
-            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr)) };
+            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr, interface.first, addressFlags, gatewaysV4, gatewaysV6)) };
 
             if (networkInterfacePtr)
             {
@@ -422,21 +402,26 @@ nlohmann::json SysInfo::getNetworks() const
             }
         }
 
-        networks["iface"].push_back(ifaddr);
+        // Only the link entry carries the interface data; a group without it cannot be reported.
+        if (ifaddr.contains("interface_name"))
+        {
+            networks["iface"].push_back(ifaddr);
+        }
     }
 
     return networks;
 }
 
 
-ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_t>& inodes)
+ProcessInfo portProcessInfo(const std::string& procPath, const std::unordered_set<int64_t>& inodes)
 {
     ProcessInfo ret;
     auto getProcessName = [](const std::string & filePath) -> std::string
     {
         // Get stat file content.
         std::string processInfo { UNKNOWN_VALUE };
-        const std::string statContent {Utils::getFileContent(filePath)};
+        const file_io::FileIOUtils ioUtils;
+        const std::string statContent {ioUtils.getFileContent(filePath)};
 
         const auto openParenthesisPos {statContent.find("(")};
         const auto closeParenthesisPos {statContent.find(")")};
@@ -468,54 +453,97 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_
         return std::stoll(match);
     };
 
-    if (Utils::existsDir(procPath))
+    const file_system::FileSystemWrapper fs;
+
+    // A process can disappear between listing /proc and inspecting it (a short-lived process).
+    // The throwing std::filesystem::is_directory would then raise an ESRCH/ENOENT
+    // filesystem_error that, if it escaped, would abort the whole ports scan and log a misleading
+    // error. Treat a vanished entry as "not a directory" so we simply skip that PID and continue.
+    auto safeIsDirectory = [&fs](const std::filesystem::path & path) -> bool
     {
-        std::vector<std::string> procFiles = Utils::enumerateDir(procPath);
+        try
+        {
+            return fs.is_directory(path);
+        }
+        catch (const std::filesystem::filesystem_error&)
+        {
+            return false;
+        }
+    };
+
+    if (fs.is_directory(procPath))
+    {
+        auto procFiles = fs.list_directory(procPath);
 
         // Iterate proc directory.
         for (const auto& procFile : procFiles)
         {
             // Only directories that represent a PID are inspected.
-            const std::string procFilePath {procPath + "/" + procFile};
+            std::string procFileName = procFile.filename().string();
 
-            if (Utils::isNumber(procFile) && Utils::existsDir(procFilePath))
+            if (Utils::isNumber(procFileName) && safeIsDirectory(procFile))
             {
                 // Only fd directory is inspected.
-                const std::string pidFilePath {procFilePath + "/fd"};
+                const std::filesystem::path pidFilePath = procFile / "fd";
 
-                if (Utils::existsDir(pidFilePath))
+                if (safeIsDirectory(pidFilePath))
                 {
-                    std::vector<std::string> fdFiles = Utils::enumerateDir(pidFilePath);
+                    std::vector<std::filesystem::path> fdFiles;
+
+                    try
+                    {
+                        fdFiles = fs.list_directory(pidFilePath);
+                    }
+                    catch (const std::filesystem::filesystem_error& e)
+                    {
+                        std::cerr << "Error listing " << pidFilePath.string() << ": " << e.what() << std::endl;
+                        continue;
+                    }
 
                     // Iterate fd directory.
+                    int skippedFdCount {0};
+
                     for (const auto& fdFile : fdFiles)
                     {
-                        // Only sysmlinks that represent a socket are read.
-                        const std::string fdFilePath {pidFilePath + "/" + fdFile};
+                        // Only symlinks that represent a socket are read.
+                        const std::string fdFilePath = fdFile.string();
+                        const std::string fdFileName = fdFile.filename().string();
 
-                        if (!Utils::startsWith(fdFile, ".") && Utils::existsSocket(fdFilePath))
+                        try
                         {
-                            try
+                            if (!Utils::startsWith(fdFileName, ".") && fs.is_socket(fdFilePath))
                             {
-                                int64_t inode {findInode(fdFilePath)};
-
-                                if (std::any_of(inodes.cbegin(), inodes.cend(), [&](const auto it)
-                            {
-                                return it == inode;
-                            }))
+                                try
                                 {
-                                    std::string statPath {procFilePath + "/" + "stat"};
-                                    std::string processName = getProcessName(statPath);
-                                    int32_t pid { std::stoi(procFile) };
+                                    int64_t inode {findInode(fdFilePath)};
 
-                                    ret.emplace(std::make_pair(inode, std::make_pair(pid, processName)));
+                                    if (inodes.count(inode) != 0)
+                                    {
+                                        std::string statPath = (procFile / "stat").string();
+                                        std::string processName = getProcessName(statPath);
+                                        int32_t pid { std::stoi(procFileName) };
+
+                                        ret.emplace(std::make_pair(inode, std::make_pair(pid, processName)));
+                                    }
+                                }
+                                catch (const std::exception& e)
+                                {
+                                    std::cerr << "Error: " << e.what() << std::endl;
                                 }
                             }
-                            catch (const std::exception& e)
-                            {
-                                std::cerr << "Error: " << e.what() << std::endl;
-                            }
                         }
+                        catch (const std::filesystem::filesystem_error&)
+                        {
+                            ++skippedFdCount;
+                            continue;
+                        }
+                    }
+
+                    if (skippedFdCount > 0)
+                    {
+                        std::cerr << "Skipped " << skippedFdCount
+                                  << " fd entries in " << pidFilePath.string()
+                                  << " due to filesystem errors" << std::endl;
                     }
                 }
             }
@@ -528,11 +556,12 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_
 nlohmann::json SysInfo::getPorts() const
 {
     nlohmann::json ports;
-    std::deque<int64_t> inodes;
+    std::unordered_set<int64_t> inodes;
 
     for (const auto& portType : PORTS_TYPE)
     {
-        const auto fileContent { Utils::getFileContent(WM_SYS_NET_DIR + portType.second) };
+        const file_io::FileIOUtils ioUtils;
+        const auto fileContent {ioUtils.getFileContent(WM_SYS_NET_DIR + portType.second)};
         auto rows { Utils::split(fileContent, '\n') };
         auto fileBody { false };
 
@@ -549,7 +578,7 @@ nlohmann::json SysInfo::getPorts() const
                     row = Utils::trimRepeated(row, ' ');
                     const LinuxPortWrapper wrapper(portType.first, row);
                     PortImpl(wrapper).buildPortData(port);
-                    inodes.push_back(port.at("inode"));
+                    inodes.insert(port.at("file_inode").get<int64_t>());
                     ports.push_back(std::move(port));
                 }
 
@@ -571,18 +600,18 @@ nlohmann::json SysInfo::getPorts() const
         {
             try
             {
-                auto portInode = port.at("inode");
+                auto portInode = port.at("file_inode");
 
                 if (ret.find(portInode) != ret.end())
                 {
                     std::pair<int32_t, std::string> processInfoPair = ret.at(portInode);
-                    port["pid"] = processInfoPair.first;
-                    port["process"] = processInfoPair.second;
+                    port["process_pid"] = processInfoPair.first;
+                    port["process_name"] = processInfoPair.second;
                 }
             }
             catch (const std::exception& e)
             {
-                std::cerr << "Error while parsing pid and process from ports: " << e.what() << std::endl;
+                std::cerr << "Error while parsing process_pid and process_name from ports: " << e.what() << std::endl;
             }
         }
     }
@@ -592,26 +621,30 @@ nlohmann::json SysInfo::getPorts() const
 
 void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)> callback) const
 {
+    const int flags = PROC_FILLMEM | PROC_FILLSTAT | PROC_FILLSTATUS | PROC_FILLARG
+                      | PROC_FILLGRP | PROC_FILLUSR | PROC_FILLCOM | PROC_FILLENV;
 
-    const SysInfoProcessesTable spProcTable
+    ProcpsWrapper::scanProcesses(flags, [&callback](const proc_t* process)
     {
-        openproc(PROC_FILLMEM | PROC_FILLSTAT | PROC_FILLSTATUS | PROC_FILLARG | PROC_FILLGRP | PROC_FILLUSR | PROC_FILLCOM | PROC_FILLENV)
-    };
-
-    SysInfoProcess spProcInfo { readproc(spProcTable.get(), nullptr) };
-
-    while (nullptr != spProcInfo)
-    {
-        // Get process information object and push it to the caller
-        auto processInfo = getProcessInfo(spProcInfo);
+        auto processInfo = getProcessInfo(process);
         callback(processInfo);
-        spProcInfo.reset(readproc(spProcTable.get(), nullptr));
-    }
+    });
+}
+
+void SysInfo::processNames(std::function<void(const ProcessNames&)> callback)
+{
+    // Only stat (for comm) and cmdline are needed, so skip the environment, memory
+    // and user/group lookups that the full inventory scan pays for.
+    ProcpsWrapper::scanProcesses(PROC_FILLSTAT | PROC_FILLARG, [&callback](const proc_t* process)
+    {
+        const auto commandLine {getProcessCommandLine(process)};
+        callback({getProcessName(process, commandLine), commandLine, process->cmd});
+    });
 }
 
 void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
 {
-    FactoryPackagesCreator<LINUX_TYPE>::getPackages(callback);
+    FactoryPackagesCreator::getPackages(callback);
     std::map<std::string, std::set<std::string>> searchPaths =
     {
         {"PYPI", UNIX_PYPI_DEFAULT_BASE_DIRS},
@@ -620,9 +653,9 @@ void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
 
     std::unordered_set<std::string> excludePaths;
 
-    FactoryPackagesCreator<LINUX_TYPE>::getPythonPackages(excludePaths);
+    FactoryPackagesCreator::getPythonPackages(excludePaths);
 
-    ModernFactoryPackagesCreator<HAS_STDFILESYSTEM>::getPackages(searchPaths, callback, excludePaths);
+    ModernFactoryPackagesCreator::getPackages(searchPaths, callback, excludePaths);
 }
 
 nlohmann::json SysInfo::getHotfixes() const
@@ -639,6 +672,15 @@ nlohmann::json SysInfo::getGroups() const
 
     auto collectedGroups = groupsProvider.collect({});
 
+    // Resolve the members of every group in one pass over the group and passwd databases.
+    // Asking per group cost a group lookup and a whole passwd enumeration for each group, and
+    // on a host whose accounts come from a network directory each of those went to it.
+    // An empty set means "every group" and always yields an object keyed by gid.
+    const auto usersByGid = collectedGroups.empty()
+                            ? nlohmann::json::object()
+                            : userGroupsProvider.getUserNamesByGid({});
+    const auto noMembers = nlohmann::json::array();
+
     for (auto& group : collectedGroups)
     {
         nlohmann::json groupItem {};
@@ -650,8 +692,9 @@ nlohmann::json SysInfo::getGroups() const
         groupItem["group_uuid"] = UNKNOWN_VALUE;
         groupItem["group_is_hidden"] = 0;
 
-        std::set<gid_t> gids {static_cast<gid_t>(group["gid"].get<int>())};
-        auto collectedUsersGroups = userGroupsProvider.getUserNamesByGid(gids);
+        // Keyed exactly as getUserNamesByGid() built it, from gid_t.
+        const auto entry = usersByGid.find(std::to_string(static_cast<gid_t>(group["gid"].get<int>())));
+        const auto& collectedUsersGroups = entry != usersByGid.end() ? *entry : noMembers;
 
         if (collectedUsersGroups.empty())
         {
@@ -665,7 +708,7 @@ nlohmann::json SysInfo::getGroups() const
             {
                 if (!usersConcatenated.empty())
                 {
-                    usersConcatenated += secondaryArraySeparator;
+                    usersConcatenated += arraySeparator;
                 }
 
                 usersConcatenated += user.get<std::string>();
@@ -785,7 +828,7 @@ nlohmann::json SysInfo::getUsers() const
             {
                 if (!accumGroups.empty())
                 {
-                    accumGroups += secondaryArraySeparator;
+                    accumGroups += arraySeparator;
                 }
 
                 const auto groupName = group.get<std::string>();
@@ -804,15 +847,21 @@ nlohmann::json SysInfo::getUsers() const
 
         // Macos
         userItem["user_is_hidden"] = 0;
-        userItem["user_created"] = 0;
+        userItem["user_created"] = UNKNOWN_VALUE;
 
-        // Without a source the count is -1, which the inventory harvester drops, and the timestamp is 0.
+        // Without a source the count is not collected and the timestamp is unknown.
         const auto authFailures = authFailuresProvider.get(username);
-        userItem["user_auth_failed_count"] = authFailures.known ? static_cast<int64_t>(authFailures.count) : -1;
-        userItem["user_auth_failed_timestamp"] = authFailures.known ? static_cast<double>(authFailures.latest) : 0.0;
+        userItem["user_auth_failed_count"] =
+            authFailures.known ? nlohmann::json(static_cast<int64_t>(authFailures.count)) : nlohmann::json(NOT_COLLECTED_VALUE);
+        userItem["user_auth_failed_timestamp"] =
+            authFailures.known && authFailures.latest > 0
+            ? Utils::rawTimestampToISO8601(static_cast<uint32_t>(authFailures.latest))
+            : UNKNOWN_VALUE;
 
         const auto lastLoginEntry = lastLoginByName.find(username);
-        userItem["user_last_login"] = lastLoginEntry != lastLoginByName.end() ? lastLoginEntry->second : 0;
+        userItem["user_last_login"] = lastLoginEntry != lastLoginByName.end() && lastLoginEntry->second > 0
+                                      ? Utils::rawTimestampToISO8601(lastLoginEntry->second)
+                                      : UNKNOWN_VALUE;
 
         auto matched = false;
         auto lastLogin = 0;
@@ -844,7 +893,7 @@ nlohmann::json SysInfo::getUsers() const
                 {
                     userItem["host_ip"] = userItem["host_ip"].get<std::string>() == UNKNOWN_VALUE
                                           ? hostStr
-                                          : (userItem["host_ip"].get<std::string>() + primaryArraySeparator + hostStr);
+                                          : (userItem["host_ip"].get<std::string>() + arraySeparator + hostStr);
                 }
             }
         }
@@ -865,10 +914,12 @@ nlohmann::json SysInfo::getUsers() const
             if (singleShadow["username"] == username)
             {
                 matched = true;
-                userItem["user_password_expiration_date"] = singleShadow["expire"];
+                auto expireTimestamp = singleShadow["expire"].get<int64_t>();
+                auto lastChangeTimestamp = singleShadow["last_change"].get<int64_t>();
+                userItem["user_password_expiration_date"] = expireTimestamp > 0 ? Utils::rawTimestampToISO8601(static_cast<uint32_t>(expireTimestamp)) : UNKNOWN_VALUE;
                 userItem["user_password_hash_algorithm"] = singleShadow["hash_alg"];
                 userItem["user_password_inactive_days"] = singleShadow["inactive"];
-                userItem["user_password_last_change"] = singleShadow["last_change"];
+                userItem["user_password_last_change"] = lastChangeTimestamp > 0 ? lastChangeTimestamp : 0;
                 userItem["user_password_max_days_between_changes"] = singleShadow["max"];
                 userItem["user_password_min_days_between_changes"] = singleShadow["min"];
                 userItem["user_password_status"] = singleShadow["password_status"];
@@ -878,7 +929,7 @@ nlohmann::json SysInfo::getUsers() const
 
         if (!matched)
         {
-            userItem["user_password_expiration_date"] = 0;
+            userItem["user_password_expiration_date"] = UNKNOWN_VALUE;
             userItem["user_password_hash_algorithm"] = UNKNOWN_VALUE;
             userItem["user_password_inactive_days"] = 0;
             userItem["user_password_last_change"] = 0;
@@ -991,7 +1042,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
             extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
             extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
             extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+            extensionItem["package_version_"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
             extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
             extensionItem["package_vendor"]            = ext.value("author",              UNKNOWN_VALUE);
             extensionItem["package_build_version"]     = UNKNOWN_VALUE;
@@ -1032,7 +1083,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
             extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
             extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
             extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+            extensionItem["package_version_"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
             extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
             extensionItem["package_vendor"]            = ext.value("creator",             UNKNOWN_VALUE);
             extensionItem["package_build_version"]     = UNKNOWN_VALUE;

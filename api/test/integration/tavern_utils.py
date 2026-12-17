@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 from base64 import b64decode
-from datetime import datetime
+from datetime import datetime, timezone
 from json import loads
 
 from box import Box
@@ -65,8 +65,7 @@ def test_select_key_affected_items(response, select_key, flag_nested_key_list=Fa
     select_key : str
         Keys requested in select parameter. Lists and nested fields accepted e.g: id,cpu.mhz,json
     flag_nested_key_list : bool
-        Flag used to indicate that the nested key contains a list. Used to test endpoints like
-        GET /sca/{agent_id}/checks/{policy_id}.
+        Flag used to indicate that the nested key contains a list.
     """
     main_keys = set()
     nested_keys = dict()
@@ -98,58 +97,12 @@ def test_select_key_affected_items(response, select_key, flag_nested_key_list=Fa
             try:
                 if not flag_nested_key_list:
                     set2 = nested_key[1].symmetric_difference(set(item[nested_key[0]].keys()))
-
-                # If we are using select in endpoints like GET /sca/{agent_id}/checks/{policy_id},
-                # the nested field contains a list
                 else:
                     set2 = nested_key[1].symmetric_difference(set(item[nested_key[0]][0].keys()))
 
                 assert set2 == set(), f'Nested select keys are {nested_key[1]}, but this one is different {set2}'
             except KeyError:
                 assert nested_key[0] in main_keys
-
-
-def test_select_distinct_nested_sca_checks(response, select_key):
-    """Check that all items in response have no other keys than those specified in 'select_key'.
-
-    This function is specifically used for the SCA checks endpoint, when distinct=True and select contains a nested
-    field.
-
-    This function does not take into account min select fields.
-
-    Absence of 'select_key' in response does not raise any error. However, extra keys in response (not specified
-    in 'select_key') will raise assertion error.
-
-    Parameters
-    ----------
-    response : Request response
-    select_key : str
-        Keys requested in select parameter. Lists and nested fields accepted e.g: id,cpu.mhz,json
-    """
-    main_keys = set(select_key.split(','))
-
-    for item in response.json()['data']['affected_items']:
-        # Check that there are no keys in the item that are not specified in 'select_keys'
-        set1 = main_keys.symmetric_difference(set(item.keys()))
-        assert set1 == set() or set1 == set1.intersection(main_keys), \
-            f'Select keys are {main_keys}, but an item contains the keys: {set(item.keys())}'
-
-
-def test_select_key_affected_items_with_agent_id(response, select_key):
-    """
-    :param response: Request response
-    :param select_key: Parametrized key used for select param in request
-    :return: True if request response item key matches used select param
-    """
-    if '.' in select_key:
-        expected_keys_level0 = {'agent_id', select_key.split('.')[0]}
-        expected_keys_level1 = {select_key.split('.')[1]}
-        assert set(response.json()["data"]["affected_items"][0].keys()) == expected_keys_level0
-        assert set(
-            response.json()["data"]["affected_items"][0][select_key.split('.')[0]].keys()) == expected_keys_level1
-    else:
-        expected_keys = {'agent_id', select_key}
-        assert set(response.json()["data"]["affected_items"][0].keys()) == expected_keys
 
 
 def test_sort_response(response, key=None, reverse=False):
@@ -244,14 +197,6 @@ def test_validate_data_dict_field(response, fields_dict):
                 assert isinstance(element['count'], int)
 
 
-def test_count_elements(response, n_expected_items):
-    """
-    :param response: Request response
-    :param n_expected_items: Expected number of elements in affected_items
-    """
-    assert len(response.json()['data']['affected_items']) == n_expected_items
-
-
 def test_expected_value(response, key, expected_values, empty_response_possible=False):
     """Iterate all items in the response and check that <key> value is within <expected_values>.
 
@@ -291,10 +236,6 @@ def test_save_token_raw_format(response):
     return Box({'login_token': response.text})
 
 
-def test_save_response_data(response):
-    return Box({'response_data': response.json()['data']})
-
-
 def test_save_response_data_mitre(response, fields):
     response = response.json()['data']
     fields_response = list()
@@ -314,32 +255,6 @@ def test_validate_mitre(response, data, index=0):
             assert v == response.json()['data']['affected_items'][index][k]
 
 
-def test_validate_restart_by_node(response, data):
-    data = json.loads(data.replace("'", '"'))
-    affected_items = list()
-    for item in data['affected_items']:
-        if item['status'] == 'active':
-            affected_items.append(item['id'])
-    assert response.json()['data']['affected_items'] == affected_items
-    assert not response.json()['data']['failed_items']
-    healthcheck_agent_restart(response, affected_items)
-
-
-def test_validate_restart_by_node_rbac(response, permitted_agents):
-    data = response.json().get('data', None)
-    if data:
-        if data['affected_items']:
-            healthcheck_agent_restart(response, data['affected_items'])
-            for agent in data['affected_items']:
-                assert agent in permitted_agents
-        else:
-            assert data['total_affected_items'] == 0
-    else:
-        assert response.status_code == 403
-        assert response.json()['error'] == 4000
-        assert 'agent:id' in response.json()['detail']
-
-
 def test_validate_auth_context(response, expected_roles=None):
     """Check that the authorization context has been matched with the correct rules
 
@@ -352,18 +267,6 @@ def test_validate_auth_context(response, expected_roles=None):
     token = response.json()['data']['token'].split('.')[1]
     payload = loads(b64decode(token + '===').decode())
     assert payload['rbac_roles'] == expected_roles
-
-
-def test_validate_syscollector_hotfix(response, hotfix_filter=None, experimental=False):
-    hotfixes_keys = {'hotfix', 'scan_id', 'scan_time'}
-    if experimental:
-        hotfixes_keys.add('agent_id')
-    affected_items = response.json()['data']['affected_items']
-    if affected_items:
-        for item in affected_items:
-            assert set(item.keys()) == hotfixes_keys
-            if hotfix_filter:
-                assert item['hotfix'] == hotfix_filter
 
 
 def test_validate_group_configuration(response, expected_field, expected_value):
@@ -395,18 +298,14 @@ def test_validate_key_not_in_response(response, key):
     assert all(key not in item for item in response.json()["data"]["affected_items"])
 
 
-def test_validate_vd_scans(response, first_node_name, first_node_count, second_node_name, second_node_count,
-                           third_node_name, third_node_count):
-    nodes = []
-    if first_node_count > 0:
-        nodes.append(first_node_name)
-    if second_node_count > 0:
-        nodes.append(second_node_name)
-    if third_node_count > 0:
-        nodes.append(third_node_name)
+def test_user_me_roles(response, expected_roles):
+    """Check that the roles of GET /security/users/me are exactly the expected ones, with no other key.
 
-    # All the names in nodes must be in the response
-    assert all(node in response.json()["data"]["affected_items"] for node in nodes)
+    A role the caller cannot read is listed by id and name only: any rule, policy or other role field
+    would be an object the gated endpoints refuse.
+    """
+    roles = response.json()["data"]["affected_items"][0]["roles"]
+    assert roles == expected_roles, f'Expected roles {expected_roles}, got {roles}'
 
 
 def check_agentd_started(response, agents_list, restarted=True):
@@ -439,14 +338,14 @@ def check_agentd_started(response, agents_list, restarted=True):
         return datetime.strptime(timestamp, "%Y/%m/%d %H:%M:%S")
 
     # Save the time when the restart command was sent
-    restart_request_time = datetime.utcnow().replace(microsecond=0) - response.elapsed
+    restart_request_time = datetime.now(timezone.utc).replace(microsecond=0) - response.elapsed
 
     for agent_id in agents_list:
         tries = 0
         agentd_started_regex = (
             re.compile(r"agentd.+Started")
-            if restarted or agent_id in ["005", "006", "007", "008"]
-            else re.compile(r"agentd.+(Reload|Started)")
+            if restarted
+            else re.compile(r"agentd.+(Reload|reloading|Started)")
         )
         while tries < 80:
             try:
@@ -460,7 +359,7 @@ def check_agentd_started(response, agents_list, restarted=True):
             logs_after_restart = [agentd_log for agentd_log in output if
                                   get_timestamp(agentd_log).timestamp() >= restart_request_time.timestamp()]
 
-            # Check the log indicating agentd started is in the agent's ossec.log (after the restart request)
+            # Check the log indicating agentd started is in the agent's wazuh log file (after the restart request)
             if any(agentd_started_regex.search(string=agentd_log) for agentd_log in logs_after_restart):
                 break
 
@@ -485,7 +384,7 @@ def check_agent_active_status(agents_list):
     while tries < 25:
         try:
             # Get active agents
-            output = subprocess.check_output(f"docker exec env-wazuh-master-1 /var/ossec/framework/python/bin/python3 "
+            output = subprocess.check_output(f"docker exec env-wazuh-master-1 /var/wazuh-manager/framework/python/bin/python3 "
                                              f"{active_agents_script_path}".split()).decode().strip()
         except subprocess.SubprocessError as exc:
             raise subprocess.SubprocessError("Error while trying to get agents") from exc
@@ -522,61 +421,55 @@ def healthcheck_agent_restart(response, agents_list, restarted=True):
     check_agent_active_status(agents_list)
 
 
-def validate_update_check_response(response, current_version, update_check):
-    """Check that the update check response contains the expected fields, and verify if the 'last_available_*'
-    dictionaries have the correct keys and values.
+def test_no_internal_details(response):
+    """Check that an error response does not expose internals: tracebacks, source or install paths.
 
     Parameters
     ----------
     response : Request response
     """
-    error_code = response.json()['error']
-    if response.status_code == 500:
-        assert error_code == 2100
-        return
-
-    available_update_keys = ["last_available_major", "last_available_minor", "last_available_patch"]
-    keys_to_check = [
-        ("tag", str), ("description", (str, type(None))), ("title", str), ("published_date", str), ("semver", dict)
-    ]
-
-    data = response.json()['data']
-
-    assert error_code == 0
-    assert data['current_version'] == current_version
-    assert data['update_check'] == update_check
-    assert data['uuid'] is not None
-    last_check_date = data['last_check_date']
-    if update_check:
-        assert last_check_date is not None
-    else:
-        assert last_check_date == ''
-
-    for available_update in available_update_keys:
-        available_update_data = data[available_update]
-
-        assert isinstance(available_update_data, dict)
-
-        if available_update_data != {}:
-            for key, value_type in keys_to_check:
-                assert isinstance(available_update_data[key], value_type)
+    for marker in ('Traceback', 'File "/', '/var/wazuh-manager', 'wazuh.core', 'sqlite3.', 'Errno'):
+        assert marker not in response.text, f"The response exposes {marker!r}: {response.text[:300]}"
 
 
-def test_agent_ports(response, agents_list):
-    """Check that syscollector ports results belongs to certain agents.
+def test_pretty_format(response):
+    """Check that a `pretty=true` response is indented JSON.
 
     Parameters
     ----------
-    response : Request response.
-    agents_list : list
-        List of expected agents that should have port information.
+    response : Request response
     """
+    assert response.text.startswith('{\n'), f"The response is not indented: {response.text[:100]}"
+    json.loads(response.text)
 
+
+def test_every_agent_answered(response, agents_list, failed_codes=None):
+    """Check that every requested agent is reported once, as affected or as failed.
+
+    Parameters
+    ----------
+    response : Request response
+    agents_list : list
+        Agent IDs the request was made for.
+    failed_codes : dict, optional
+        Agent ID -> error code the agent must have failed with.
+    """
     data = response.json()['data']
+    affected = set(data['affected_items'])
+    failed = {agent_id: item['error']['code'] for item in data['failed_items'] for agent_id in item['id']}
+    assert affected.isdisjoint(failed), f"Agents reported both as affected and failed: {affected & set(failed)}"
+    assert affected | set(failed) == set(agents_list), f"Answered for {sorted(affected | set(failed))}"
+    for agent_id, code in (failed_codes or {}).items():
+        assert failed.get(agent_id) == code, f"Agent {agent_id} failed with {failed.get(agent_id)}, not {code}"
+    assert data['total_affected_items'] == len(affected)
 
-    expected_agents_with_ports =  set(agents_list.split(","))
-    current_agents_with_ports = { port_info["agent_id"] for port_info in data.get('affected_items', []) }
 
-    assert expected_agents_with_ports == current_agents_with_ports, \
-        f'Current agents listing ports ({current_agents_with_ports})  \
-            is different than expected ({expected_agents_with_ports}).'
+def test_no_cors_header(response):
+    """Check that the response does not allow the request's origin.
+
+    Parameters
+    ----------
+    response : Request response
+    """
+    assert 'access-control-allow-origin' not in response.headers, \
+        f"Origin allowed: {response.headers.get('access-control-allow-origin')}"

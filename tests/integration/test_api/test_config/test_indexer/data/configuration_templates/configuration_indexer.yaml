@@ -3,13 +3,9 @@
       indexer:
         allow: ALLOWED
   sections:
-    - section: indexer
-      elements:
-        - enabled:
-            value: yes
     - section: remote
       elements:
-        - connection:
-            value: secure
-        - port:
-            value: 1514
+        - legacy:
+            elements:
+              - port:
+                  value: 1514

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,8 +11,7 @@
 #include <stdarg.h>
 #include <setjmp.h>
 #include <cmocka.h>
-#include <errno.h>
-#include "../../headers/shared.h"
+#include "shared.h"
 #include "os_net_wrappers.h"
 
 int __wrap_OS_BindUnixDomainWithPerms(const char *path, int type, int max_msg_size, uid_t uid, gid_t gid, mode_t perm) {
@@ -42,27 +41,10 @@ int __wrap_OS_ConnectUnixDomain(const char *path, int type, int max_msg_size) {
     return mock();
 }
 
-int __wrap_OS_SendUDPbySize(int sock, int size, const char *msg) {
-    check_expected(sock);
-    check_expected(size);
-    check_expected(msg);
-
-    return mock();
-}
-
 int __wrap_OS_SendSecureTCP(int sock, uint32_t size, const void * msg) {
     check_expected(sock);
     check_expected(size);
     check_expected(msg);
-
-    return mock();
-}
-
-int __wrap_OS_SendSecureTCPTimeout(int sock, uint32_t size, const void * msg, int timeout) {
-    check_expected(sock);
-    check_expected(size);
-    check_expected(msg);
-    check_expected(timeout);
 
     return mock();
 }
@@ -91,16 +73,6 @@ int __wrap_OS_RecvSecureTCP(int sock, char * ret, uint32_t size) {
     return mock();
 }
 
-int __wrap_OS_RecvSecureTCPTimeout(int sock, char * ret, uint32_t size, int timeout) {
-    check_expected(sock);
-    check_expected(size);
-    check_expected(timeout);
-
-    strncpy(ret, mock_type(char*), size);
-
-    return mock();
-}
-
 int __wrap_OS_RecvUnix(int socket, int sizet, char *ret) {
     check_expected(socket);
     check_expected(sizet);
@@ -122,47 +94,15 @@ int __wrap_OS_ConnectTCP(u_int16_t _port, const char *_ip, int ipv6) {
     return mock_type(int);
 }
 
-int __wrap_OS_ConnectUDP(__attribute__((unused)) u_int16_t _port,
-                         __attribute__((unused)) const char *_ip,
-                         __attribute__((unused)) int ipv6) {
-    return mock();
-}
-
-int wrap_sockopt_errno = 0;
-
 int __wrap_OS_SetRecvTimeout(__attribute__((unused)) int socket,
                              __attribute__((unused)) long seconds,
                              __attribute__((unused)) long useconds) {
-    if (wrap_sockopt_errno) {
-        errno = wrap_sockopt_errno;
-    }
-
     return mock();
 }
 
 int __wrap_OS_SetSendTimeout(__attribute__((unused)) int socket,
                              __attribute__((unused)) int seconds) {
-    if (wrap_sockopt_errno) {
-        errno = wrap_sockopt_errno;
-    }
-
     return mock();
-}
-
-int __wrap_OS_SetKeepalive(__attribute__((unused)) int socket) {
-    return mock();
-}
-
-void __wrap_OS_SetKeepalive_Options(__attribute__((unused)) int socket,
-                                    __attribute__((unused)) int idle,
-                                    __attribute__((unused)) int intvl,
-                                    __attribute__((unused)) int cnt) {
-    function_called();
-}
-
-int __wrap_wnet_select(__attribute__((unused)) int sock,
-                       __attribute__((unused)) int timeout) {
-    return (int)mock();
 }
 
 uint32_t __wrap_wnet_order(uint32_t value) {

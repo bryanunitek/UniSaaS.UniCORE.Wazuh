@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -19,7 +19,7 @@ targets:
     - manager
 
 daemons:
-    - wazuh-authd
+    - wazuh-manager-authd
 
 os_platform:
     - linux
@@ -77,7 +77,7 @@ def test_authd_force_options_invalid_config(test_configuration, test_metadata, s
         or response message is made.
 
     wazuh_min_version:
-        4.3.0
+        5.0.0
 
     tier: 0
 

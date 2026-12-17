@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -6,35 +6,20 @@ import copy
 import json
 import os
 import re
-import socket
-import ssl
-from collections import OrderedDict
-from datetime import datetime, timezone
+import subprocess  # nosec B404 - runs the fixed wazuh-manager-conf CLI with a list argv, never a shell
+from datetime import timezone
 from enum import Enum
 from os.path import exists
-from typing import Dict, Optional, Union
+from typing import Union
 
-import certifi
-import httpx
-import wazuh
 from api import configuration
-from wazuh import WazuhError, WazuhException, WazuhInternalError
-from wazuh.core import common
+from wazuh import WazuhError, WazuhInternalError
+from wazuh.core import common, manager_conf
 from wazuh.core.cluster.utils import get_manager_status
-from wazuh.core.configuration import get_active_configuration, get_cti_url
-from wazuh.core.utils import get_utc_now, get_utc_strptime, tail
-from wazuh.core.wazuh_socket import WazuhSocket
+from wazuh.core.configuration import get_manager_conf
+from wazuh.core.utils import get_utc_strptime, tail
 
-
-_re_logtest = re.compile(r"^.*(?:ERROR: |CRITICAL: )(?:\[.*\] )?(.*)$")
-
-OSSEC_LOG_FIELDS = ['timestamp', 'tag', 'level', 'description']
-CTI_URL = get_cti_url()
-RELEASE_UPDATES_URL = os.path.join(CTI_URL, 'api', 'v1', 'ping')
-ONE_DAY_SLEEP = 60 * 60 * 24
-WAZUH_UID_KEY = 'wazuh-uid'
-WAZUH_TAG_KEY = 'wazuh-tag'
-USER_AGENT_KEY = 'user-agent'
+WAZUH_LOG_FIELDS = ['timestamp', 'tag', 'level', 'description']
 
 class LoggingFormat(Enum):
     plain = "plain"
@@ -47,8 +32,8 @@ def status() -> dict:
     return get_manager_status()
 
 
-def get_ossec_log_fields(log: str, log_format: LoggingFormat = LoggingFormat.plain) -> Union[tuple, None]:
-    """Get ossec.log log fields.
+def get_wazuh_log_fields(log: str, log_format: LoggingFormat = LoggingFormat.plain) -> Union[tuple, None]:
+    """Get wazuh-manager.log log fields.
 
     Parameters
     ----------
@@ -64,7 +49,7 @@ def get_ossec_log_fields(log: str, log_format: LoggingFormat = LoggingFormat.pla
     """
     if log_format == LoggingFormat.plain:
         regex_category = re.compile(
-            r"^(\d\d\d\d/\d\d/\d\d\s\d\d:\d\d:\d\d)\s(\S+)(?:\[.*)?:\s(DEBUG|INFO|CRITICAL|ERROR|WARNING):(.*)$")
+            r"^(\d\d\d\d/\d\d/\d\d\s\d\d:\d\d:\d\d)\s(\S+)(?:\[.*)?:\s(DEBUG|INFO|CRITICAL|ERROR|WARNING):\s?(.*)$")
 
         match = re.search(regex_category, log)
         if not match:
@@ -94,7 +79,8 @@ def get_ossec_log_fields(log: str, log_format: LoggingFormat = LoggingFormat.pla
     if "rootcheck" in tag:  # Unify rootcheck category
         tag = "wazuh-rootcheck"
 
-    return get_utc_strptime(date, '%Y/%m/%d %H:%M:%S'), tag, level.lower(), description
+    # Every writer of the manager log (the C logger and the engine) stamps the host's local time.
+    return get_utc_strptime(date, '%Y/%m/%d %H:%M:%S', date_is_at_utc=False), tag, level.lower(), description
 
 
 def get_wazuh_active_logging_format() -> LoggingFormat:
@@ -105,12 +91,11 @@ def get_wazuh_active_logging_format() -> LoggingFormat:
     LoggingFormat
         Wazuh active log format. Can either be `plain` or `json`. If it has both types, `plain` will be returned.
     """
-    active_logging = get_active_configuration(agent_id="000", component="com", configuration="logging")['logging']
-    return LoggingFormat.plain if active_logging['plain'] == "yes" else LoggingFormat.json
+    logging_config = get_manager_conf(section='logging')['logging']
+    return LoggingFormat.plain if 'plain' in logging_config.get('log_format') else LoggingFormat.json
 
-
-def get_ossec_logs(limit: int = 2000) -> list:
-    """Return last <limit> lines of ossec.log file.
+def get_wazuh_logs(limit: int = 2000) -> list:
+    """Return last <limit> lines of wazuh-manager.log file.
 
     Parameters
     ----------
@@ -133,11 +118,11 @@ def get_ossec_logs(limit: int = 2000) -> list:
         raise WazuhInternalError(1020)
 
     for line in wazuh_log_content:
-        log_fields = get_ossec_log_fields(line, log_format=log_format)
+        log_fields = get_wazuh_log_fields(line, log_format=log_format)
         if log_fields:
             date, tag, level, description = log_fields
 
-            # We transform local time (ossec.log) to UTC with ISO8601 maintaining time integrity
+            # We transform local time (wazuh log file) to UTC with ISO8601 maintaining time integrity
             timestamp = date.astimezone(timezone.utc).strftime(common.DATE_FORMAT)
             log_line = {'timestamp': timestamp, 'tag': tag, 'level': level, 'description': description}
             logs.append(log_line)
@@ -159,7 +144,7 @@ def get_logs_summary(limit: int = 2000) -> dict:
         Number of logs for every tag.
     """
     tags = dict()
-    logs = get_ossec_logs(limit)
+    logs = get_wazuh_logs(limit)
 
     for log in logs:
         if log['tag'] in tags:
@@ -171,90 +156,51 @@ def get_logs_summary(limit: int = 2000) -> dict:
     return tags
 
 
-def validate_ossec_conf() -> str:
-    """Check if Wazuh configuration is OK.
+def validate_manager_conf(conf_file: str = None) -> dict:
+    """Check that the manager configuration file (etc/wazuh-manager.conf) is valid.
 
-    Raises
-    ------
-    WazuhInternalError(1014)
-        If there is a socket communication error.
-    WazuhInternalError(1013)
-        If it is unable to connect to socket.
-    WazuhInternalError(1901)
-        If 'execq' socket cannot be created.
-    WazuhInternalError(1904)
-        If there is bad data received from 'execq'.
-
-    Returns
-    -------
-    str
-        Status of the configuration.
-    """
-
-    # Socket path
-    wcom_socket_path = common.WCOM_SOCKET
-    # Message for checking Wazuh configuration
-    wcom_msg = common.CHECK_CONFIG_COMMAND
-
-    # Connect to wcom socket
-    if exists(wcom_socket_path):
-        try:
-            wcom_socket = WazuhSocket(wcom_socket_path)
-        except WazuhException as e:
-            extra_msg = f'Socket: WAZUH_PATH/queue/sockets/com. Error {e.message}'
-            raise WazuhInternalError(1013, extra_message=extra_msg)
-    else:
-        raise WazuhInternalError(1901)
-
-    # Send msg to wcom socket
-    try:
-        wcom_socket.send(wcom_msg.encode())
-
-        buffer = bytearray()
-        datagram = wcom_socket.receive()
-        buffer.extend(datagram)
-
-    except (socket.error, socket.timeout) as e:
-        raise WazuhInternalError(1014, extra_message=str(e))
-    finally:
-        wcom_socket.close()
-
-    try:
-        response = parse_execd_output(buffer.decode('utf-8').rstrip('\0'))
-    except (KeyError, json.decoder.JSONDecodeError) as e:
-        raise WazuhInternalError(1904, extra_message=str(e))
-
-    return response
-
-
-def parse_execd_output(output: str) -> Dict:
-    """Parse output from execd socket to fetch log message and remove log date, log daemon, log level, etc.
+    Delegates to `bin/wazuh-manager-conf validate`, the same loader the daemons use, so the schema and the
+    cross-field semantics (certificate files, port collisions...) are checked exactly once, in one place.
 
     Parameters
     ----------
-    output : str
-        Raw output from execd.
+    conf_file : str
+        File to validate. Default: common.MANAGER_CONF.
+
+    Raises
+    ------
+    WazuhInternalError(1020)
+        If the configuration file doesn't exist.
+    WazuhError(1130)
+        If the file does not match the schema or its semantics (the message carries the JSON pointer).
+    WazuhError(1908)
+        If the validator could not run.
 
     Returns
     -------
     dict
-        Cleaned log message in a dictionary structure.
+        Status of the configuration with 'status' key set to 'OK' if valid.
     """
-    json_output = json.loads(output)
-    error_flag = json_output['error']
-    if error_flag != 0:
-        errors = []
-        log_lines = json_output['message'].splitlines(keepends=False)
-        for line in log_lines:
-            match = _re_logtest.match(line)
-            if match:
-                errors.append(match.group(1))
-        errors = list(OrderedDict.fromkeys(errors))
-        raise WazuhError(1908, extra_message=', '.join(errors))
-    else:
-        response = {'status': 'OK'}
+    conf_file = conf_file or common.MANAGER_CONF
+    if not exists(conf_file):
+        raise WazuhInternalError(1020)
 
-    return response
+    # cli_path() rather than a hardcoded installed path: on a source checkout the CLI lives in
+    # src/build/bin, and hardcoding here made every valid upload fail its post-write validation
+    # (the pre-write check in update_manager_conf() already resolves through cli_path()).
+    command = [manager_conf.cli_path(), '-H', common.WAZUH_PATH, '-f', conf_file, 'validate']
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=30)  # nosec B603
+    except (OSError, subprocess.SubprocessError) as e:
+        raise WazuhError(1908, extra_message=str(e))
+
+    if completed.returncode == 0:
+        return {'status': 'OK'}
+
+    detail = (completed.stderr or completed.stdout).strip()
+    if completed.returncode == 1:
+        raise WazuhError(1130, extra_message=detail)
+    raise WazuhError(1908, extra_message=detail)
 
 
 def get_api_conf() -> dict:
@@ -266,94 +212,3 @@ def get_api_conf() -> dict:
         API configuration.
     """
     return copy.deepcopy(configuration.api_conf)
-
-
-def _get_ssl_context() -> ssl.SSLContext:
-    """Return a default ssl context."""
-    return ssl.create_default_context(cafile=certifi.where())
-
-
-def get_update_information_template(
-        uuid: str,
-        update_check: bool,
-        current_version: str = f"v{wazuh.__version__}",
-        last_check_date: Optional[datetime] = None
-) -> dict:
-    """Build and return a template for the update_information dict.
-
-    Parameters
-    ----------
-    uuid : str
-        Wazuh UID to include in the result.
-    update_check : bool
-        Indicates if the check is enabled or not.
-    current_version : str, optional
-        Indicates the current version of Wazuh, by default wazuh.__version__.
-    last_check_date : Optional[datetime], optional
-        Indicates the datetime of the last check, by default None.
-
-    Returns
-    -------
-    dict
-        Template with the given data.
-    """
-    return {
-        'uuid': uuid,
-        'last_check_date': last_check_date if last_check_date is not None else '',
-        'current_version': current_version,
-        'update_check': update_check,
-        'last_available_major': {},
-        'last_available_minor': {},
-        'last_available_patch': {},
-    }
-
-
-async def query_update_check_service(installation_uid: str) -> dict:
-    """Make a query to the update check service and retrieve updates information.
-
-    Parameters
-    ----------
-    installation_uid : str
-        Wazuh UID to include in the query.
-
-    Returns
-    -------
-    update_information : dict
-        Updates information.
-    """
-    current_version = f'v{wazuh.__version__}'
-    headers = {
-        WAZUH_UID_KEY: installation_uid,
-        WAZUH_TAG_KEY: current_version,
-        USER_AGENT_KEY: f'Wazuh UpdateCheckService/{current_version}'
-    }
-
-    update_information = get_update_information_template(
-        uuid=installation_uid,
-        update_check=True,
-        current_version=current_version,
-        last_check_date=get_utc_now()
-    )
-
-    async with httpx.AsyncClient(verify=_get_ssl_context()) as client:
-        try:
-            response = await client.get(RELEASE_UPDATES_URL, headers=headers, follow_redirects=True)
-            response_data = response.json()
-
-            update_information['status_code'] = response.status_code
-
-            if response.status_code == 200:
-                if len(response_data['data']['major']):
-                    update_information['last_available_major'].update(**response_data['data']['major'][-1])
-                if len(response_data['data']['minor']):
-                    update_information['last_available_minor'].update(**response_data['data']['minor'][-1])
-                if len(response_data['data']['patch']):
-                    update_information['last_available_patch'].update(**response_data['data']['patch'][-1])
-            else:
-                update_information['message'] = response_data['errors']['detail']
-        except httpx.RequestError as err:
-            update_information.update({'message': str(err), 'status_code': 500})
-        except Exception as err:
-            update_information.update({'message': str(err), 'status_code': 500})
-
-    return update_information

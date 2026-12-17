@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 28, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -11,7 +10,6 @@
 
 #include "osinfo/sysOsParsers.h"
 #include "stringHelper.h"
-#include "filesystemHelper.h"
 #include "sharedDefs.h"
 
 static bool parseUnixFile(const std::vector<std::pair<std::string, std::string>>& keyMapping,
@@ -349,55 +347,6 @@ bool FedoraOsParser::parseFile(std::istream& in, nlohmann::json& output)
     return ret;
 }
 
-bool SolarisOsParser::parseFile(std::istream& in, nlohmann::json& output)
-{
-    const std::string HEADER_STRING{"Solaris "};
-    output["os_name"] = "SunOS";
-    output["os_platform"] = "sunos";
-    std::string line;
-    size_t pos{std::string::npos};
-
-    while (pos == std::string::npos && std::getline(in, line))
-    {
-        line = Utils::trim(line);
-        pos = line.find(HEADER_STRING);
-
-        if (std::string::npos != pos)
-        {
-            line = line.substr(pos + HEADER_STRING.size());
-            pos = line.find(" ");
-
-            if (pos != std::string::npos)
-            {
-                line = line.substr(0, pos);
-            }
-
-            output["os_version"] = Utils::trim(line);
-            findMajorMinorVersionInString(Utils::trim(line), output);
-        }
-    }
-
-    return std::string::npos == pos ? false : true;
-}
-
-bool HpUxOsParser::parseUname(const std::string& in, nlohmann::json& output)
-{
-    constexpr auto PATTERN_MATCH{R"(B\.([0-9].*\.[0-9]*))"};
-    std::string match;
-    std::regex pattern{PATTERN_MATCH};
-    const auto ret {Utils::findRegexInString(in, match, pattern, 1)};
-
-    if (ret)
-    {
-        output["os_version"] = match;
-        findMajorMinorVersionInString(match, output);
-    }
-
-    output["os_name"] = "HP-UX";
-    output["os_platform"] = "hp-ux";
-    return ret;
-}
-
 bool AlpineOsParser::parseFile(std::istream& in, nlohmann::json& output)
 {
     constexpr auto PATTERN_MATCH{R"((?:[0-9]+\.)?(?:[0-9]+\.)?(?:[0-9]+))"};
@@ -446,6 +395,8 @@ bool MacOsParser::parseSystemProfiler(const std::string& in, nlohmann::json& out
         if (Utils::findRegexInString(info["os_name"], match, pattern, 1))
         {
             output["os_name"] = std::move(match);
+            // The whole line, e.g. "macOS 26.6.2 (25G83)": setOsFull() keeps it.
+            output["os_full"] = Utils::trim(info["os_name"].get<std::string>());
         }
         else
         {
@@ -476,7 +427,7 @@ bool MacOsParser::parseUname(const std::string& in, nlohmann::json& output)
         {"23", "Sonoma"},
         {"24", "Sequoia"},
         {"25", "Tahoe"},
-        {"26", "Golden Gate"},
+        {"27", "Golden Gate"},
     };
     constexpr auto PATTERN_MATCH{"[0-9]+"};
     std::string match;

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2023, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "shared.h"
-#include "../../../wazuh_modules/wmodules.h"
+#include "wmodules.h"
 
 #include "../../wrappers/wazuh/shared/list_op_wrappers.h"
 #include "../../wrappers/posix/signal_wrappers.h"
@@ -35,7 +35,22 @@ int __wrap_sleep (unsigned int __seconds) {
     return mock();
 }
 
+#ifndef WIN32
+int __real_kill(pid_t pid, int sig);
+static bool fork_spawns_holder; // Start a long-lived process right before the real fork, as another module thread could
+static pid_t holder_pid;
+#endif
+
 pid_t __wrap_fork(void) {
+#ifndef WIN32
+    if (fork_spawns_holder) {
+        if ((holder_pid = __real_fork()) == 0) {
+            execlp("sleep", "sleep", "5", (char *)NULL);
+            _exit(1);
+        }
+        return __real_fork();
+    }
+#endif
     return mock_type(pid_t);
 }
 
@@ -295,63 +310,6 @@ static void test_wm_kill_children_fork_failed(void ** state) {
     wm_children_list = NULL;
 }
 
-static void test_wm_kill_children_timeout_kill_child(void ** state) {
-    pid_t sid = 1234;
-    pid_t * p_sid = NULL;
-    OSListNode * node = NULL;
-
-    wm_children_list = OSList_Create();
-    OSList_SetFreeDataPointer(wm_children_list, free);
-
-    wm_kill_timeout = 1;
-
-    os_calloc(1, sizeof(pid_t), p_sid);
-    *p_sid = sid;
-    node = (OSListNode *) calloc(1, sizeof(OSListNode));
-    node->data = p_sid;
-
-    will_return(__wrap_OSList_GetFirstNode, node);
-
-    pid_t pidOk = 0;
-    will_return(__wrap_fork, pidOk);
-
-    expect_value(__wrap_kill,pid,sid*(-1));
-    expect_value(__wrap_kill,sig,SIGTERM);
-    will_return(__wrap_kill,0);
-
-    will_return(__wrap_sleep, OS_SUCCESS);
-
-    expect_value(__wrap_kill,pid,sid*(-1));
-    expect_value(__wrap_kill,sig,0);
-    will_return(__wrap_kill,-1);
-
-    errno = 3;
-
-    expect_function_call(__wrap_exit);
-
-    expect_string(__wrap__merror, formatted_msg, "wm_kill_children(): Couldn't wait PID 1234: (3) No such process.");
-
-    expect_function_call(__wrap_exit);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Killing process group 1234");
-
-    expect_value(__wrap_kill,pid,sid*(-1));
-    expect_value(__wrap_kill,sig,SIGKILL);
-    will_return(__wrap_kill,0);
-
-    expect_function_call(__wrap_exit);
-
-    test_mode = false;
-
-    wm_kill_children(sid);
-
-    os_free(p_sid);
-    os_free(node);
-
-    OSList_Destroy(wm_children_list);
-    wm_children_list = NULL;
-}
-
 static void test_wm_kill_children_parent(void ** state) {
     pid_t sid = 1234;
     pid_t * p_sid = NULL;
@@ -414,6 +372,35 @@ static void test_wm_exec_exit_code_signal(void ** state) {
     // convention), never as exit code 0 -- WEXITSTATUS() alone is unspecified on
     // a signalled process and reads as 0 on Linux, which is what this guards against.
     assert_int_equal(wm_exec_exit_code(status), 128 + SIGKILL);
+}
+
+static void test_wm_exec_output_not_held_by_concurrent_child(void ** state) {
+    char command[] = "echo done";
+    char * output = NULL;
+    int status = -1;
+    const time_t start = time(NULL);
+
+    fork_spawns_holder = true;
+    const int ret = wm_exec(command, &output, &status, 0, NULL);
+    fork_spawns_holder = false;
+    const time_t elapsed = time(NULL) - start;
+
+    assert_true(holder_pid > 0);
+    // A holder that already exited would not hold the pipe, and the test would prove nothing
+    const bool holder_alive = waitpid(holder_pid, NULL, WNOHANG) == 0;
+
+    if (holder_alive) {
+        __real_kill(holder_pid, SIGKILL);
+        waitpid(holder_pid, NULL, 0);
+    }
+
+    assert_true(holder_alive);
+    assert_int_equal(ret, 0);
+    assert_int_equal(status, 0);
+    assert_non_null(output);
+    assert_true(elapsed < 3);
+
+    os_free(output);
 }
 #endif
 
@@ -564,11 +551,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_wm_remove_sid_not_found, setup_modules, teardown_modules),
         cmocka_unit_test_setup_teardown(test_wm_remove_sid_success, setup_modules, teardown_modules),
         cmocka_unit_test_setup_teardown(test_wm_kill_children_fork_failed, setup_modules, NULL),
-        cmocka_unit_test_setup_teardown(test_wm_kill_children_timeout_kill_child, setup_modules, NULL),
         cmocka_unit_test_setup_teardown(test_wm_kill_children_parent, setup_modules, NULL),
 #ifndef WIN32
         cmocka_unit_test(test_wm_exec_exit_code_normal_exit),
-        cmocka_unit_test(test_wm_exec_exit_code_signal)
+        cmocka_unit_test(test_wm_exec_exit_code_signal),
+        cmocka_unit_test_setup_teardown(test_wm_exec_output_not_held_by_concurrent_child, setup_modules, teardown_modules)
 #endif
 #else
         cmocka_unit_test_setup_teardown(test_wm_append_handle_null_list, NULL, NULL),

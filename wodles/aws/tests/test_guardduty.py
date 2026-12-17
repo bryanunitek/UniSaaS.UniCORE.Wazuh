@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -18,20 +18,28 @@ import guardduty
 SAMPLE_EVENT_1 = {'key1': 'value1', 'key2': 'value2'}
 
 
-@pytest.mark.parametrize('guardduty_native', [True, False])
 @patch('aws_bucket.AWSCustomBucket.__init__')
-def test_aws_guardduty_bucket_initializes_properly(mock_custom_bucket, guardduty_native):
-    """Test if the instances of AWSGuardDutyBucket are created properly."""
-    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=guardduty_native):
+def test_aws_guardduty_bucket_initializes_properly(mock_custom_bucket):
+    """Test if GuardDuty native buckets are created properly."""
+    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=True):
         instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
 
-        mock_custom_bucket.assert_called_once()
-        assert instance.service == "GuardDuty"
+    mock_custom_bucket.assert_called_once()
+    assert instance.service == "GuardDuty"
+    assert instance.type == "GuardDutyNative"
 
-        if guardduty_native:
-            assert instance.type == "GuardDutyNative"
-        else:
-            assert instance.type == "GuardDutyKinesis"
+
+@patch('guardduty.aws_tools.error')
+@patch('aws_bucket.AWSCustomBucket.__init__')
+def test_aws_guardduty_bucket_initialization_ko(mock_custom_bucket, mock_error):
+    """Test unsupported GuardDuty Kinesis buckets exit with the expected code."""
+    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=False):
+        with pytest.raises(SystemExit) as e:
+            utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
+
+    assert e.value.code == utils.INVALID_TYPE_ERROR_CODE
+    mock_custom_bucket.assert_called_once()
+    mock_error.assert_called_once()
 
 
 @pytest.mark.parametrize('object_list, result', [(utils.LIST_OBJECT_V2, True),
@@ -72,6 +80,25 @@ def test_aws_guardduty_bucket_check_guardduty_type_handles_exceptions(mock_wazuh
     assert e.value.code == utils.UNEXPECTED_ERROR_WORKING_WITH_S3
 
 
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhAWSDatabase.__init__')
+def test_aws_guardduty_bucket_check_guardduty_type_handles_exception_with_message_attr(mock_wazuh_aws_integration, mock_sts):
+    """Test 'check_guardduty_type' logs err.message when the exception has a message attribute."""
+    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type'):
+        instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
+
+    err = Exception("S3 error")
+    err.message = "detailed S3 error message"
+
+    with patch('aws_tools.debug') as mock_debug, pytest.raises(SystemExit) as e:
+        instance.client = MagicMock()
+        instance.client.list_objects_v2.side_effect = err
+        instance.check_guardduty_type()
+
+    assert e.value.code == utils.UNEXPECTED_ERROR_WORKING_WITH_S3
+    mock_debug.assert_any_call(f"+++ Unexpected error: {err.message}", 2)
+
+
 @patch('aws_bucket.AWSLogsBucket.get_base_prefix', return_value='base_prefix/')
 @patch('guardduty.AWSGuardDutyBucket.check_guardduty_type')
 @patch('aws_bucket.AWSCustomBucket.__init__')
@@ -84,75 +111,40 @@ def test_aws_guardduty_bucket_get_service_prefix(mock_custom_bucket, mock_type, 
     assert instance.get_service_prefix(utils.TEST_ACCOUNT_ID) == expected_base_prefix
 
 
-@pytest.mark.parametrize('guardduty_native', [True, False])
 @patch('aws_bucket.AWSLogsBucket.get_service_prefix', return_value='service_prefix/')
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')
 @patch('wazuh_integration.WazuhAWSDatabase.__init__')
-def test_aws_guardduty_bucket_get_full_prefix(mock_wazuh_aws_integration, mock_sts, mock_service_prefix,
-                                              guardduty_native):
-    """Test 'get_full_prefix' method the expected prefix depending on the GuardDuty bucket type.
-
-    Parameters
-    ----------
-    guardduty_native: bool
-        Result for the 'check_guardduty_type' call that determines the GuardDuty bucket type.
-    """
-    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=guardduty_native):
+def test_aws_guardduty_bucket_get_full_prefix(mock_wazuh_aws_integration, mock_sts, mock_service_prefix):
+    """Test 'get_full_prefix' returns the native GuardDuty prefix."""
+    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=True):
         instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket, prefix='prefix/')
 
-        if instance.type == "GuardDutyNative":
-            assert os.path.join(instance.get_service_prefix(utils.TEST_ACCOUNT_ID), utils.TEST_REGION, '') == \
-                   instance.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
-        else:
-            assert instance.prefix == instance.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
+    assert os.path.join(instance.get_service_prefix(utils.TEST_ACCOUNT_ID), utils.TEST_REGION, '') == \
+           instance.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
 
 
-@pytest.mark.parametrize('guardduty_native', [True, False])
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')
 @patch('wazuh_integration.WazuhAWSDatabase.__init__')
-def test_aws_guardduty_bucket_get_base_prefix(mock_wazuh_aws_integration, mock_sts, guardduty_native: bool):
-    """Test 'get_full_prefix' method the expected base prefix depending on the GuardDuty bucket type.
-
-    Parameters
-    ----------
-    guardduty_native: bool
-        Result for the 'check_guardduty_type' call that determines the GuardDuty bucket type.
-    """
-    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=guardduty_native):
+def test_aws_guardduty_bucket_get_base_prefix(mock_wazuh_aws_integration, mock_sts):
+    """Test 'get_base_prefix' returns the native GuardDuty base prefix."""
+    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=True):
         instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket, prefix='prefix/')
 
-        if instance.type == "GuardDutyNative":
-            assert instance.get_base_prefix() == os.path.join(instance.prefix, 'AWSLogs', '')
-        else:
-            assert instance.get_base_prefix() == instance.prefix
+    assert instance.get_base_prefix() == os.path.join(instance.prefix, 'AWSLogs', '')
 
 
-@pytest.mark.parametrize('guardduty_native', [True, False])
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')
 @patch('wazuh_integration.WazuhAWSDatabase.__init__')
-def test_aws_guardduty_bucket_iter_regions_and_accounts(mock_wazuh_aws_integration, mock_sts, guardduty_native: bool):
-    """Test 'iter_regions_and_accounts' method makes the necessary calls in order to process the bucket's files
-    depending on the GuardDuty bucket type.
-
-    Parameters
-    ----------
-    guardduty_native: bool
-        Result for the 'check_guardduty_type' call that determines the GuardDuty bucket type.
-    """
+def test_aws_guardduty_bucket_iter_regions_and_accounts(mock_wazuh_aws_integration, mock_sts):
+    """Test 'iter_regions_and_accounts' processes only the native GuardDuty bucket format."""
     account_ids = [utils.TEST_ACCOUNT_ID]
     regions = [utils.TEST_REGION]
-    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=guardduty_native), \
-            patch('aws_bucket.AWSBucket.iter_regions_and_accounts') as mock_bucket_regions_and_accounts, \
-            patch('aws_bucket.AWSCustomBucket.iter_regions_and_accounts') as mock_custom_regions_and_accounts:
+    with patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=True), \
+            patch('aws_bucket.AWSBucket.iter_regions_and_accounts') as mock_bucket_regions_and_accounts:
         instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
 
-        if instance.type == "GuardDutyNative":
-            instance.iter_regions_and_accounts(account_ids, regions)
-            mock_bucket_regions_and_accounts.assert_called_with(instance, account_ids, regions)
-        else:
-            instance.iter_regions_and_accounts(account_ids, regions)
-            assert instance.check_prefix
-            mock_custom_regions_and_accounts.assert_called_with(instance, account_ids, regions)
+        instance.iter_regions_and_accounts(account_ids, regions)
+        mock_bucket_regions_and_accounts.assert_called_with(instance, account_ids, regions)
 
 
 @patch('guardduty.AWSGuardDutyBucket.send_msg')
@@ -269,79 +261,6 @@ def test_aws_guardduty_bucket_already_processed(mock_custom_bucket, mock_type, m
         mock_parent_already_processed.assert_not_called()
     else:
         mock_parent_already_processed.assert_called_once()
-
-
-@pytest.mark.parametrize('guardduty_type, start_after, expected_start_after', [
-    ("GuardDutyNative",
-     "AWSLogs/123456789123/GuardDuty/us-east-1/2026/03/19/9f7b0b8c-5ec8-32ec-8e77-c738515b4f6f.jsonl.gz",
-     "AWSLogs/123456789123/GuardDuty/us-east-1/2026/03/19/"),
-    ("GuardDutyNative",
-     "prefix/AWSLogs/123456789123/GuardDuty/us-east-1/2026/01/05/1a2b3c4d-aaaa-bbbb-cccc-dddddddddddd.jsonl.gz",
-     "prefix/AWSLogs/123456789123/GuardDuty/us-east-1/2026/01/05/"),
-    ("GuardDutyKinesis",
-     "some/kinesis/path/2026/03/19/file.gz",
-     "some/kinesis/path/2026/03/19/file.gz"),
-    ("GuardDutyNative",
-     "AWSLogs/123456789123/GuardDuty/us-east-1/",
-     "AWSLogs/123456789123/GuardDuty/us-east-1/"),
-    ("GuardDutyNative",
-     "backfill/2026/03/20/AWSLogs/123456789123/GuardDuty/us-east-1/2026/03/25/9f7b0b8c-xxxx.jsonl.gz",
-     "backfill/2026/03/20/AWSLogs/123456789123/GuardDuty/us-east-1/2026/03/25/"),
-])
-@patch('aws_bucket.AWSCustomBucket.build_s3_filter_args')
-@patch('guardduty.AWSGuardDutyBucket.check_guardduty_type')
-@patch('aws_bucket.AWSCustomBucket.__init__')
-def test_aws_guardduty_bucket_build_s3_filter_args(mock_custom_bucket, mock_type, mock_parent_build,
-                                                    guardduty_type, start_after, expected_start_after):
-    """Test 'build_s3_filter_args' rewinds the marker to the day folder for GuardDutyNative."""
-    mock_parent_build.return_value = {
-        'Bucket': utils.TEST_BUCKET,
-        'MaxKeys': 1000,
-        'Prefix': 'test/',
-        'StartAfter': start_after
-    }
-    instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
-    instance.type = guardduty_type
-
-    result = instance.build_s3_filter_args(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
-    assert result['StartAfter'] == expected_start_after
-
-
-@patch('aws_bucket.AWSCustomBucket.build_s3_filter_args')
-@patch('guardduty.AWSGuardDutyBucket.check_guardduty_type')
-@patch('aws_bucket.AWSCustomBucket.__init__')
-def test_aws_guardduty_bucket_build_s3_filter_args_no_rewind_when_iterating(mock_custom_bucket, mock_type,
-                                                                             mock_parent_build):
-    """Test 'build_s3_filter_args' does not rewind the marker when iterating (pagination)."""
-    original_start_after = "AWSLogs/123456789123/GuardDuty/us-east-1/2026/03/19/9f7b0b8c-xxxx.jsonl.gz"
-    mock_parent_build.return_value = {
-        'Bucket': utils.TEST_BUCKET,
-        'MaxKeys': 1000,
-        'Prefix': 'test/',
-        'StartAfter': original_start_after
-    }
-    instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
-    instance.type = "GuardDutyNative"
-
-    result = instance.build_s3_filter_args(utils.TEST_ACCOUNT_ID, utils.TEST_REGION, iterating=True)
-    assert result['StartAfter'] == original_start_after
-
-
-@patch('aws_bucket.AWSCustomBucket.build_s3_filter_args')
-@patch('guardduty.AWSGuardDutyBucket.check_guardduty_type')
-@patch('aws_bucket.AWSCustomBucket.__init__')
-def test_aws_guardduty_bucket_build_s3_filter_args_no_start_after(mock_custom_bucket, mock_type, mock_parent_build):
-    """Test 'build_s3_filter_args' handles cases where StartAfter is not present in filter args."""
-    mock_parent_build.return_value = {
-        'Bucket': utils.TEST_BUCKET,
-        'MaxKeys': 1000,
-        'Prefix': 'test/',
-    }
-    instance = utils.get_mocked_bucket(class_=guardduty.AWSGuardDutyBucket)
-    instance.type = "GuardDutyNative"
-
-    result = instance.build_s3_filter_args(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
-    assert 'StartAfter' not in result
 
 
 @pytest.mark.parametrize('log_key, json_file_content, result',

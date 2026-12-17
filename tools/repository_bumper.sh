@@ -15,6 +15,7 @@ PATTERN_STAGE='^(alpha|beta|rc)[0-9]{1,2}$'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 date_time=$(date '+%Y-%m-%d_%H-%M-%S')
 LOG_FILE="${SCRIPT_DIR}/repository_bumper_${date_time}.log"
+skip_urls=""
 
 log_action() {
     local message="$1"
@@ -172,13 +173,13 @@ update_file_sources() {
 
     # Update defs.h
     if [[ -n "$new_version" ]]; then
-        local defs_file="$DIR_SRC/headers/defs.h"
+        local defs_file="$DIR_SRC/shared/include/defs.h"
         local current_defs_version
-        current_defs_version=$(grep -E '^#define __ossec_version' "$defs_file" \
-            | sed -E 's/^#define __ossec_version\s+"v([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
+        current_defs_version=$(grep -E '^#define __wazuh_version' "$defs_file" \
+            | sed -E 's/^#define __wazuh_version\s+"v([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
 
         if [[ "$current_defs_version" != "$new_version" ]]; then
-            sed -i -E "s|(^#define __ossec_version\s+\"v)[0-9]+\.[0-9]+\.[0-9]+(\")|\1${new_version}\2|" "$defs_file"
+            sed -i -E "s|(^#define __wazuh_version\s+\"v)[0-9]+\.[0-9]+\.[0-9]+(\")|\1${new_version}\2|" "$defs_file"
             log_action "Modified $defs_file with new version: $new_version"
         fi
     fi
@@ -186,8 +187,7 @@ update_file_sources() {
     # Update wazuh-*.sh scripts
     for script in \
         "$DIR_SRC/init/wazuh-server.sh" \
-        "$DIR_SRC/init/wazuh-client.sh" \
-        "$DIR_SRC/init/wazuh-local.sh"
+        "$DIR_SRC/init/wazuh-client.sh"
     do
         if [[ -n "$new_version" ]]; then
             local current_script_version
@@ -216,29 +216,6 @@ update_file_sources() {
         fi
     done
 
-    # Update wazuh-installer.nsi
-    local nsi_file="$DIR_SRC/win32/wazuh-installer.nsi"
-    if [[ -n "$new_version" ]]; then
-        local current_nsi_version
-        current_nsi_version=$(grep -E '^!define VERSION' "$nsi_file" \
-            | sed -E 's/^!define VERSION\s+"([0-9]+\.[0-9]+\.[0-9]+)".*/\1/')
-
-        if [[ "$current_nsi_version" != "$new_version" ]]; then
-            sed -i -E "s|(^!define VERSION\s+\")[0-9]+\.[0-9]+\.[0-9]+(\")|\1${new_version}\2|" "$nsi_file"
-            sed -i -E "s|(^VIProductVersion\s+\")[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\")|\1${new_version}.0\2|" "$nsi_file"
-            log_action "Modified $nsi_file with new version: $new_version"
-        fi
-    fi
-    if [[ -n "$new_stage" ]]; then
-        local current_nsi_stage
-        current_nsi_stage=$(grep -E '^!define REVISION' "$nsi_file" \
-            | sed -E 's/^!define REVISION\s+"([^"]+)".*/\1/')
-
-        if [[ "$current_nsi_stage" != "$new_stage" ]]; then
-            sed -i -E "s|(^!define REVISION\s+\")[^\"]+(\")|\1${new_stage}\2|" "$nsi_file"
-            log_action "Modified $nsi_file with new stage: $new_stage"
-        fi
-    fi
 
     # Update wazuh-installer.wxs
     if [[ -n "$new_version" ]]; then
@@ -338,6 +315,7 @@ update_file_api() {
     local new_stage="$2"
     local setup_file="${DIR_API}/setup.py"
     local spec_file="${DIR_API}/api/spec/spec.yaml"
+    local api_reference_file="${DIR_ROOT}/docs/ref/modules/server-api/api-reference.md"
 
     [[ -z "$new_version" && -z "$new_stage" ]] && return
 
@@ -348,13 +326,7 @@ update_file_api() {
             | sed -E "s/^[[:space:]]*version='([^']+)'.*/\1/"
         )
 
-        local current_spec_version
-        current_spec_version=$(
-            grep -E "^[[:space:]]*version:[[:space:]]*'" "$spec_file" \
-            | sed -E "s/^[[:space:]]*version:[[:space:]]*'([0-9]+\.[0-9]+\.[0-9]+)'.*/\1/"
-        )
-
-        # Only if the version in setup.py does NOT match new_version, we apply changes
+        # Only if the version in setup.py does NOT match new_version, update version fields
         if [[ "$current_setup_version" != "$new_version" ]]; then
             sed -i -E \
                 "s|^([[:space:]]*version=')[^']+(',)|\1${new_version}\2|" \
@@ -364,17 +336,42 @@ update_file_api() {
                 "s|^([[:space:]]*version:[[:space:]]*')[0-9]+\.[0-9]+\.[0-9]+(')|\1${new_version}\2|" \
                 "$spec_file"
 
-            sed -i -E \
-                "s|(\/v)[0-9]+\.[0-9]+\.[0-9]+(/)|\1${new_version}\2|g" \
-                "$spec_file"
-
-            local version_short
-            version_short=$(echo "$new_version" | awk -F. '{print $1 "." $2}')
-            sed -i -E \
-                "s|(com/)[0-9]+\.[0-9]+(/)|\1${version_short}\2|g" \
-                "$spec_file"
-
             log_action "Updated version to '${new_version}' in: $setup_file and $spec_file"
+        fi
+
+        if [[ -f "$api_reference_file" ]]; then
+            sed -i -E \
+                "s|(\"api_version\":[[:space:]]*\")[0-9]+\.[0-9]+\.[0-9]+(\")|\1${new_version}\2|" \
+                "$api_reference_file"
+        fi
+
+        # URL updates run independently of setup.py version to support two-step bump flow:
+        # step 1 (--set-as-main) updates version values only, skipping all URL rewrites;
+        # step 2 (no flag) replaces all URL refs (main or versioned) even when setup.py
+        # already has the target version.
+        local version_short
+        version_short=$(echo "$new_version" | awk -F. '{print $1 "." $2}')
+        if [[ -z "$skip_urls" ]]; then
+            # Build the target ref for blob/ URLs.
+            # - Pre-release (stage non-empty): tag format vMAJOR.MINOR.PATCH-STAGE (e.g. v5.0.0-beta3)
+            # - Release branch (stage empty): branch name format MAJOR.MINOR.PATCH (e.g. 5.0.0, no v)
+            local url_ref
+            if [[ -n "$new_stage" ]]; then
+                url_ref="v${new_version}-${new_stage}"
+            else
+                url_ref="${new_version}"
+            fi
+
+            # blob/ paths: match main, vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH-STAGE,
+            # and MAJOR.MINOR.PATCH (branch name without v) so any existing ref format
+            # can be replaced on subsequent bumps.
+            sed -i -E \
+                "s~(blob/)(v?main|v[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+[0-9]+)?|[0-9]+\.[0-9]+\.[0-9]+)(/)~\1${url_ref}\4~g" \
+                "$spec_file"
+            # documentation URLs use 2-part version without v prefix (e.g. wazuh.com/5.0/)
+            sed -i -E \
+                "s~(wazuh\.com/)(main|[0-9]+\.[0-9]+)(/)~\1${version_short}\3~g" \
+                "$spec_file"
         fi
     fi
 
@@ -391,7 +388,29 @@ update_file_api() {
                 "s|^([[:space:]]*x-revision:[[:space:]]*')[^']+(')|\1${new_stage}\2|" \
                 "$spec_file"
 
+            # Also update inline `revision:` values in example response blocks so
+            # the example payload reflects the current stage instead of going stale.
+            sed -i -E \
+                "s|^([[:space:]]+revision:[[:space:]]*')[^']+(')|\1${new_stage}\2|" \
+                "$spec_file"
+
             log_action "Updated revision to '${new_stage}' in: $spec_file"
+        fi
+
+        if [[ -f "$api_reference_file" ]]; then
+            local current_api_ref_stage
+            current_api_ref_stage=$(
+                grep -E '"revision":[[:space:]]*"' "$api_reference_file" \
+                | head -n1 \
+                | sed -E 's/.*"revision":[[:space:]]*"([^"]+)".*/\1/'
+            )
+
+            if [[ "$current_api_ref_stage" != "$new_stage" ]]; then
+                sed -i -E \
+                    "s|(\"revision\":[[:space:]]*\")[^\"]+(\")|\1${new_stage}\2|" \
+                    "$api_reference_file"
+                log_action "Updated revision to '${new_stage}' in: $api_reference_file"
+            fi
         fi
     fi
 }
@@ -474,44 +493,75 @@ update_file_packages() {
 update_root_changelog() {
     local new_version="$1"
     local changelog_file="$DIR_ROOT/CHANGELOG.md"
+    local repo_url="https://github.com/wazuh/wazuh"
 
     if [[ -z "$new_version" ]]; then
         return
     fi
 
+    # Skeleton for the new version: every section and block heading with an
+    # empty table ready to receive entries.
+    local table_header=$'| Issue | Comment |\n|-------|---------|'
+    local skeleton="## [v${new_version}]"
+    local section block
+    for section in Manager Agent; do
+        skeleton+=$'\n\n'"### ${section}"
+        for block in Added Changed Removed Fixed; do
+            skeleton+=$'\n\n'"#### ${block}"$'\n\n'"${table_header}"
+        done
+    done
+
     if [[ ! -f "$changelog_file" ]]; then
-        echo -e "# Change Log\nAll notable changes to this project will be documented in this file.\n" > "$changelog_file"
+        echo "$skeleton" > "$changelog_file"
+        log_action "Created $changelog_file with new version: $new_version"
+        return
     fi
 
-    if grep -q "\[$new_version\]" "$changelog_file"; then
+    local version_escaped="${new_version//./\\.}"
+    if grep -qE "^## \[v?${version_escaped}\]" "$changelog_file"; then
         log_action "Version $new_version already exists in changelog."
         return
     fi
 
-    local inserted=0
-    local temp_file
-    temp_file=$(mktemp)
+    # Candidate prior versions: every version section being replaced by a link
+    # plus the versions already listed under "## Prior versions", newest first.
+    local candidates
+    candidates=$(
+        {
+            grep -E '^## \[v?[0-9]+\.[0-9]+\.[0-9]+\]' "$changelog_file" \
+                | sed -E 's/^## \[v?([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/'
+            sed -n '/^## Prior versions/,$p' "$changelog_file" \
+                | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | sed 's/^v//'
+        } | sort -Vru
+    )
 
-    while IFS= read -r line; do
-        if [[ "$line" =~ ^##\ \[v?([0-9]+\.[0-9]+\.[0-9]+)\] ]]; then
-            existing_version="${BASH_REMATCH[1]}"
-            if [[ "$existing_version" == "$new_version" ]]; then
-                log_action "Duplicate version $new_version found, skipping."
-                return
-            fi
-            if [[ $inserted -eq 0 ]] && [[ "$(printf "%s\n%s" "$new_version" "$existing_version" | sort -Vr | head -n1)" == "$new_version" ]]; then
-                echo -e "## [v$new_version]\n" >> "$temp_file"
-                inserted=1
-            fi
-        fi
-        echo "$line" >> "$temp_file"
-    done < "$changelog_file"
+    # Ignore versions older than 5.0.0 and keep every version belonging to the
+    # two latest minor series.
+    local prior_tags
+    prior_tags=$(awk -F. -v min_major=5 '
+        NF < 3 { next }
+        $1 < min_major { next }
+        { mm = $1 "." $2 }
+        !(mm in minors) {
+            if (nminors == 2) next
+            minors[mm]; nminors++
+        }
+        { print }' <<< "$candidates")
 
-    if [[ $inserted -eq 0 ]]; then
-        echo -e "## [v$new_version]\n" >> "$temp_file"
+    # Rebuild the changelog: the new version skeleton plus the prior-version links.
+    local new_content="$skeleton"
+    if [[ -n "$prior_tags" ]]; then
+        new_content+=$'\n\n'"## Prior versions"$'\n'
+        local tag
+        while IFS= read -r tag; do
+            [[ -z "$tag" ]] && continue
+            new_content+=$'\n'"- [v${tag}](${repo_url}/blob/v${tag}/CHANGELOG.md)"
+        done <<< "$prior_tags"
     fi
 
-    mv "$temp_file" "$changelog_file"
+    local current
+    current=$(<"$changelog_file")
+    add_command "$changelog_file" "$current" "$new_content"
     log_action "Modified $changelog_file with new version: $new_version"
 }
 
@@ -545,10 +595,11 @@ update_version() {
 }
 
 usage() {
-    echo "Usage: $0 --version VERSION --stage STAGE --date DATE"
+    echo "Usage: $0 --version VERSION --stage STAGE --date DATE [--set-as-main]"
     echo "  --version VERSION   Version number (e.g., 4.9.1)"
     echo "  --stage STAGE       Stage name (e.g., alpha, beta, rc)"
     echo "  --date DATE         Release date in format YYYY-MM-DD (e.g., 2025-04-14)"
+    echo "  --set-as-main       Update version values only, skipping all URL rewrites"
 }
 
 parse_args() {
@@ -565,6 +616,10 @@ parse_args() {
         --date)
             new_date="$2"
             shift 2
+            ;;
+        --set-as-main)
+            skip_urls=true
+            shift
             ;;
         *)
             echo "Unknown option: $1"
