@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -56,6 +56,8 @@ class AbstractServerHandler(c_common.Handler):
         self.server = server
         self.loop = loop
         self.last_keepalive = utils.get_utc_now().timestamp()
+        # What the peer is once its hello identifies it; until then a subclass may log it under a neutral tag.
+        self.peer_tag = tag
         self.tag = tag
         context_tag.set(self.tag)
         self.name = None
@@ -91,11 +93,13 @@ class AbstractServerHandler(c_common.Handler):
         count = self.server.connection_counts.get(self.ip, 0)
         if count >= MAX_CONNECTIONS_PER_IP:
             self.logger.warning(f"Too many connections from {self.ip} ({count}), rejecting.")
+            self.close_reason_logged = True
             transport.close()
             return
         if self.server.total_connections >= MAX_TOTAL_CONNECTIONS:
             self.logger.warning(f"Too many total connections ({self.server.total_connections}), "
                                 f"rejecting connection from {self.ip}.")
+            self.close_reason_logged = True
             transport.close()
             return
         self.server.connection_counts[self.ip] = count + 1
@@ -104,6 +108,7 @@ class AbstractServerHandler(c_common.Handler):
         self.logger.info(f'Connection from {peername}')
         self.transport = transport
         self._start_handshake_deadline()
+        self.start_session()
 
     def _start_handshake_deadline(self) -> None:
         """Arm a timer that closes this connection if the handshake is never completed."""
@@ -122,6 +127,7 @@ class AbstractServerHandler(c_common.Handler):
         self._handshake_deadline = None
         if self.name is None:
             self.logger.warning("Closing connection: handshake not completed within deadline.")
+            self.close_reason_logged = True
             if self.transport is not None:
                 self.transport.close()
 
@@ -193,7 +199,7 @@ class AbstractServerHandler(c_common.Handler):
             self.name = node_name
             self._cancel_handshake_deadline()
             self.server.clients[self.name] = self
-            self.tag = f'{self.tag} {self.name}'
+            self.tag = f'{self.peer_tag} {self.name}'
             context_tag.set(self.tag)
             self.handler_tasks.append(self.loop.create_task(self.broadcast_reader()))
             return b'ok', f'Client {self.name} added'.encode()
@@ -250,8 +256,11 @@ class AbstractServerHandler(c_common.Handler):
         elif exc is not None:
             self.logger.error(f"Error during handshake with incoming connection: {exc}. \n"
                               f"{''.join(traceback.format_tb(exc.__traceback__))}", exc_info=False)
-        else:
-            self.logger.error("Error during handshake with incoming connection.", exc_info=False)
+        elif not self.close_reason_logged:
+            # The peer closed the connection before identifying itself and nothing on this side refused it (a port
+            # probe or a load-balancer health check, for instance): there is no error to report. When this side
+            # refused it, the reason was already logged.
+            self.logger.info(f"Connection from {self.ip} closed before the handshake completed.")
 
     def add_request(self, broadcast_id, f, *args, **kwargs):
         """Add a request to the queue to execute a function in this server handler.
@@ -314,7 +323,7 @@ class AbstractServer:
         concurrency_test : int
             Number of requests to do in the concurrency test.
         configuration : dict
-            ossec.conf cluster configuration.
+            wazuh-manager.conf cluster configuration.
         cluster_items : dict
             cluster.json cluster internal configuration.
         logger : Logger object
@@ -332,6 +341,7 @@ class AbstractServer:
         # logging tag
         context_tag.set(self.tag)
         self.tasks = [self.check_clients_keepalive]
+        self.tasks_event = asyncio.Event()
         self.handler_class = AbstractServerHandler
         self.loop = asyncio.get_running_loop()
         self.broadcast_results = {}
@@ -546,13 +556,16 @@ class AbstractServer:
         """
         keep_alive_logger = self.setup_task_logger("Keep alive")
         while True:
+            await self.tasks_event.wait()
+            
             keep_alive_logger.debug("Calculating.")
             curr_timestamp = utils.get_utc_now().timestamp()
             # Iterate all clients and close the connection when their last keepalive is older than allowed.
             for client_name, client in self.clients.copy().items():
-                if curr_timestamp - client.last_keepalive > self.cluster_items['intervals']['master']['max_allowed_time_without_keepalive']:
-                    keep_alive_logger.error("No keep alives have been received from {} in the last minute. "
-                                            "Disconnecting".format(client_name), exc_info=False)
+                max_allowed = self.cluster_items['intervals']['master']['max_allowed_time_without_keepalive']
+                if curr_timestamp - client.last_keepalive > max_allowed:
+                    keep_alive_logger.error("No keep alives have been received from {} in the last {} seconds. "
+                                            "Disconnecting".format(client_name, max_allowed), exc_info=False)
                     client.transport.close()
             keep_alive_logger.debug("Calculated.")
             await asyncio.sleep(self.cluster_items['intervals']['master']['check_worker_lastkeepalive'])

@@ -1,18 +1,19 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * May 16, 2023.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _DEFER_H_
 #define _DEFER_H_
 
-#define DEFER(...) auto CONCAT(__defer_auto_defer__, __COUNTER__) = deferFunc(__VA_ARGS__)
+#define DEFER(...)        auto CONCAT(__defer_auto_defer__, __COUNTER__) = deferFunc(__VA_ARGS__)
 #define DEFER_STATIC(...) static auto CONCAT(__defer_auto_defer__, __COUNTER__) = deferFunc(__VA_ARGS__)
 
 #define CONCAT(x, y)      CONCAT_IMPL(x, y)
@@ -31,26 +32,26 @@
 template<typename F>
 class Defer final
 {
-    public:
-        /**
-         * @brief Constructor that stores a function object
-         * @param f The function object to be stored
-         */
-        explicit Defer(F f)
-            : m_f(f)
-        {
-        }
+public:
+    /**
+     * @brief Constructor that stores a function object
+     * @param f The function object to be stored
+     */
+    explicit Defer(F f)
+        : m_f(f)
+    {
+    }
 
-        /**
-         * @brief Destructor that calls the stored function object
-         */
-        ~Defer()
-        {
-            m_f();
-        }
+    /**
+     * @brief Destructor that calls the stored function object
+     */
+    ~Defer()
+    {
+        m_f();
+    }
 
-    private:
-        F m_f; ///< The stored function object
+private:
+    F m_f; ///< The stored function object
 };
 
 /**

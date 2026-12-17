@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -454,3 +454,12 @@ def database_execute_script(connector, sql_file):
 def database_execute_query(connector, query, query_params={}):
     row = connector.execute(query, query_params).fetchone()
     return row[0] if row and len(row) == 1 else row
+
+
+def apply_expected_startafter(bucket, marker: str, aws_account_id: str, aws_region: str) -> str:
+    """Apply the same StartAfter normalization used by AWSBucket when reparse=False."""
+    marker = bucket.rewind_marker_to_day_folder(marker, aws_account_id, aws_region)
+    if bucket.only_logs_after:
+        only_logs_marker = bucket.marker_only_logs_after(aws_region, aws_account_id)
+        marker = only_logs_marker if only_logs_marker > marker else marker
+    return marker

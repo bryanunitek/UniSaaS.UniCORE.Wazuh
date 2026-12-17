@@ -1,7 +1,6 @@
 /*
  * Wazuh DBSYNC
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -23,6 +22,9 @@ constexpr auto DB_PERMISSIONS
 {
     0640
 };
+
+/// @brief How long a connection waits on a busy/locked database before giving up.
+constexpr int DB_BUSY_TIMEOUT_MS {5000};
 
 using namespace SQLite;
 using ExpandedSQLPtr = std::unique_ptr<char, CustomDeleter<decltype(&sqlite3_free), sqlite3_free>>;
@@ -49,14 +51,20 @@ static sqlite3* openSQLiteDb(const std::string& path, const int flags = SQLITE_O
 
     if (SQLITE_OK != result)
     {
-        std::string errorMsg = "Error opening SQLite database '" + path + "' (SQLite error code: " + std::to_string(result) + ")";
+        std::string errorMsg = "Failed to open SQLite database at path '" + path + "': ";
+        errorMsg += sqlite3_errstr(result);
 
+        // If pDb is not null, we can get a more detailed error message
         if (pDb)
         {
-            errorMsg += ": " + std::string(sqlite3_errmsg(pDb));
+            errorMsg += " - " + std::string(sqlite3_errmsg(pDb));
+            sqlite3_close_v2(pDb);
         }
 
-        checkSqliteResult(result, errorMsg);
+        throw sqlite_error
+        {
+            std::make_pair(result, errorMsg)
+        };
     }
 
     return pDb;
@@ -89,6 +97,7 @@ Connection::Connection(const std::string& path)
     }
 
 #endif
+    sqlite3_busy_timeout(m_db.get(), DB_BUSY_TIMEOUT_MS);
 }
 
 void Connection::close()

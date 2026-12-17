@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -66,12 +66,12 @@ from pathlib import Path
 import sys
 import os
 
+import psutil
 import pytest
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
 from wazuh_testing.modules.fim.configuration import SYSCHECK_DEBUG
 from wazuh_testing.modules.agentd.configuration import AGENTD_DEBUG
 from wazuh_testing.constants.platforms import MACOS
-from wazuh_testing.utils.services import search_process_by_command
 from wazuh_testing.constants.daemons import SYSCHECK_DAEMON
 
 from . import TEST_CASES_PATH, CONFIGS_PATH
@@ -93,7 +93,8 @@ local_internal_options = {SYSCHECK_DEBUG: 2, AGENTD_DEBUG: 2 }
 
 @pytest.mark.parametrize('test_configuration, test_metadata', zip(test_configuration, test_metadata), ids=cases_ids)
 def test_process_priority(test_configuration, test_metadata, configure_local_internal_options,
-                             truncate_monitored_files, set_wazuh_configuration, folder_to_monitor, daemons_handler):
+                             truncate_monitored_files, set_wazuh_configuration, folder_to_monitor, daemons_handler,
+                             detect_end_scan):
     '''
     description: Check if the process priority of the 'wazuh-syscheckd' daemon set in the 'process_priority' tag
                  is updated correctly. For this purpose, the test will monitor a testing folder and, once FIM starts,
@@ -127,6 +128,10 @@ def test_process_priority(test_configuration, test_metadata, configure_local_int
         - daemons_handler:
             type: fixture
             brief: Handler of Wazuh daemons.
+        - detect_end_scan:
+            type: fixture
+            brief: Wait for the baseline scan to end, which wazuh-syscheckd starts only after applying its
+                   priority, and, in whodata mode, for the whodata engine to start.
 
     assertions:
         - Verify that the 'wazuh-syscheckd' daemon is running.
@@ -146,7 +151,13 @@ def test_process_priority(test_configuration, test_metadata, configure_local_int
     '''
 
     priority = int(test_metadata['priority'])
-    syscheckd_process = search_process_by_command(SYSCHECK_DAEMON)
+    # Matched by name, not by search_process_by_command(): that helper matches the whole
+    # cmdline, so a 'sudo ... wazuh-syscheckd' wrapper matches too and, having the lower
+    # PID, can be returned instead of the daemon. sudo does not carry its nice value.
+    syscheckd_process = next(
+        (p for p in psutil.process_iter(['pid', 'name']) if p.info['name'] == SYSCHECK_DAEMON),
+        None
+    )
 
     assert syscheckd_process is not None, f'Process {SYSCHECK_DAEMON} not found'
     assert (os.getpriority(os.PRIO_PROCESS, syscheckd_process.pid)) == priority, \

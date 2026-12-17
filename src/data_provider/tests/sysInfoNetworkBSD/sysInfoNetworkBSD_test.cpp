@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 19, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -40,7 +39,7 @@ class SysInfoNetworkBSDWrapperMock: public INetworkInterfaceWrapper
         MOCK_METHOD(std::string, metricsV6, (), (const override));
         MOCK_METHOD(std::string, gateway, (), (const override));
         MOCK_METHOD(std::string, gatewayV6, (), (const override));
-        MOCK_METHOD(std::string, dhcp, (), (const override));
+        MOCK_METHOD(uint32_t, dhcp, (), (const override));
         MOCK_METHOD(uint32_t, mtu, (), (const override));
         MOCK_METHOD(LinkStats, stats, (), (const override));
         MOCK_METHOD(std::string, type, (), (const override));
@@ -67,16 +66,16 @@ TEST_F(SysInfoNetworkBSDTest, Test_AF_INET)
     EXPECT_CALL(*mock, netmask()).Times(1).WillOnce(Return("255.255.255.0"));
     EXPECT_CALL(*mock, broadcast()).Times(1).WillOnce(Return("192.168.0.255"));
     EXPECT_CALL(*mock, metrics()).Times(1).WillOnce(Return(" "));
-    EXPECT_CALL(*mock, dhcp()).Times(1).WillOnce(Return(" "));
+    EXPECT_CALL(*mock, dhcp()).Times(1).WillOnce(Return(0));
     EXPECT_NO_THROW(FactoryNetworkFamilyCreator<OSPlatformType::BSDBASED>::create(mock)->buildNetworkData(ifaddr));
 
     for (auto& element : ifaddr.at("IPv4"))
     {
-        EXPECT_EQ("192.168.0.1", element.at("address").get_ref<const std::string&>());
-        EXPECT_EQ("255.255.255.0", element.at("netmask").get_ref<const std::string&>());
-        EXPECT_EQ("192.168.0.255", element.at("broadcast").get_ref<const std::string&>());
-        EXPECT_EQ(" ", element.at("dhcp").get_ref<const std::string&>());
-        EXPECT_EQ(" ", element.at("metric").get_ref<const std::string&>());
+        EXPECT_EQ("192.168.0.1", element.at("network_ip").get_ref<const std::string&>());
+        EXPECT_EQ("255.255.255.0", element.at("network_netmask").get_ref<const std::string&>());
+        EXPECT_EQ("192.168.0.255", element.at("network_broadcast").get_ref<const std::string&>());
+        EXPECT_EQ(0, element.at("network_dhcp").get<uint32_t>());
+        EXPECT_EQ(" ", element.at("network_metric").get_ref<const std::string&>());
     }
 }
 
@@ -98,16 +97,16 @@ TEST_F(SysInfoNetworkBSDTest, Test_AF_INET6)
     EXPECT_CALL(*mock, netmaskV6()).Times(1).WillOnce(Return("2001:db8:abcd:0012:ffff:ffff:ffff:ffff"));
     EXPECT_CALL(*mock, broadcastV6()).Times(1).WillOnce(Return("2001:db8:85a3:8d3:1319:8a2e:370:0000"));
     EXPECT_CALL(*mock, metricsV6()).Times(1).WillOnce(Return(" "));
-    EXPECT_CALL(*mock, dhcp()).Times(1).WillOnce(Return(" "));
+    EXPECT_CALL(*mock, dhcp()).Times(1).WillOnce(Return(0));
     EXPECT_NO_THROW(FactoryNetworkFamilyCreator<OSPlatformType::BSDBASED>::create(mock)->buildNetworkData(ifaddr));
 
     for (auto& element : ifaddr.at("IPv6"))
     {
-        EXPECT_EQ("2001:db8:85a3:8d3:1319:8a2e:370:7348", element.at("address").get_ref<const std::string&>());
-        EXPECT_EQ("2001:db8:abcd:0012:ffff:ffff:ffff:ffff", element.at("netmask").get_ref<const std::string&>());
-        EXPECT_EQ("2001:db8:85a3:8d3:1319:8a2e:370:0000", element.at("broadcast").get_ref<const std::string&>());
-        EXPECT_EQ(" ", element.at("dhcp").get_ref<const std::string&>());
-        EXPECT_EQ(" ", element.at("metric").get_ref<const std::string&>());
+        EXPECT_EQ("2001:db8:85a3:8d3:1319:8a2e:370:7348", element.at("network_ip").get_ref<const std::string&>());
+        EXPECT_EQ("2001:db8:abcd:0012:ffff:ffff:ffff:ffff", element.at("network_netmask").get_ref<const std::string&>());
+        EXPECT_EQ("2001:db8:85a3:8d3:1319:8a2e:370:0000", element.at("network_broadcast").get_ref<const std::string&>());
+        EXPECT_EQ(0, element.at("network_dhcp").get<uint32_t>());
+        EXPECT_EQ(" ", element.at("network_metric").get_ref<const std::string&>());
     }
 }
 
@@ -128,24 +127,25 @@ TEST_F(SysInfoNetworkBSDTest, Test_AF_LINK)
 
     EXPECT_NO_THROW(FactoryNetworkFamilyCreator<OSPlatformType::BSDBASED>::create(mock)->buildNetworkData(ifaddr));
 
-    EXPECT_EQ("eth01", ifaddr.at("name").get_ref<const std::string&>());
-    EXPECT_EQ("ethernet", ifaddr.at("type").get_ref<const std::string&>());
-    EXPECT_EQ("up", ifaddr.at("state").get_ref<const std::string&>());
-    EXPECT_EQ("00:A0:C9:14:C8:29", ifaddr.at("mac").get_ref<const std::string&>());
+    EXPECT_EQ("eth01", ifaddr.at("interface_name").get_ref<const std::string&>());
+    EXPECT_EQ("ethernet", ifaddr.at("interface_type").get_ref<const std::string&>());
+    EXPECT_EQ("up", ifaddr.at("interface_state").get_ref<const std::string&>());
+    EXPECT_EQ("00:A0:C9:14:C8:29", ifaddr.at("host_mac").get_ref<const std::string&>());
 
-    EXPECT_EQ(1, ifaddr.at("tx_packets").get<int32_t>());
-    EXPECT_EQ(0, ifaddr.at("rx_packets").get<int32_t>());
-    EXPECT_EQ(3, ifaddr.at("tx_bytes").get<int32_t>());
-    EXPECT_EQ(2, ifaddr.at("rx_bytes").get<int32_t>());
-    EXPECT_EQ(5, ifaddr.at("tx_errors").get<int32_t>());
-    EXPECT_EQ(4, ifaddr.at("rx_errors").get<int32_t>());
-    EXPECT_EQ(6, ifaddr.at("rx_dropped").get<int32_t>());
+    EXPECT_EQ(1, ifaddr.at("host_network_egress_packages").get<int32_t>());
+    EXPECT_EQ(0, ifaddr.at("host_network_ingress_packages").get<int32_t>());
+    EXPECT_EQ(3, ifaddr.at("host_network_egress_bytes").get<int32_t>());
+    EXPECT_EQ(2, ifaddr.at("host_network_ingress_bytes").get<int32_t>());
+    EXPECT_EQ(5, ifaddr.at("host_network_egress_errors").get<int32_t>());
+    EXPECT_EQ(4, ifaddr.at("host_network_ingress_errors").get<int32_t>());
+    EXPECT_EQ(7, ifaddr.at("host_network_egress_drops").get<int32_t>());
+    EXPECT_EQ(6, ifaddr.at("host_network_ingress_drops").get<int32_t>());
 
-    EXPECT_EQ(1500, ifaddr.at("mtu").get<int32_t>());
+    EXPECT_EQ(1500, ifaddr.at("interface_mtu").get<int32_t>());
 
-    EXPECT_EQ("8.8.4.4", ifaddr.at("gateway").get_ref<const std::string&>());
+    EXPECT_EQ("8.8.4.4", ifaddr.at("network_gateway").get_ref<const std::string&>());
 
-    EXPECT_EQ("fe80::1", ifaddr.at("gateway6").get_ref<const std::string&>());
+    EXPECT_EQ("fe80::1", ifaddr.at("network_gateway6").get_ref<const std::string&>());
 }
 
 TEST_F(SysInfoNetworkBSDTest, Test_AF_UNSPEC_THROW_NULLPTR)
@@ -327,9 +327,9 @@ TEST_F(SysInfoNetworkBSDTest, Test_DhcpEnabledOnlyForInterfacesWithALease)
     FakeIPv4Entry fixed { "en1" };
     const auto leases { std::make_shared<const std::set<std::string>>(std::set<std::string> { "en0" }) };
 
-    EXPECT_EQ("enabled", NetworkBSDInterface(&leased.entry, leases).dhcp());
-    EXPECT_EQ("unknown", NetworkBSDInterface(&fixed.entry, leases).dhcp());
-    EXPECT_EQ("unknown", NetworkBSDInterface(&leased.entry).dhcp());
+    EXPECT_EQ(1u, NetworkBSDInterface(&leased.entry, leases).dhcp());
+    EXPECT_EQ(0u, NetworkBSDInterface(&fixed.entry, leases).dhcp());
+    EXPECT_EQ(0u, NetworkBSDInterface(&leased.entry).dhcp());
 }
 
 TEST_F(SysInfoNetworkBSDTest, Test_DhcpIsUnknownForIPv6EvenOnALeasedInterface)
@@ -342,7 +342,7 @@ TEST_F(SysInfoNetworkBSDTest, Test_DhcpIsUnknownForIPv6EvenOnALeasedInterface)
     entry.ifa_addr = reinterpret_cast<sockaddr*>(&address);
     const auto leases { std::make_shared<const std::set<std::string>>(std::set<std::string> { "en0" }) };
 
-    EXPECT_EQ("unknown", NetworkBSDInterface(&entry, leases).dhcp());
+    EXPECT_EQ(0u, NetworkBSDInterface(&entry, leases).dhcp());
 }
 
 #ifdef __APPLE__

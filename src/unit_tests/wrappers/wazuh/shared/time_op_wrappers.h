@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,6 +14,8 @@
 #include <time.h>
 
 void __wrap_w_sleep_until(const time_t new_time);
+
+void __wrap_wm_sleep_until_interruptible(const time_t new_time);
 
 void __wrap_w_time_delay(unsigned long int msec);
 

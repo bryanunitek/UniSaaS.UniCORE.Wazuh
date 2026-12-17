@@ -1,5 +1,5 @@
 """
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
     Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -42,15 +42,18 @@ from requests.adapters import HTTPAdapter, Retry
 from wazuh_testing.constants.daemons import API_DAEMONS_REQUIREMENTS
 from wazuh_testing.constants.api import (
     WAZUH_API_PROTOCOL,
-    WAZUH_API_USER,
-    WAZUH_API_PASSWORD,
 )
-from wazuh_testing.modules.api.utils import get_base_url
+from wazuh_testing.modules.api.utils import get_base_url, get_default_api_password
 
 
 pytestmark = pytest.mark.server
 
-daemons_handler_configuration = {"daemons": API_DAEMONS_REQUIREMENTS}
+daemons_handler_configuration = {"all_daemons": True}
+
+# This test drives the run_as login, which is only available to a user with `allow_run_as`. Among
+# the default users that is `wazuh-internal-client` alone. Its password is the one the manager under test was
+# installed with, resolved at login.
+RUN_AS_API_USER = "wazuh-internal-client"
 
 
 @pytest.fixture
@@ -73,8 +76,8 @@ def generate_nested_json(depth: int) -> dict:
     "depth, expected_status",
     [
         (100, 200),
-        (500, 400),  # remove_nones_to_dict recursion check
-        (1100, 400),  # json.load recursion check
+        (500, 200),  # Below Python's default recursion limit (~1000)
+        (1100, 400),  # Exceeds recursion limit - triggers RecursionError
     ],
 )
 def test_json_nesting_depth(
@@ -133,7 +136,7 @@ def test_json_nesting_depth(
 
     response = session.post(
         url=url,
-        auth=(WAZUH_API_USER, WAZUH_API_PASSWORD),
+        auth=(RUN_AS_API_USER, get_default_api_password(RUN_AS_API_USER)),
         json=payload,
         verify=False,
         timeout=30,

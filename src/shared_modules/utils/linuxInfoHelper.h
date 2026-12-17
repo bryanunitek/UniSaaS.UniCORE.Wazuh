@@ -1,18 +1,19 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * December 10, 2021.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef LINUXINFO_HELPER_H
 #define LINUXINFO_HELPER_H
 
-#include "filesystemHelper.h"
+#include <file_io_utils.hpp>
 #include <vector>
 #include <cstdint>
 #include <string>
@@ -37,7 +38,8 @@ namespace Utils
             if (0UL == btime)
             {
                 const std::string key {"btime "};
-                const auto file { Utils::getFileContent("/proc/stat") };
+                const file_io::FileIOUtils ioUtils;
+                const auto file { ioUtils.getFileContent("/proc/stat") };
 
                 btime = std::stoull(file.substr(file.find(key) + key.length()));
             }

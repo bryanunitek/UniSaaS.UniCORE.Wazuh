@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -9,7 +9,6 @@
 
 #include "last_login_linux.hpp"
 #include "pread_wrapper.hpp"
-#include "filesystemHelper.h"
 
 #include <lastlog.h>
 
@@ -17,6 +16,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
+#include <system_error>
 
 constexpr const char* DEFAULT_LASTLOG_PATH = "/var/log/lastlog";
 constexpr const char* DEFAULT_LASTLOG2_PATH = "/var/lib/lastlog/lastlog2.db";
@@ -64,7 +65,9 @@ LastLoginProvider::~LastLoginProvider()
 
 void LastLoginProvider::loadLastlog2(const std::string& lastlog2Path)
 {
-    if (!Utils::existsRegular(lastlog2Path))
+    std::error_code ec;
+
+    if (!std::filesystem::is_regular_file(lastlog2Path, ec))
     {
         return;
     }

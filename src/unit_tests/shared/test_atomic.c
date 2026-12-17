@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -16,7 +16,7 @@
 #include <errno.h>
 #include <string.h>
 
-#include "../../headers/atomic.h"
+#include "atomic.h"
 #include "../wrappers/posix/pthread_wrappers.h"
 
 static void test_atomic_int_get(void **state) {

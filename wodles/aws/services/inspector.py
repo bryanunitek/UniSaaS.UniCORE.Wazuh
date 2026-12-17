@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -205,3 +205,4 @@ class AWSInspector(aws_service.AWSService):
     def check_region(region: str) -> None:
         if region not in INSPECTOR_V2_REGIONS:
             raise ValueError(f"Unsupported region '{region}'")
+

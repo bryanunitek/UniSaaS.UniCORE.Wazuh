@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * January 24, 2022.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -17,12 +16,6 @@
 #include <set>
 #include "ipackageInterface.h"
 #include "ipackageWrapper.h"
-
-class FactoryWindowsPackage
-{
-    public:
-        static std::shared_ptr<IPackage>create(const HKEY key, const std::string& userId, const std::string& nameApp, const std::set<std::string>& cacheRegistry);
-};
 
 class WindowsPackageImpl final : public IPackage
 {

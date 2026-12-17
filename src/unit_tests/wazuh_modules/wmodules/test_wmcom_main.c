@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,21 +15,28 @@
 #include <cmocka.h>
 #include <errno.h>
 
-#include "../../../wazuh_modules/wmodules.h"
+#include "shared.h"
+#include "wmodules.h"
+#include "../../wrappers/common.h"
 
 #define TEST_SOCKET 100
 #define TEST_PEER   101
 
 static int closed_fds[2];
 static size_t closed_fds_count;
+static int recv_errno;
 
-// Counts every close, so an extra one fails the assertion; only the first two are kept.
+/* The listener serves one client and stops: closing the client is the last step of each
+ * exchange, so it is where the loop is told to end. */
 int __wrap_close(int fd) {
     if (closed_fds_count < sizeof(closed_fds) / sizeof(closed_fds[0])) {
-        closed_fds[closed_fds_count] = fd;
+        closed_fds[closed_fds_count++] = fd;
     }
 
-    closed_fds_count++;
+    if (fd == TEST_PEER) {
+        wm_shutdown_requested = 1;
+    }
+
     return 0;
 }
 
@@ -42,11 +49,8 @@ int __wrap_OS_BindUnixDomainWithPerms(__attribute__((unused)) const char *path,
     return TEST_SOCKET;
 }
 
-int __wrap_select(__attribute__((unused)) int nfds,
-                  __attribute__((unused)) fd_set *readfds,
-                  __attribute__((unused)) fd_set *writefds,
-                  __attribute__((unused)) fd_set *errorfds,
-                  __attribute__((unused)) struct timeval *timeout) {
+int __wrap_wm_select_interruptible(int sock, __attribute__((unused)) fd_set *fdset) {
+    check_expected(sock);
     return 1;
 }
 
@@ -54,6 +58,19 @@ int __wrap_accept(int sock, __attribute__((unused)) struct sockaddr *address,
                   __attribute__((unused)) socklen_t *address_len) {
     check_expected(sock);
     return TEST_PEER;
+}
+
+int __wrap_OS_SetRecvTimeout(int socket, long seconds, long useconds) {
+    check_expected(socket);
+    check_expected(seconds);
+    check_expected(useconds);
+    return 0;
+}
+
+int __wrap_OS_SetSendTimeout(int socket, int seconds) {
+    check_expected(socket);
+    check_expected(seconds);
+    return 0;
 }
 
 int __wrap_OS_RecvSecureTCP(int sock, char *ret, uint32_t size) {
@@ -66,7 +83,7 @@ int __wrap_OS_RecvSecureTCP(int sock, char *ret, uint32_t size) {
 
     const int result = mock_type(int);
     if (result == -1) {
-        errno = ECONNRESET;
+        errno = recv_errno;
     }
 
     return result;
@@ -82,15 +99,31 @@ int __wrap_OS_SendSecureTCP(int sock, uint32_t size, const void *msg) {
 static int setup(void **state) {
     (void)state;
     closed_fds_count = 0;
+    recv_errno = 0;
+    wm_shutdown_requested = 0;
+    wm_socket_timeout = 7;
     return 0;
 }
 
-// The listener runs one iteration.
+static int teardown(void **state) {
+    (void)state;
+    wm_shutdown_requested = 0;
+    return 0;
+}
+
 static void expect_client_accepted(void) {
-    will_return(__wrap_FOREVER, 1);
-    will_return(__wrap_FOREVER, 0);
     expect_string(__wrap__mdebug1, formatted_msg, "Local requests thread ready");
+
+    expect_value(__wrap_wm_select_interruptible, sock, TEST_SOCKET);
     expect_value(__wrap_accept, sock, TEST_SOCKET);
+
+    // Both directions of the exchange are bounded by the configured socket timeout.
+    expect_value(__wrap_OS_SetRecvTimeout, socket, TEST_PEER);
+    expect_value(__wrap_OS_SetRecvTimeout, seconds, 7);
+    expect_value(__wrap_OS_SetRecvTimeout, useconds, 0);
+    expect_value(__wrap_OS_SetSendTimeout, socket, TEST_PEER);
+    expect_value(__wrap_OS_SetSendTimeout, seconds, 7);
+
     expect_value(__wrap_OS_RecvSecureTCP, sock, TEST_PEER);
 }
 
@@ -129,6 +162,7 @@ static void test_wmcom_main_closes_client_on_receive_error(void **state) {
     char expected[OS_SIZE_256];
 
     expect_client_accepted();
+    recv_errno = ECONNRESET;
     will_return(__wrap_OS_RecvSecureTCP, NULL);
     will_return(__wrap_OS_RecvSecureTCP, -1);
 
@@ -141,14 +175,16 @@ static void test_wmcom_main_closes_client_on_receive_error(void **state) {
     assert_client_and_socket_closed();
 }
 
-static void test_wmcom_main_closes_client_on_empty_request(void **state) {
+static void test_wmcom_main_closes_client_that_does_not_send(void **state) {
     (void)state;
 
     expect_client_accepted();
+    recv_errno = EAGAIN;
     will_return(__wrap_OS_RecvSecureTCP, NULL);
-    will_return(__wrap_OS_RecvSecureTCP, 0);
+    will_return(__wrap_OS_RecvSecureTCP, -1);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Empty message from local client.");
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "At wmcom_main(): a local client sent nothing for 7 seconds before completing its request.");
     expect_string(__wrap__mdebug1, formatted_msg, "Local server thread finished.");
 
     wmcom_main(NULL);
@@ -173,6 +209,21 @@ static void test_wmcom_main_answers_and_closes_client(void **state) {
     expect_value(__wrap_OS_SendSecureTCP, size, strlen(EXPECTED_REPLY));
     expect_string(__wrap_OS_SendSecureTCP, msg, EXPECTED_REPLY);
 
+    expect_string(__wrap__mdebug1, formatted_msg, "Local server thread finished.");
+
+    wmcom_main(NULL);
+
+    assert_client_and_socket_closed();
+}
+
+static void test_wmcom_main_closes_client_on_empty_request(void **state) {
+    (void)state;
+
+    expect_client_accepted();
+    will_return(__wrap_OS_RecvSecureTCP, NULL);
+    will_return(__wrap_OS_RecvSecureTCP, 0);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Empty message from local client.");
     expect_string(__wrap__mdebug1, formatted_msg, "Local server thread finished.");
 
     wmcom_main(NULL);
@@ -219,11 +270,12 @@ static void test_wmcom_main_terminates_a_full_size_request(void **state) {
 
 int main(void) {
     const struct CMUnitTest tests[] = {
-        cmocka_unit_test_setup(test_wmcom_main_closes_client_on_oversize_request, setup),
-        cmocka_unit_test_setup(test_wmcom_main_closes_client_on_receive_error, setup),
-        cmocka_unit_test_setup(test_wmcom_main_closes_client_on_empty_request, setup),
-        cmocka_unit_test_setup(test_wmcom_main_answers_and_closes_client, setup),
-        cmocka_unit_test_setup(test_wmcom_main_terminates_a_full_size_request, setup),
+        cmocka_unit_test_setup_teardown(test_wmcom_main_closes_client_on_oversize_request, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wmcom_main_closes_client_on_receive_error, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wmcom_main_closes_client_that_does_not_send, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wmcom_main_closes_client_on_empty_request, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wmcom_main_answers_and_closes_client, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wmcom_main_terminates_a_full_size_request, setup, teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

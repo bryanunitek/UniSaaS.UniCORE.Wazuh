@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -25,10 +25,18 @@ with patch('wazuh.common.wazuh_uid'):
 
         wazuh.rbac.decorators.expose_resources = RBAC_bypasser
         import wazuh.core.cluster.cluster as cluster
+        from wazuh.core.cluster.utils import get_cluster_items
         from wazuh import WazuhException
         from wazuh.core.exception import WazuhError, WazuhInternalError
 
 agent_groups = b"default,windows-servers"
+
+# The synchronization keeps every node's own configuration out of the cluster, and the guard that
+# does it matches on a file name. Both the name and the list come from production sources so these
+# tests break if either side stops covering the real file (see
+# test_cluster_json_excludes_the_manager_configuration below).
+MANAGER_CONF_FILENAME = os.path.basename(common.MANAGER_CONF)
+EXCLUDED_FILES = get_cluster_items()['files']['excluded_files']
 
 # Valid configurations
 default_cluster_configuration = {
@@ -74,7 +82,7 @@ custom_incomplete_configuration = {
     ({'cluster': {'port': 'string', 'node_type': 'master'}}, "Port has to"),
     ({'cluster': {'port': 90}}, "Port must be"),
     ({'cluster': {'port': 70000}}, "Port must be"),
-    ({'cluster': {'port': 1516, 'nodes': ['NODE_IP'], 'key': 'a' * 32, 'node_type': 'master'}}, "Invalid elements"),
+    ({'cluster': {'port': 1516, 'nodes': ['127.0.1.1'], 'key': 'a' * 32, 'node_type': 'master'}}, "Invalid elements"),
     ({'cluster': {'nodes': ['localhost'], 'key': 'a' * 32, 'node_type': 'master'}}, "Invalid elements"),
     ({'cluster': {'nodes': ['0.0.0.0'], 'key': 'a' * 32, 'node_type': 'master'}}, "Invalid elements"),
     ({'cluster': {'nodes': ['127.0.1.1'], 'key': 'a' * 32, 'node_type': 'master'}}, "Invalid elements"),
@@ -82,7 +90,12 @@ custom_incomplete_configuration = {
 ])
 def test_check_cluster_config_ko(read_config, message):
     """Check wrong configurations to check the proper exceptions are raised."""
-    with patch('wazuh.core.cluster.utils.get_ossec_conf', return_value=read_config) as m:
+    # get_manager_conf() returns the effective section: every option the case omits carries its schema default
+    effective_defaults = {'name': 'wazuh', 'node_name': 'node01', 'node_type': 'master', 'key': 'a' * 32, 'port': 1516,
+                          'bind_addr': '127.0.0.1', 'nodes': ['127.0.0.1'], 'hidden': False}
+    read_config = {'cluster': {**effective_defaults, **read_config['cluster']}}
+    wazuh.core.cluster.utils.read_config.cache_clear()  # never reuse a section cached by another test
+    with patch('wazuh.core.cluster.utils.get_manager_conf', return_value=read_config) as m:
         with pytest.raises(WazuhException, match=rf'.* 3004 .* {message}'):
             configuration = wazuh.core.cluster.utils.read_config()
             for key in m.return_value["cluster"]:
@@ -105,11 +118,6 @@ def test_get_node():
         assert get_node["type"] == test_dict["node_type"]
 
 
-def test_check_cluster_status():
-    """Check the correct output of the check_cluster_status function."""
-    assert isinstance(cluster.check_cluster_status(), bool)
-
-
 @pytest.mark.parametrize('filename, expected', [
     ('ossec.conf', True),
     ('x.swp', True),
@@ -127,10 +135,12 @@ def test_is_excluded(filename, expected):
 @patch('wazuh.core.cluster.cluster.blake2b', return_value="hash")
 @patch("wazuh.core.cluster.cluster.path.join", return_value="/mock/foo/bar")
 @patch('wazuh.core.cluster.cluster.walk', return_value=[('/foo/bar', (), ('spam', 'eggs', '.merged'))])
-def test_walk_dir(walk_mock, path_join_mock, blake2b_mock, getmtime_mock):
+@patch('wazuh.core.cluster.cluster.wire_path', return_value='foo/bar')
+@patch('wazuh.core.cluster.cluster.local_path', return_value='/mock/foo/bar')
+def test_walk_dir(local_path_mock, wire_path_mock, walk_mock, path_join_mock, blake2b_mock, getmtime_mock):
     """Check the different outputs of the walk_files function."""
 
-    all_mocks = [walk_mock, path_join_mock, blake2b_mock, getmtime_mock]
+    all_mocks = [local_path_mock, wire_path_mock, walk_mock, path_join_mock, blake2b_mock, getmtime_mock]
 
     def reset_mocks(mocks):
         """Auxiliary function to reset the necessary mocks."""
@@ -144,8 +154,9 @@ def test_walk_dir(walk_mock, path_join_mock, blake2b_mock, getmtime_mock):
                                                                                                    list),
                                                                                                 'error': defaultdict(
                                                                                                     list)})
-    walk_mock.assert_called_once_with(path_join_mock.return_value, topdown=True)
-    path_join_mock.assert_called_once_with(common.WAZUH_PATH, '/foo/bar')
+    walk_mock.assert_called_once_with(local_path_mock.return_value, topdown=True)
+    local_path_mock.assert_called_once_with('/foo/bar')
+    path_join_mock.assert_not_called()
     blake2b_mock.assert_not_called()
     getmtime_mock.assert_not_called()
 
@@ -159,9 +170,10 @@ def test_walk_dir(walk_mock, path_join_mock, blake2b_mock, getmtime_mock):
                {'debug': defaultdict(list), 'error': defaultdict(list)})
 
     walk_mock.assert_called_once_with(path_join_mock.return_value, topdown=True)
-    path_join_mock.assert_has_calls([call(common.WAZUH_PATH, '/foo/bar'),
-                                     call('/mock/foo/bar', 'eggs'), call('/foo/bar', 'eggs'),
-                                     call('/mock/foo/bar', '.merged'),
+    local_path_mock.assert_called_once_with('/foo/bar')
+    wire_path_mock.assert_called_with('/foo/bar')
+    path_join_mock.assert_has_calls([call('foo/bar', 'eggs'), call('/foo/bar', 'eggs'),
+                                     call('foo/bar', '.merged'),
                                      call('/foo/bar', '.merged')], any_order=True)
     blake2b_mock.assert_not_called()
     getmtime_mock.assert_has_calls([call(path_join_mock.return_value), call(path_join_mock.return_value)])
@@ -176,9 +188,10 @@ def test_walk_dir(walk_mock, path_join_mock, blake2b_mock, getmtime_mock):
                {'debug': defaultdict(list), 'error': defaultdict(list)})
 
     walk_mock.assert_called_once_with(path_join_mock.return_value, topdown=True)
-    path_join_mock.assert_has_calls([call(common.WAZUH_PATH, '/foo/bar'),
-                                     call('/mock/foo/bar', 'eggs'), call('/foo/bar', 'eggs'),
-                                     call('/mock/foo/bar', '.merged'),
+    local_path_mock.assert_called_once_with('/foo/bar')
+    wire_path_mock.assert_called_with('/foo/bar')
+    path_join_mock.assert_has_calls([call('foo/bar', 'eggs'), call('/foo/bar', 'eggs'),
+                                     call('foo/bar', '.merged'),
                                      call('/foo/bar', '.merged')], any_order=True)
     blake2b_mock.assert_has_calls([call(path_join_mock.return_value), call(path_join_mock.return_value)])
     getmtime_mock.assert_has_calls([call(path_join_mock.return_value), call(path_join_mock.return_value)])
@@ -194,17 +207,20 @@ def test_walk_dir(walk_mock, path_join_mock, blake2b_mock, getmtime_mock):
                {'debug': defaultdict(list), 'error': defaultdict(list)})
 
     walk_mock.assert_called_once_with(path_join_mock.return_value, topdown=True)
-    path_join_mock.assert_has_calls([call(common.WAZUH_PATH, '/foo/bar'),
-                                     call('/mock/foo/bar', 'eggs'), call('/foo/bar', 'eggs'),
-                                     call('/mock/foo/bar', '.merged'),
+    local_path_mock.assert_called_once_with('/foo/bar')
+    wire_path_mock.assert_called_with('/foo/bar')
+    path_join_mock.assert_has_calls([call('foo/bar', 'eggs'), call('/foo/bar', 'eggs'),
+                                     call('foo/bar', '.merged'),
                                      call('/foo/bar', '.merged')], any_order=True)
     blake2b_mock.assert_has_calls([call(path_join_mock.return_value), call(path_join_mock.return_value)])
     getmtime_mock.assert_has_calls([call(path_join_mock.return_value), call(path_join_mock.return_value)])
 
 
+@patch('wazuh.core.cluster.cluster.wire_path', return_value='foo/bar')
+@patch('wazuh.core.cluster.cluster.local_path', return_value='/foo/bar')
 @patch('wazuh.core.cluster.cluster.walk', return_value=[('/foo/bar', (), ['spam'])])
 @patch('os.path.join', return_value='/foo/bar')
-def test_walk_dir_ko(mock_path_join, mock_walk):
+def test_walk_dir_ko(mock_path_join, mock_walk, mock_local_path, mock_wire_path):
     """Check all errors that can be raised by the function walk_dir."""
 
     with patch('os.path.getmtime', side_effect=FileNotFoundError):
@@ -227,6 +243,62 @@ def test_walk_dir_ko(mock_path_join, mock_walk):
                          {'/foo/bar/': {'mod_time': False}})
 
 
+def test_cluster_json_excludes_the_manager_configuration():
+    """Check that cluster.json keeps the node's own configuration out of the synchronization.
+
+    The guards in `walk_dir`, `Master.process_files_from_worker` and
+    `WorkerHandler.update_master_files_in_worker` all match a file name against this list, so the
+    entry is the contract those tests exercise: without it a node would ship its own configuration
+    to the rest of the cluster.
+    """
+    assert MANAGER_CONF_FILENAME in EXCLUDED_FILES
+
+
+@patch('wazuh.core.cluster.cluster.blake2b', return_value='hash')
+@patch('os.path.getmtime', return_value=45)
+@patch('wazuh.core.cluster.cluster.walk')
+def test_walk_dir_skips_the_manager_configuration(walk_mock, getmtime_mock, blake2b_mock):
+    """Check that walk_dir does not collect the file cluster.json excludes."""
+    walk_mock.return_value = [(common.CONF_PATH, (), [MANAGER_CONF_FILENAME, 'client.keys'])]
+
+    walk_files, _ = cluster.walk_dir(dirname='etc', recursive=False, files=['all'],
+                                     excluded_files=EXCLUDED_FILES, excluded_extensions=[],
+                                     get_cluster_item_key='etc/')
+
+    collected = {os.path.basename(file_path) for file_path in walk_files}
+    assert MANAGER_CONF_FILENAME not in collected
+    assert 'client.keys' in collected
+    assert set(walk_files) == {'etc/client.keys'}
+
+
+@patch('wazuh.core.cluster.cluster.blake2b', return_value='hash')
+@patch('os.path.getmtime', return_value=45)
+@patch('wazuh.core.cluster.cluster.walk')
+@patch('wazuh.core.common.WAZUH_PATH', new='/var/wazuh-manager')
+@patch('wazuh.core.common.CONF_PATH', new='/etc/wazuh-manager')
+def test_walk_dir_reads_the_configuration_directory_under_its_wire_keys(walk_mock, getmtime_mock, blake2b_mock):
+    """Check that walk_dir walks CONF_PATH for the 'etc' items and keys the files with their wire paths."""
+    walk_mock.side_effect = lambda top, topdown: iter([
+        ('/etc/wazuh-manager/shared', ('default',), ['ar.conf']),
+        ('/etc/wazuh-manager/shared/default', (), ['agent.conf']),
+    ])
+
+    walk_files, _ = cluster.walk_dir(dirname='etc/shared/', recursive=True, files=['all'], excluded_files=[],
+                                     excluded_extensions=[], get_cluster_item_key='etc/shared/')
+
+    walk_mock.assert_called_once_with('/etc/wazuh-manager/shared', topdown=True)
+    assert set(walk_files) == {'etc/shared/ar.conf', 'etc/shared/default/agent.conf'}
+    assert all(meta['cluster_item_key'] == 'etc/shared/' for meta in walk_files.values())
+
+    walk_mock.reset_mock()
+    walk_mock.side_effect = lambda top, topdown: iter([('/var/wazuh-manager/var/multigroups', (), ['merged.mg'])])
+    walk_files, _ = cluster.walk_dir(dirname='var/multigroups/', recursive=True, files=['merged.mg'],
+                                     excluded_files=[], excluded_extensions=[],
+                                     get_cluster_item_key='var/multigroups/')
+    walk_mock.assert_called_once_with('/var/wazuh-manager/var/multigroups', topdown=True)
+    assert set(walk_files) == {'var/multigroups/merged.mg'}
+
+
 @patch('wazuh.core.cluster.cluster.get_cluster_items', return_value={
     "files": {
         "etc/": {
@@ -241,10 +313,7 @@ def test_walk_dir_ko(mock_path_join, mock_walk):
             "extra_valid": False,
             "description": "client keys file database"
         },
-        "excluded_files": [
-            "ar.conf",
-            "ossec.conf"
-        ],
+        "excluded_files": EXCLUDED_FILES,
         "excluded_extensions": [
             "~",
             ".tmp",
@@ -267,49 +336,6 @@ def test_get_files_status(mock_get_cluster_items):
     with patch('wazuh.core.cluster.cluster.walk_dir', side_effect=Exception):
         _, logs = cluster.get_files_status()
         assert logs['warning']['etc/'] == ["Error getting file status: ."]
-
-
-@patch('wazuh.core.cluster.cluster.get_cluster_items', return_value={
-    'files': {
-        'etc/': {'permissions': 416, 'source': 'master', 'files': ['client.keys'], 'recursive': False, 'restart': False,
-                 'remove_subdirs_if_empty': False, 'extra_valid': False, 'description': 'client keys file database'},
-        'etc/shared/': {'permissions': 432, 'source': 'master', 'files': ['all'], 'recursive': True, 'restart': False,
-                        'remove_subdirs_if_empty': True, 'extra_valid': False,
-                        'description': 'shared configuration files'},
-        'var/multigroups/': {'permissions': 432, 'source': 'master', 'files': ['merged.mg'], 'recursive': True,
-                             'restart': False, 'remove_subdirs_if_empty': True, 'extra_valid': False,
-                             'description': 'shared configuration files'},
-        'etc/rules/': {'permissions': 432, 'source': 'master', 'files': ['all'], 'recursive': True, 'restart': True,
-                       'remove_subdirs_if_empty': False, 'extra_valid': False, 'description': 'user rules'},
-        'etc/decoders/': {'permissions': 432, 'source': 'master', 'files': ['all'], 'recursive': True, 'restart': True,
-                          'remove_subdirs_if_empty': False, 'extra_valid': False, 'description': 'user decoders'},
-        'etc/lists/': {'permissions': 432, 'source': 'master', 'files': ['all'], 'recursive': True, 'restart': True,
-                       'remove_subdirs_if_empty': False, 'extra_valid': False, 'description': 'user CDB lists'},
-        'excluded_files': ['ar.conf', 'ossec.conf'], 'excluded_extensions': ['~', '.tmp', '.lock', '.swp']}
-})
-def test_get_ruleset_status(mock_get_cluster_items):
-    """Verify that walk_dir is called only for custom ruleset folders."""
-
-    test_dict = {"path": {"hash": "test"}}
-    expected_calls = [
-        call('etc/rules/', True, ['all'], ['ar.conf', 'ossec.conf'],
-             ['~', '.tmp', '.lock', '.swp'], 'etc/rules/', {}, True),
-        call('etc/decoders/', True, ['all'], ['ar.conf', 'ossec.conf'],
-             ['~', '.tmp', '.lock', '.swp'], 'etc/decoders/', {}, True),
-        call('etc/lists/', True, ['all'], ['ar.conf', 'ossec.conf'],
-             ['~', '.tmp', '.lock', '.swp'], 'etc/lists/', {}, True)
-    ]
-
-    with patch("wazuh.core.cluster.cluster.walk_dir", return_value=(test_dict, {})) as walk_dir_mock:
-        result = cluster.get_ruleset_status({})
-        assert isinstance(result, dict)
-        assert result["path"] == test_dict["path"]["hash"]
-        assert walk_dir_mock.call_args_list == expected_calls
-
-    with patch("wazuh.core.cluster.cluster.walk_dir", side_effect=Exception):
-        with patch.object(wazuh.core.cluster.cluster.logger, "warning") as logger_mock:
-            cluster.get_ruleset_status({})
-            logger_mock.assert_has_calls([call('Error getting file status: .')]*3)
 
 
 @pytest.mark.parametrize('failed_item, exists, expected_result', [
@@ -357,6 +383,27 @@ def test_compress_files_ok(mock_path_exists, mock_path_dirname, mock_mkdir_with_
             call(f'some/path{cluster.PATH_SEP}compressed_test_content{cluster.FILE_SEP}'.encode()),
             call(f'another/path{cluster.PATH_SEP}compressed_test_content{cluster.FILE_SEP}'.encode()),
             call(f'files_metadata.json{cluster.PATH_SEP}compressed_test_content'.encode())
+        ]
+
+
+@patch('zlib.compress', return_value=b'compressed_test_content')
+@patch('wazuh.core.cluster.cluster.get_cluster_items')
+@patch('wazuh.core.cluster.cluster.mkdir_with_mode')
+@patch('wazuh.core.cluster.cluster.path.exists', return_value=True)
+@patch('wazuh.core.common.WAZUH_PATH', new='/var/wazuh-manager')
+@patch('wazuh.core.common.CONF_PATH', new='/etc/wazuh-manager')
+def test_compress_files_reads_configuration_files_from_conf_path(mock_path_exists, mock_mkdir_with_mode,
+                                                                  mock_get_cluster_items, mock_zlib):
+    """Check that a wire path under 'etc' is read from CONF_PATH while the zip keeps the wire path."""
+    mock_get_cluster_items.return_value = {'intervals': {'communication': {'max_zip_size': 10000, 'compress_level': 0}}}
+
+    with patch('builtins.open', mock_open(read_data='test_content')) as open_mock:
+        cluster.compress_files('some_name', ['etc/client.keys', 'var/multigroups/a/merged.mg'], {})
+        assert open_mock.call_args_list[1:3] == [call('/etc/wazuh-manager/client.keys', 'rb'),
+                                                 call('/var/wazuh-manager/var/multigroups/a/merged.mg', 'rb')]
+        assert open_mock.return_value.write.call_args_list[:2] == [
+            call(f'etc/client.keys{cluster.PATH_SEP}compressed_test_content{cluster.FILE_SEP}'.encode()),
+            call(f'var/multigroups/a/merged.mg{cluster.PATH_SEP}compressed_test_content{cluster.FILE_SEP}'.encode()),
         ]
 
 
@@ -568,49 +615,89 @@ def test_compare_files_ko(logger_mock, mock_get_cluster_items):
         wazuh_db_query_mock.assert_called_once_with()
 
 
-def test_clean_up_ok():
-    """Check if the cleaning function is working properly."""
+# The clean_up tests run against a real installation tree: what is under test is what the operating system does
+# with a link planted in queue/, which a mock cannot show.
 
-    with patch('wazuh.core.cluster.cluster.safe_join', return_value="some/path"):
-        with patch.object(wazuh.core.cluster.cluster.logger, "debug") as mock_logger:
-            with patch('os.path.exists', return_value=False) as path_exists_mock:
+@pytest.fixture
+def cluster_home(tmp_path):
+    """Installation tree with queue/cluster/, set as common.WAZUH_PATH."""
+    (tmp_path / 'queue' / 'cluster').mkdir(parents=True)
+    with patch.object(common, 'WAZUH_PATH', str(tmp_path)):
+        yield tmp_path
+
+
+def test_clean_up_ok(cluster_home):
+    """Check that clean_up empties the directory, keeps the bookmark and removes links without following them."""
+    node_dir = cluster_home / 'queue' / 'cluster' / 'worker1'
+    rm_path = str(node_dir)
+    outside = cluster_home / 'outside'
+    outside.mkdir()
+    (outside / 'kept').write_text('kept')
+
+    with patch.object(wazuh.core.cluster.cluster.logger, "debug") as mock_logger:
+        cluster.clean_up("worker1")
+        mock_logger.assert_any_call(f"Removing '{rm_path}'.")
+        mock_logger.assert_any_call(f"Nothing to remove in '{rm_path}'.")
+        mock_logger.assert_called_with(f"Removed '{rm_path}'.")
+
+        node_dir.mkdir()
+        bookmark = os.path.basename(common.AR_BOOKMARK_FILEPATH)
+        (node_dir / bookmark).write_text('{}')
+        (node_dir / 'other_file.txt').write_text('x')
+        (node_dir / 'subdir').mkdir()
+        (node_dir / 'subdir' / 'inner').write_text('x')
+        (node_dir / 'link_to_dir').symlink_to(outside)
+        (node_dir / 'link_to_file').symlink_to(outside / 'kept')
+
+        cluster.clean_up("worker1")
+        mock_logger.assert_called_with(f"Removed '{rm_path}'.")
+
+    assert sorted(os.listdir(node_dir)) == [bookmark]
+    assert (outside / 'kept').read_text() == 'kept'
+
+
+@pytest.mark.parametrize('linked', ['cluster', 'worker1'])
+def test_clean_up_link_not_followed(cluster_home, linked):
+    """Check that a link planted in place of queue/cluster or of the node directory is refused, not emptied."""
+    decoy = cluster_home / 'decoy'
+    (decoy / 'subdir').mkdir(parents=True)
+    (decoy / 'victim').write_text('victim')
+    (decoy / 'subdir' / 'inner').write_text('inner')
+
+    cluster_dir = cluster_home / 'queue' / 'cluster'
+    if linked == 'cluster':
+        cluster_dir.rmdir()
+        cluster_dir.symlink_to(decoy)
+        node_name = ''
+    else:
+        (cluster_dir / 'worker1').symlink_to(decoy)
+        node_name = 'worker1'
+
+    with patch.object(wazuh.core.cluster.cluster.logger, "error") as mock_error_logger:
+        cluster.clean_up(node_name)
+        mock_error_logger.assert_called_once()
+        assert "Error cleaning up" in str(mock_error_logger.call_args)
+
+    assert sorted(os.listdir(decoy)) == ['subdir', 'victim']
+    assert (decoy / 'subdir' / 'inner').read_text() == 'inner'
+
+
+def test_clean_up_ko(cluster_home):
+    """Check that an entry that cannot be removed is logged and the others are still removed."""
+    node_dir = cluster_home / 'queue' / 'cluster' / 'worker1'
+    (node_dir / 'other_dir').mkdir(parents=True)
+    (node_dir / 'other_file.txt').write_text('x')
+    error_removing = f"Error removing '{node_dir / 'other_dir'}': 'test error'."
+
+    with patch.object(wazuh.core.cluster.cluster.logger, "error") as mock_error_logger:
+        with patch.object(wazuh.core.cluster.cluster.logger, "debug") as mock_debug_logger:
+            with patch('shutil.rmtree', side_effect=Exception("test error")):
                 cluster.clean_up("worker1")
-                mock_logger.assert_any_call("Removing 'some/path'.")
-                mock_logger.assert_any_call("Nothing to remove in 'some/path'.")
-                mock_logger.assert_called_with("Removed 'some/path'.")
+                mock_debug_logger.assert_any_call(f"Removing '{node_dir}'.")
+                mock_error_logger.assert_any_call(error_removing)
+                mock_debug_logger.assert_called_with(f"Removed '{node_dir}'.")
 
-                path_exists_mock.return_value = True
-                with patch('wazuh.core.cluster.cluster.listdir',
-                           return_value=["c-internal.sock", "other_file.txt"]):
-                    with patch('os.path.isdir', return_value=True) as is_dir_mock:
-                        with patch('shutil.rmtree'):
-                            cluster.clean_up("worker1")
-                            mock_logger.assert_any_call("Removing 'some/path'.")
-                            mock_logger.assert_called_with("Removed 'some/path'.")
-
-                        is_dir_mock.return_value = False
-                        with patch('wazuh.core.cluster.cluster.remove'):
-                            cluster.clean_up("worker1")
-                            mock_logger.assert_any_call("Removing 'some/path'.")
-                            mock_logger.assert_called_with("Removed 'some/path'.")
-
-
-def test_clean_up_ko():
-    """Check if the cleaning function raising the exceptions properly."""
-    error_removing = "Error removing 'some/path/other_file.txt': 'test error'."
-
-    with patch('wazuh.core.cluster.cluster.safe_join', return_value="some/path"):
-        with patch.object(wazuh.core.cluster.cluster.logger, "error") as mock_error_logger:
-            with patch.object(wazuh.core.cluster.cluster.logger, "debug") as mock_debug_logger:
-                with patch('os.path.exists', return_value=True):
-                    with patch('wazuh.core.cluster.cluster.listdir',
-                               return_value=["c-internal.sock", "other_file.txt"]):
-                        with patch('os.path.isdir', return_value=True):
-                            with patch('shutil.rmtree', side_effect=Exception("test error")):
-                                cluster.clean_up("worker1")
-                                mock_debug_logger.assert_any_call("Removing 'some/path'.")
-                                mock_error_logger.assert_any_call(error_removing)
-                                mock_debug_logger.assert_called_with("Removed 'some/path'.")
+    assert os.listdir(node_dir) == ['other_dir']
 
 
 def test_clean_up_node_name_validation():
@@ -671,8 +758,8 @@ def test_unmerge_info():
     ("..\\etc", "payload.merged", True),
     (".hidden", "payload.merged", True),
     ("valid/path", "payload.merged", True),
-    ("valid", "../../../etc/ossec.conf", True),
-    ("valid", "..\\..\\..\\etc\\ossec.conf", True),
+    ("valid", "../../../etc/wazuh-manager.conf", True),
+    ("valid", "..\\..\\..\\etc\\wazuh-manager.conf", True),
     ("valid", ".hidden", True),
     ("valid", "file/with/slash", True),
 ])
@@ -690,8 +777,8 @@ def test_unmerge_info_path_validation(merge_type, filename, expected_exception):
 
 
 @pytest.mark.parametrize('header_name, should_skip', [
-    ("../../../etc/ossec.conf", False),
-    ("..\\..\\..\\etc\\ossec.conf", True),
+    ("../../../etc/wazuh-manager.conf", False),
+    ("..\\..\\..\\etc\\wazuh-manager.conf", True),
     (".hidden", True),
     ("valid_file.txt", False),
 ])
@@ -729,26 +816,3 @@ async def test_run_in_pool(event_loop):
 
     # Test the second condition
     assert await cluster.run_in_pool(event_loop, None, mock_callable, None) == "Mock callable"
-
-
-def test_validate_haproxy_helper_config():
-    """Verify that validate_haproxy_helper_config function calls validate function."""
-
-    config = {cluster.AGENT_CHUNK_SIZE: 120, cluster.AGENT_RECONNECTION_TIME: 10}
-
-    with patch.object(cluster, 'validate') as validate_mock:
-        cluster.validate_haproxy_helper_config(config)
-
-        validate_mock.assert_called_once_with(
-            config, cluster.HAPROXY_HELPER_SCHEMA, cls=validators.Draft202012Validator
-        )
-
-
-def test_validate_haproxy_helper_config_ko():
-    """Verify that validate_haproxy_helper_config raises WazuhError when there is a validation error."""
-
-    config = {cluster.AGENT_CHUNK_SIZE: 120, cluster.AGENT_RECONNECTION_TIME: 10}
-
-    with patch.object(cluster, 'validate', side_effect=cluster.ValidationError(message='Error test', path=['test'])):
-        with pytest.raises(cluster.WazuhError, match='.* 3004 .*'):
-            cluster.validate_haproxy_helper_config(config)

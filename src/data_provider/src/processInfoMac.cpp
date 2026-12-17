@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * September 18, 2026.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -9,7 +8,7 @@
  * Foundation.
  */
 #include "processInfoMac.h"
-#include "filesystemHelper.h"
+#include <filesystem>
 #include <libproc.h>
 
 std::string resolveProcessName(const pid_t pid, const std::string& fallbackName)
@@ -19,7 +18,7 @@ std::string resolveProcessName(const pid_t pid, const std::string& fallbackName)
 
     if (pathLen > 0)
     {
-        return Utils::getFilename(std::string{pathBuffer});
+        return std::filesystem::path(std::string {pathBuffer}).filename().string();
     }
 
     return fallbackName;

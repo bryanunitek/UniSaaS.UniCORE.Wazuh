@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * October 29, 2026.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -24,6 +23,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -31,7 +31,6 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-#include "filesystemHelper.h"
 #include "stringHelper.h"
 #include "networkHelper.h"
 
@@ -300,9 +299,9 @@ class NetworkLinuxAddressResolver final
 
         static IPv6Gateways requestRouteDump()
         {
-            const auto routes { requestRoutes() };
+            const auto& routes { requestRoutes() };
 
-            const auto nexthops { hasPendingRoute(routes) ? requestNexthopDump() : IPv6Nexthops {} };
+            const auto& nexthops { hasPendingRoute(routes) ? requestNexthopDump() : IPv6Nexthops {} };
 
             return selectGateways(routes, nexthops);
         }
@@ -744,7 +743,9 @@ class NetworkLinuxAddressResolver final
         // without /proc/net/if_inet6 there is nothing to ask.
         static IPv6Gateways dumpIPv6DefaultGatewaysIfEnabled(const std::string& interfacesPath)
         {
-            if (!Utils::existsRegular(interfacesPath))
+            std::error_code ec;
+
+            if (!std::filesystem::is_regular_file(interfacesPath, ec))
             {
                 return {};
             }

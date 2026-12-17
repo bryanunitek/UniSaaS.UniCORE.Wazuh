@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * December 14, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -27,7 +26,7 @@
 #include "ipackageWrapper.h"
 #include "sharedDefs.h"
 #include "plist/plist.h"
-#include "filesystemHelper.h"
+#include <file_io_utils.hpp>
 
 static const std::string APP_INFO_PATH      { "Contents/Info.plist" };
 static const std::string PLIST_BINARY_START { "bplist00"            };
@@ -137,6 +136,55 @@ class PKGWrapper final : public IPackageWrapper
         }
 
     private:
+        // True when version equals prefix or continues it with one or more ".<digits>" components.
+        static bool extendsByNumericComponents(const std::string& version, const std::string& prefix)
+        {
+            if (!Utils::startsWith(version, prefix))
+            {
+                return false;
+            }
+
+            const auto suffix { version.substr(prefix.size()) };
+
+            if (suffix.empty())
+            {
+                return true;
+            }
+
+            // A prefix ending in '.' already opened the next component.
+            const bool prefixEndsWithDot { prefix.back() == '.' };
+
+            if (!prefixEndsWithDot && suffix.front() != '.')
+            {
+                return false;
+            }
+
+            bool componentHasDigit { !prefixEndsWithDot };
+
+            for (const auto c : suffix)
+            {
+                if (c == '.')
+                {
+                    if (!componentHasDigit)
+                    {
+                        return false;
+                    }
+
+                    componentHasDigit = false;
+                }
+                else if (std::isdigit(static_cast<unsigned char>(c)))
+                {
+                    componentHasDigit = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+
+            return componentHasDigit;
+        }
+
         static bool extractPlistScalarValue(const std::string& line,
                                             const std::string& tag,
                                             std::string& value)
@@ -283,7 +331,7 @@ class PKGWrapper final : public IPackageWrapper
 
                     if (!bundleShortVersionString.empty())
                     {
-                        if (Utils::startsWith(bundleVersion, bundleShortVersionString))
+                        if (extendsByNumericComponents(bundleVersion, bundleShortVersionString))
                         {
                             m_version = bundleVersion;
                         }
@@ -292,13 +340,17 @@ class PKGWrapper final : public IPackageWrapper
                             m_version = bundleShortVersionString;
                         }
                     }
+                    else if (!bundleVersion.empty())
+                    {
+                        m_version = bundleVersion;
+                    }
 
                     m_architecture = UNKNOWN_VALUE;
                     m_multiarch = UNKNOWN_VALUE;
                     m_priority = UNKNOWN_VALUE;
                     m_size = 0;
                     m_installTime = UNKNOWN_VALUE;
-                    m_source = filePath.find(UTILITIES_FOLDER) ? "utilities" : "applications";
+                    m_source = filePath.find(UTILITIES_FOLDER) != std::string::npos ? "utilities" : "applications";
                     m_location = filePath;
                 }
             };
@@ -538,7 +590,9 @@ class PKGWrapper final : public IPackageWrapper
         {
             std::string xmlContent;
             plist_t rootNode { nullptr };
-            const auto binaryContent { Utils::getBinaryContent(filePath) };
+
+            const file_io::FileIOUtils ioUtils;
+            const auto binaryContent { ioUtils.getBinaryContent(filePath) };
 
             // plist C++ APIs calls - to be used when Makefile and external are updated.
             // const auto dataFromBin { PList::Structure::FromBin(binaryContent) };

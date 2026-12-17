@@ -1,18 +1,19 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import json
 import os
 import subprocess
 import sys
+import time
 from types import MappingProxyType
 from unittest.mock import mock_open, ANY
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
 from defusedxml.ElementTree import fromstring
 
-from wazuh.core.common import OSSEC_CONF, REMOTED_SOCKET
 
 with patch('wazuh.core.common.wazuh_uid'):
     with patch('wazuh.core.common.wazuh_gid'):
@@ -23,7 +24,7 @@ with patch('wazuh.core.common.wazuh_uid'):
         from wazuh.tests.util import RBAC_bypasser
 
         wazuh.rbac.decorators.expose_resources = RBAC_bypasser
-        from wazuh.core.exception import WazuhError, WazuhInternalError
+        from wazuh.core.exception import WazuhError, WazuhInternalError, WazuhResourceNotFound
         from wazuh.core import configuration
 
 parent_directory = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -41,7 +42,6 @@ def mock_wazuh_path():
     ({'new': [None]}, None, 'new', [1]),
     ({}, None, 'new', 1),
     ({}, None, 'new', False),
-    ({'old': [None]}, 'ruleset', 'include', [1]),
 ])
 def test_insert(json_dst, section_name, option, value):
     """Checks insert function."""
@@ -56,11 +56,7 @@ def test_insert(json_dst, section_name, option, value):
 
 
 @pytest.mark.parametrize("json_dst, section_name, section_data", [
-    ({'old': []}, 'ruleset', 'include'),
-    ({'labels': []}, 'labels', ['label']),
-    ({'ruleset': []}, 'labels', ['label']),
     ({'global': {'label': 5}}, 'global', {'label': 4}),
-    ({'global': {'white_list': []}}, 'global', {'white_list': [4], 'label2': 5}),
     ({'cluster': {'label': 5}}, 'cluster', {'label': 4})
 ])
 def test_insert_section(json_dst, section_name, section_data):
@@ -75,24 +71,20 @@ def test_read_option():
     """Checks insert_section function."""
     with open(os.path.join(parent_directory, tmp_path, 'configuration/default/options.conf')) as f:
         data = fromstring(f.read())
-        assert configuration._read_option('open-scap', data)[0] == 'directories'
         assert configuration._read_option('syscheck', data)[0] == 'directories'
-        assert configuration._read_option('labels', data)[0] == 'directories'
 
     with open(os.path.join(parent_directory, tmp_path, 'configuration/default/options1.conf')) as f:
         data = fromstring(f.read())
-        assert configuration._read_option('labels', data)[0] == 'label'
         assert configuration._read_option('test', data) == ('label', {'name': 'first', 'item': 'test'})
 
     with open(os.path.join(parent_directory, tmp_path, 'configuration/default/synchronization.conf')) as f:
         data = fromstring(f.read())
-        assert configuration._read_option('open-scap', data)[0] == 'synchronization'
         assert configuration._read_option('syscheck', data)[0] == 'synchronization'
 
     with open(os.path.join(parent_directory, tmp_path, 'configuration/default/vulnerability_detection.conf')) as f:
         data = fromstring(f.read())
         EXPECTED_VALUES = MappingProxyType(
-            {'enabled': 'no', 'feed-update-interval': '60m', 'index-status': 'yes'}
+            {'enabled': 'no', 'feed-update-interval': '60m'}
         )
         for section in data:
             assert configuration._read_option('vulnerability-detection', section) == (section.tag,
@@ -102,7 +94,6 @@ def test_read_option():
         data = fromstring(f.read())
         EXPECTED_VALUES = MappingProxyType(
             {
-                'enabled': 'yes',
                 'hosts': ['http://127.0.0.1:9200', 'http://127.0.0.2:9200'],
                 'username': 'admin',
                 'password': 'admin',
@@ -111,6 +102,37 @@ def test_read_option():
         for section in data:
             assert configuration._read_option('indexer', section) == (section.tag,
                                                                     EXPECTED_VALUES[section.tag])
+
+
+def test_read_option_remote_legacy():
+    """<remote><legacy> must expose 'protocol' as a list, matching the former flat <remote><protocol>."""
+    xml_conf = fromstring(
+        '<remote><legacy><port>1514</port><protocol>tcp,udp</protocol></legacy></remote>'
+    )
+
+    for section in xml_conf:
+        name, value = configuration._read_option('remote', section)
+        assert name == 'legacy'
+        assert value == {'port': '1514', 'protocol': ['tcp', 'udp']}
+
+
+def test_read_option_remote_https():
+    """<remote><https> options must be exposed as scalars, not wrapped in single-element lists."""
+    xml_conf = fromstring(
+        '<remote><https><port>9443</port><bind_addr>0.0.0.0</bind_addr>'
+        '<certificate>etc/remoted-https/server.crt</certificate>'
+        '<verification_mode>full</verification_mode></https></remote>'
+    )
+
+    for section in xml_conf:
+        name, value = configuration._read_option('remote', section)
+        assert name == 'https'
+        assert value == {
+            'port': '9443',
+            'bind_addr': '0.0.0.0',
+            'certificate': 'etc/remoted-https/server.crt',
+            'verification_mode': 'full',
+        }
 
 
 @pytest.mark.parametrize("configuration_file, expected_values", [
@@ -163,6 +185,23 @@ def test_agentconf2json():
     assert configuration._agentconf2json(xml_conf=xml_conf)[0]['filters'] == {'name': 'agent_name'}
 
 
+def test_agentconf2json_keeps_sections_it_does_not_describe():
+    """A section CONF_SECTIONS does not list (<labels>, a wodle, an unknown one) is kept, once per occurrence."""
+    xml_conf = fromstring('<root><agent_config>'
+                          '<labels><label key="env">prod</label></labels>'
+                          '<wodle name="aws-s3"><disabled>no</disabled></wodle>'
+                          '<unknown><a>1</a></unknown><unknown><a>2</a></unknown>'
+                          '<syscheck><frequency>60</frequency></syscheck>'
+                          '</agent_config></root>')
+
+    config = configuration._agentconf2json(xml_conf=xml_conf)[0]['config']
+
+    assert config['labels'] == [{'label': {'key': 'env', 'item': 'prod'}}]
+    assert config['aws-s3'] == [{'disabled': 'no'}]
+    assert config['unknown'] == [{'a': '1'}, {'a': '2'}]
+    assert config['syscheck'] == {'frequency': '60'}
+
+
 def test_rcl2json():
     with patch('builtins.open', return_value=Exception):
         with pytest.raises(WazuhError, match=".* 1101 .*"):
@@ -171,26 +210,6 @@ def test_rcl2json():
 
     assert configuration._rcl2json(filepath=os.path.join(
         parent_directory, tmp_path, 'configuration/trojan.txt'))['vars'] == {'trojan': 'trojan'}
-
-
-def test_rootkit_files2json():
-    with patch('builtins.open', return_value=Exception):
-        with pytest.raises(WazuhError, match=".* 1101 .*"):
-            configuration._rootkit_files2json(filepath=os.path.join(
-                parent_directory, tmp_path, 'configuration/trojan.txt'))
-
-    assert configuration._rootkit_files2json(filepath=os.path.join(
-        parent_directory, tmp_path, 'configuration/trojan.txt'))[0]['filename'] == 'trojan'
-
-
-def test_rootkit_trojans2json():
-    with patch('builtins.open', return_value=Exception):
-        with pytest.raises(WazuhError, match=".* 1101 .*"):
-            configuration._rootkit_trojans2json(filepath=os.path.join(
-                parent_directory, tmp_path, 'configuration/trojan.txt'))
-
-    assert configuration._rootkit_trojans2json(filepath=os.path.join(
-        parent_directory, tmp_path, 'configuration/trojan.txt'))[0]['filename'] == 'trojan'
 
 
 def test_merged_mg2json():
@@ -203,64 +222,53 @@ def test_merged_mg2json():
     item = configuration._merged_mg2json(file_path=os.path.join(
         parent_directory, tmp_path, 'configuration/default/merged.mg'))[0]
 
-    assert item['file_name'] == 'ar.conf'
-    assert item['file_size'] == 77
-    assert item['file_content'] == 'restart-ossec0 - restart-ossec.sh - 0\nrestart-ossec0 - restart-ossec.cmd - 0\n'
+    assert item['file_name'] == 'agent.conf'
+    assert item['file_size'] == 76
 
 
-def test_get_ossec_conf():
-    with patch('wazuh.core.configuration.load_wazuh_xml', return_value=Exception):
-        with pytest.raises(WazuhError, match=".* 1101 .*"):
-            configuration.get_ossec_conf()
+SCHEMA_PATH = os.path.join(parent_directory, '..', '..', '..', 'src', 'shared_modules', 'manager_config', 'schema',
+                           'wazuh-manager.schema.json')
+FIXTURE_CONF = os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager.conf')
+FIXTURE_EFFECTIVE = os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager.effective.json')
 
-    with patch('wazuh.core.configuration.load_wazuh_xml', return_value=Exception):
-        with pytest.raises(SystemExit) as pytest_wrapped_e:
-            configuration.get_ossec_conf(from_import=True)
-        assert pytest_wrapped_e.type == SystemExit
-        assert pytest_wrapped_e.value.code == 0
+
+def _load_fixture_effective(conf_file=None):
+    """Stand-in for load_manager_conf(): the frozen `dump` of the fixture (the CLI itself is covered by
+    test_manager_conf.py, including the real-binary parity case)."""
+    if conf_file is not None and not os.path.isfile(conf_file):
+        raise WazuhError(1101, extra_message=conf_file)
+    with open(FIXTURE_EFFECTIVE) as f:
+        return json.loads(f.read())
+
+
+@patch('wazuh.core.common.MANAGER_CONF_SCHEMA', new=SCHEMA_PATH)
+@patch('wazuh.core.configuration.load_manager_conf', side_effect=_load_fixture_effective)
+def test_get_manager_conf(load_mock):
+    """get_manager_conf() returns the effective document (schema defaults applied) or a filtered part of it."""
+    with pytest.raises(WazuhError, match=".* 1101 .*"):
+        configuration.get_manager_conf(conf_file=os.path.join(parent_directory, tmp_path, 'configuration/noexists.yml'))
 
     with pytest.raises(WazuhError, match=".* 1102 .*"):
-        configuration.get_ossec_conf(section='noexists',
-                                     conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf'))
-
-    with pytest.raises(WazuhError, match=".* 1106 .*"):
-        configuration.get_ossec_conf(section='remote',
-                                     conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf'))
+        configuration.get_manager_conf(section='noexists', conf_file=FIXTURE_CONF)
 
     with pytest.raises(WazuhError, match=".* 1103 .*"):
-        configuration.get_ossec_conf(
-            section='integration', field='error',
-            conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf'))
+        configuration.get_manager_conf(section='cluster', field='noexists', conf_file=FIXTURE_CONF)
 
-    assert configuration.get_ossec_conf(conf_file=os.path.join(
-        parent_directory, tmp_path, 'configuration/ossec.conf'))['cluster']['name'] == 'wazuh'
+    whole = configuration.get_manager_conf(conf_file=FIXTURE_CONF)
+    assert whole['cluster']['name'] == 'wazuh'
+    assert whole['cluster']['hidden'] is False
+    # Sections the fixture omits exist with their schema defaults
+    assert whole['remote']['https']['port'] == 1517
+    assert whole['indexer'] == {'hosts': ['https://127.0.0.1:9200'],
+                                'ssl': {'certificate_authorities': [], 'certificate': '', 'key': ''}}
 
-    assert configuration.get_ossec_conf(
-        section='cluster',
-        conf_file=os.path.join(parent_directory, tmp_path,
-                               'configuration/ossec.conf'))['cluster']['name'] == 'wazuh'
+    assert configuration.get_manager_conf(section='cluster', conf_file=FIXTURE_CONF)['cluster']['node_name'] == 'master-node'
+    assert configuration.get_manager_conf(section='cluster', field='name', conf_file=FIXTURE_CONF) == \
+        {'cluster': {'name': 'wazuh'}}
 
-    assert configuration.get_ossec_conf(
-        section='cluster', field='name',
-        conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf')
-    )['cluster']['name'] == 'wazuh'
-
-    assert configuration.get_ossec_conf(
-        section='integration', field='node',
-        conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf')
-    )['integration'][0]['node'] == 'wazuh-worker'
-
-    assert configuration.get_ossec_conf(
-        conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf'),
-        section='ruleset',
-        field='rule_dir',
-        distinct=False)['ruleset']['rule_dir'] == ['ruleset/rules', 'ruleset/rules', 'etc/rules']
-
-    assert configuration.get_ossec_conf(
-        conf_file=os.path.join(parent_directory, tmp_path, 'configuration/ossec.conf'),
-        section='ruleset',
-        field='rule_dir',
-        distinct=True)['ruleset']['rule_dir'] == ['ruleset/rules', 'etc/rules']
+    with patch('wazuh.core.configuration.load_manager_conf', return_value={'global': {}}):
+        with pytest.raises(WazuhError, match=".* 1106 .*"):
+            configuration.get_manager_conf(section='cluster')
 
 
 def test_get_agent_conf():
@@ -268,8 +276,10 @@ def test_get_agent_conf():
         configuration.get_agent_conf(group_id='noexists')
 
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        with pytest.raises(WazuhError, match=".* 1006 .*"):
+        # A missing file is a missing resource (404), named as requested and never by its absolute path.
+        with pytest.raises(WazuhResourceNotFound, match=".* 1006 .*") as exc_info:
             configuration.get_agent_conf(group_id='default', filename='noexists.conf')
+        assert exc_info.value.message.endswith(': noexists.conf')
 
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
         with patch('wazuh.core.configuration.load_wazuh_xml', return_value=Exception):
@@ -280,34 +290,17 @@ def test_get_agent_conf():
         assert configuration.get_agent_conf(group_id='default', filename='agent1.conf')['total_affected_items'] == 1
 
 
-def test_get_agent_conf_multigroup():
-    with pytest.raises(WazuhError, match=".* 1710 .*"):
-        configuration.get_agent_conf_multigroup()
-
-    with patch('wazuh.core.common.MULTI_GROUPS_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        with pytest.raises(WazuhError, match=".* 1006 .*"):
-            configuration.get_agent_conf_multigroup(multigroup_id='multigroup', filename='noexists.conf')
-
-    with patch('wazuh.core.common.MULTI_GROUPS_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        with patch('wazuh.core.configuration.load_wazuh_xml', return_value=Exception):
-            with pytest.raises(WazuhError, match=".* 1101 .*"):
-                configuration.get_agent_conf_multigroup(multigroup_id='multigroup')
-
-    with patch('wazuh.core.common.MULTI_GROUPS_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        result = configuration.get_agent_conf_multigroup(multigroup_id='multigroup')
-        assert set(result.keys()) == {'totalItems', 'items'}
-
-
 def test_get_file_conf():
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'noexists')):
         with pytest.raises(WazuhError, match=".* 1710 .*"):
-            configuration.get_file_conf(filename='ossec.conf', group_id='default', type_conf='conf',
+            configuration.get_file_conf(filename='wazuh-manager.conf', group_id='default', type_conf='conf',
                                         raw=True)
 
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        with pytest.raises(WazuhError, match=".* 1006 .*"):
+        with pytest.raises(WazuhResourceNotFound, match=".* 1006 .*") as exc_info:
             configuration.get_file_conf(filename='noexists.conf', group_id='default', type_conf='conf',
                                         raw=True)
+        assert exc_info.value.message.endswith(': noexists.conf')
 
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
         assert isinstance(configuration.get_file_conf(filename='agent.conf', group_id='default', type_conf='conf'),
@@ -316,14 +309,6 @@ def test_get_file_conf():
                           dict)
         assert isinstance(configuration.get_file_conf(filename='agent.conf', group_id='default',
                                                       raw=True), str)
-        rootkit_files = [{'filename': 'NEW_ELEMENT', 'name': 'FOR', 'link': 'TESTING'}]
-        assert configuration.get_file_conf(filename='rootkit_files.txt', group_id='default') == rootkit_files
-        rootkit_trojans = [{'filename': 'NEW_ELEMENT', 'name': 'FOR', 'description': 'TESTING'}]
-        assert configuration.get_file_conf(filename='rootkit_trojans.txt', group_id='default',) == rootkit_trojans
-        ar_list = ['restart-ossec0 - restart-ossec.sh - 0', 'restart-ossec0 - restart-ossec.cmd - 0',
-                   'restart-wazuh0 - restart-ossec.sh - 0', 'restart-wazuh0 - restart-ossec.cmd - 0',
-                   'restart-wazuh0 - restart-wazuh - 0', 'restart-wazuh0 - restart-wazuh.exe - 0']
-        assert configuration.get_file_conf(filename='ar.conf', group_id='default') == ar_list
         rcl = {'vars': {}, 'controls': [{}, {'name': 'NEW_ELEMENT', 'cis': [], 'pci': [], 'condition': 'FOR',
                                              'reference': 'TESTING', 'checks': []}]}
         assert configuration.get_file_conf(filename='rcl.conf', group_id='default') == rcl
@@ -344,9 +329,12 @@ def test_get_file_conf_path_traversal():
     """Check that a filename resolving outside the group directory is rejected and not read."""
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
         with patch('builtins.open') as mock_open_fn:
-            with pytest.raises(WazuhError, match=".* 1006 .*"):
+            with pytest.raises(WazuhError, match=".* 1006 .*") as exc_info:
                 configuration.get_file_conf(filename='../ossec.conf', group_id='default', raw=True)
             mock_open_fn.assert_not_called()
+        # Refused (400), not missing, and without disclosing where the shared directory lives.
+        assert not isinstance(exc_info.value, WazuhResourceNotFound)
+        assert parent_directory not in exc_info.value.message
 
 
 INVALID_GROUP_IDS = ['../', '..', '../..', '../../etc', '/etc', 'a/b', '.', '', pytest.param('a' * 256, id='too_long')]
@@ -373,16 +361,6 @@ def test_get_file_conf_invalid_group_id(group_id, raw):
                 configuration.get_file_conf(filename='ossec.conf', group_id=group_id, raw=raw)
             mock_load.assert_not_called()
             mock_open_fn.assert_not_called()
-
-
-@pytest.mark.parametrize('multigroup_id', [group_id for group_id in INVALID_GROUP_IDS if group_id != ''])
-def test_get_agent_conf_multigroup_invalid_multigroup_id(multigroup_id):
-    """Check that a multigroup_id that is not a plain group name is rejected before any path is built or read."""
-    with patch('wazuh.core.common.MULTI_GROUPS_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        with patch('wazuh.core.configuration.load_wazuh_xml') as mock_load:
-            with pytest.raises(WazuhError, match=".* 1722 .*"):
-                configuration.get_agent_conf_multigroup(multigroup_id=multigroup_id)
-            mock_load.assert_not_called()
 
 
 @pytest.mark.parametrize('group_id', ['my-group', 'my_group', 'my.group', 'group.1-a_B', '...', '.hidden',
@@ -416,20 +394,6 @@ def test_group_id_symlink_outside_shared(tmp_path_factory):
         with pytest.raises(WazuhError, match=".* 1710 .*"):
             configuration.upload_group_configuration('link', '<agent_config></agent_config>')
 
-    with patch('wazuh.core.common.MULTI_GROUPS_PATH', new=str(root / 'shared')):
-        with pytest.raises(WazuhError, match=".* 1006 .*"):
-            configuration.get_agent_conf_multigroup(multigroup_id='link')
-
-
-@pytest.mark.parametrize('filename', ['../ossec.conf', '../default/agent.conf'])
-def test_get_agent_conf_multigroup_filename_traversal(filename):
-    """Check that a filename resolving outside the multigroup directory is rejected and not read."""
-    with patch('wazuh.core.common.MULTI_GROUPS_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
-        with patch('wazuh.core.configuration.load_wazuh_xml') as mock_load:
-            with pytest.raises(WazuhError, match=".* 1006 .*"):
-                configuration.get_agent_conf_multigroup(multigroup_id='multigroup', filename=filename)
-            mock_load.assert_not_called()
-
 
 def test_parse_internal_options():
     with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF',
@@ -438,11 +402,9 @@ def test_parse_internal_options():
             configuration.parse_internal_options('ossec', 'python')
 
     with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF',
-               new=os.path.join(parent_directory, tmp_path, 'configuration/local_internal_options.conf')):
-        with patch('wazuh.core.common.LOCAL_INTERNAL_OPTIONS_CONF',
-                   new=os.path.join(parent_directory, tmp_path, 'configuration/local_internal_options.conf')):
-            with pytest.raises(WazuhInternalError, match=".* 1108 .*"):
-                configuration.parse_internal_options('ossec', 'python')
+               new=os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager-internal-options.conf')):
+        with pytest.raises(WazuhInternalError, match=".* 1108 .*"):
+            configuration.parse_internal_options('ossec', 'python')
 
 
 def test_get_internal_options_value():
@@ -474,7 +436,13 @@ def test_upload_group_configuration(mock_open, mock_wazuh_uid, mock_wazuh_gid):
                 with pytest.raises(WazuhError, match=".* 1113 .*"):
                     configuration.upload_group_configuration('default', "<agent_config>new_config</agent_config>")
             with patch('builtins.open'):
-                with patch('wazuh.core.configuration.subprocess.check_output', return_value=True):
+                with pytest.raises(WazuhError, match=".* 1114 .*"):
+                    configuration.upload_group_configuration('default', "this is not a wazuh configuration")
+            with patch('builtins.open'):
+                with pytest.raises(WazuhError, match=".* 1114 .*"):
+                    configuration.upload_group_configuration('default', "<!-- just a comment -->")
+            with patch('builtins.open'):
+                with patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(0, b'', False)):
                     with patch('wazuh.core.utils.chown', side_effect=None):
                         with patch('wazuh.core.utils.chmod', side_effect=None):
                             with patch('wazuh.core.configuration.safe_move'):
@@ -486,18 +454,213 @@ def test_upload_group_configuration(mock_open, mock_wazuh_uid, mock_wazuh_gid):
                                 with pytest.raises(WazuhInternalError, match=".* 1016 .*"):
                                     configuration.upload_group_configuration('default',
                                                                              "<agent_config>new_config</agent_config>")
-            with patch('wazuh.core.configuration.subprocess.check_output',
-                       side_effect=subprocess.CalledProcessError(cmd='ls', returncode=1, output=b'ERROR')):
-                with patch('wazuh.core.configuration.re.findall', return_value=None):
+            with patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(1, b'ERROR', False)):
+                with patch('wazuh.core.configuration.re.findall', return_value=[]):
                     with pytest.raises(WazuhError, match=".* 1115 .*"):
                         configuration.upload_group_configuration('default', "<agent_config>new_config</agent_config>")
-                with patch('wazuh.core.configuration.re.findall', return_value='1114'):
+                with patch('wazuh.core.configuration.re.findall', return_value=[('1230', 'Invalid element')]):
                     with patch('os.path.exists', return_value=True):
                         with patch('wazuh.core.configuration.remove') as mock_remove:
                             with pytest.raises(WazuhError, match=".* 1114 .*"):
                                 configuration.upload_group_configuration('default',
                                                                          "<agent_config>new_config</agent_config>")
                                 mock_remove.assert_called_once()
+
+
+@pytest.mark.parametrize('output, expected', [
+    # An unknown section: the Syscheck reader's generic line is dropped, the real reason is kept.
+    ("2026/10/27 10:00:00 verify-agent-conf: ERROR: (1230): Invalid element in the configuration: 'unknown'.\n"
+     "2026/10/27 10:00:00 verify-agent-conf: ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid element in the configuration: 'unknown'."),
+    # The generic line alone is kept, naming the group's file rather than the temporary one.
+    ("2026/10/27 10:00:00 verify-agent-conf: ERROR: (1207): Localfile remote configuration in '{tmp}' is corrupted.\n",
+     "Localfile remote configuration in 'default/agent.conf' is corrupted."),
+    # An unknown <agent_config> attribute: the tool fails on it and the API names the attribute and the group file.
+    ("2026/10/27 10:00:00 verify-agent-conf: ERROR: (1233): Invalid attribute 'bogus' in the configuration: "
+     "'{tmp}'.\n"
+     "2026/10/27 10:00:00 verify-agent-conf: ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid attribute 'bogus' in the configuration: 'default/agent.conf'."),
+])
+def test_upload_group_configuration_reports_the_reason(output, expected):
+    """A refused group configuration names its real cause and the group's file, never the temporary file."""
+    tmp_file = os.path.join(parent_directory, tmp_path, 'api_tmp_file_x.xml')
+    result = (1, output.format(tmp=tmp_file).encode(), False)
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', tmp_file]), \
+            patch('wazuh.core.configuration.open', mock_open()), \
+            patch('wazuh.core.configuration._run_verify_agent_conf', return_value=result), \
+            pytest.raises(WazuhError, match='.* 1114 .*') as exc:
+        configuration.upload_group_configuration('default', '<unknown><a>x</a></unknown>')
+
+    assert exc.value.message == f'Wazuh syntax error: {expected}'
+    assert 'api_tmp_file' not in exc.value.message
+
+
+def test_run_bounded_returns_exit_code_and_output():
+    """A validator that finishes in time gives back its exit code and its merged stdout/stderr."""
+    returncode, output, truncated = configuration._run_bounded(
+        ['sh', '-c', 'echo out; echo err >&2; exit 3'], timeout=10, output_limit=1024)
+    assert returncode == 3
+    assert output == b'out\nerr\n'
+    assert truncated is False
+
+
+def test_run_bounded_caps_the_kept_output():
+    """The head and the tail of a large output are kept; the middle is drained so the child still finishes."""
+    returncode, output, truncated = configuration._run_bounded(
+        ['sh', '-c', 'echo first; head -c 1000000 /dev/zero; echo; echo last; exit 1'], timeout=10,
+        output_limit=4096)
+    assert returncode == 1
+    assert len(output) == 4096 + len(configuration.OUTPUT_GAP_MARKER)
+    assert truncated is True
+    # The tool's ERROR lines come last, after any number of warnings: the end must survive the cap.
+    assert output.startswith(b'first\n')
+    assert output.endswith(b'\nlast\n')
+    assert configuration.OUTPUT_GAP_MARKER in output
+
+
+def test_run_bounded_keeps_an_output_of_exactly_the_limit_whole():
+    """An output that fits is returned as written, with no gap marker."""
+    returncode, output, truncated = configuration._run_bounded(
+        ['sh', '-c', 'head -c 4096 /dev/zero'], timeout=10, output_limit=4096)
+    assert returncode == 0
+    assert output == bytes(4096)
+    assert truncated is False
+
+
+def test_run_bounded_kills_the_process_group_on_timeout(tmp_path):
+    """A validator that never returns is killed with everything it spawned, and its output stays bounded."""
+    pid_file = tmp_path / 'grandchild.pid'
+    command = ['sh', '-c', f'sleep 60 & echo $! > {pid_file}; while :; do echo looping; done']
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        configuration._run_bounded(command, timeout=0.5, output_limit=1024)
+    assert len(exc.value.output) <= 1024 + len(configuration.OUTPUT_GAP_MARKER)
+
+    grandchild = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(grandchild, 0)
+        except ProcessLookupError:
+            break
+        # A killed but not yet reaped process (zombie) still answers signal 0. It can also be reaped between the
+        # signal and the read, which is the same answer.
+        try:
+            with open(f'/proc/{grandchild}/stat') as stat:
+                if stat.read().split(') ')[-1].startswith('Z'):
+                    break
+        except (FileNotFoundError, ProcessLookupError):
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail('the validator\'s child survived the timeout')
+
+
+def test_run_verify_agent_conf_timeout_is_1115():
+    """A verifier that does not finish in time becomes a 1115 that says so, never a hang."""
+    with patch('wazuh.core.configuration._verify_agent_conf_timeout', return_value=7), \
+            patch('wazuh.core.configuration._run_bounded',
+                  side_effect=subprocess.TimeoutExpired(cmd='verify-agent-conf', timeout=7, output=b'')) as run, \
+            pytest.raises(WazuhError, match='.* 1115 .*') as exc:
+        configuration._run_verify_agent_conf('/tmp/x.xml')
+    assert 'within 7 seconds' in exc.value.message
+    command, timeout, limit = run.call_args.args
+    assert command[-2:] == ['-f', '/tmp/x.xml']
+    assert (timeout, limit) == (7, configuration.VERIFY_AGENT_CONF_OUTPUT_LIMIT)
+
+
+@pytest.mark.parametrize('api_conf, expected', [
+    ({'intervals': {'request_timeout': 10}}, 9),
+    ({'intervals': {'request_timeout': 60}}, 59),
+    # Never below one second, and the default when the API configuration has no usable value.
+    ({'intervals': {'request_timeout': 1}}, 1),
+    ({'intervals': {}}, configuration.VERIFY_AGENT_CONF_TIMEOUT),
+    ({'intervals': {'request_timeout': None}}, configuration.VERIFY_AGENT_CONF_TIMEOUT),
+])
+def test_verify_agent_conf_timeout_follows_the_api_request_timeout(api_conf, expected):
+    """The verifier's bound stays just below the API's request_timeout, so the caller hears 1115 before a timeout."""
+    with patch('api.configuration.api_conf', new=api_conf):
+        assert configuration._verify_agent_conf_timeout() == expected
+
+
+def test_upload_group_configuration_verifier_timeout_removes_tmp_file():
+    """A verifier timeout reaches the caller as 1115 (not 1743) and leaves no temporary file behind."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.open', mock_open()), \
+            patch('wazuh.core.configuration._run_verify_agent_conf', side_effect=WazuhError(1115, 'timeout')), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.remove') as mock_remove, \
+            patch('wazuh.core.configuration.safe_move') as mock_move:
+        with pytest.raises(WazuhError, match='.* 1115 .*'):
+            configuration.upload_group_configuration('default', '<agent_config><a>x</a></agent_config>')
+    mock_remove.assert_called_once_with('mock_tmp_file')
+    mock_move.assert_not_called()
+
+
+def test_upload_group_configuration_truncated_output_is_flagged():
+    """An unparsable, truncated verifier output is reported as such."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.open', mock_open()), \
+            patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(1, b'noise', True)), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.remove'), \
+            pytest.raises(WazuhError, match='.* 1115 .*') as exc:
+        configuration.upload_group_configuration('default', '<agent_config><a>x</a></agent_config>')
+    assert exc.value.message.endswith('noise [output truncated]')
+
+
+@pytest.mark.parametrize('prolog', [
+    '<?xml version="1.0" encoding="UTF-8"?>\n',
+    "<?xml version='1.0'?>",
+    '\ufeff  <?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n\n',
+])
+def test_upload_group_configuration_accepts_xml_declaration(prolog):
+    """A standard XML declaration at the start of agent.conf is accepted and not written to the group file."""
+    written = []
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.open', mock_open()) as mocked_open, \
+            patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(0, b'', False)), \
+            patch('wazuh.core.configuration.safe_move'), \
+            patch('wazuh.core.configuration.common.wazuh_uid'), \
+            patch('wazuh.core.configuration.common.wazuh_gid'):
+        mocked_open.return_value.write.side_effect = written.append
+        assert isinstance(configuration.upload_group_configuration(
+            'default', f"{prolog}<agent_config><localfile>x</localfile></agent_config>"), str)
+
+    assert written and '<?xml' not in ''.join(written)
+    assert '<agent_config>' in ''.join(written)
+
+
+@pytest.mark.parametrize('content', [
+    # A DTD or an entity is still refused, with or without a declaration in front of it.
+    '<?xml version="1.0"?>\n<!DOCTYPE agent_config [<!ENTITY x "y">]>\n<agent_config>&x;</agent_config>',
+    '<!DOCTYPE agent_config [<!ENTITY x "y">]>\n<agent_config>&x;</agent_config>',
+    # A declaration anywhere but at the start is not a prolog.
+    '<agent_config></agent_config>\n<?xml version="1.0"?>',
+])
+@patch('builtins.open')
+def test_upload_group_configuration_still_refuses_dtd(mock_open_builtin, content):
+    """Stripping the declaration does not let a DTD, an entity or a misplaced declaration through."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.remove'):
+        with pytest.raises(WazuhError, match=".* 1113 .*"):
+            configuration.upload_group_configuration('default', content)
+
+
+@patch('builtins.open')
+def test_upload_group_configuration_removes_tmp_file_on_xml_error(mock_open):
+    """A body that does not parse as XML must not leave its temporary file behind."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.remove') as mock_remove:
+        with pytest.raises(WazuhError, match=".* 1113 .*"):
+            configuration.upload_group_configuration('default', "<agent_config>unclosed")
+    mock_remove.assert_called_once_with('mock_tmp_file')
 
 
 @patch('wazuh.core.configuration.common.wazuh_gid')
@@ -514,7 +677,7 @@ def test_upload_group_file(mock_safe_move, mock_open, mock_wazuh_uid, mock_wazuh
 
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
         with patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']):
-            with patch('wazuh.core.configuration.subprocess.check_output', return_value=True):
+            with patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(0, b'', False)):
                 with patch('wazuh.core.utils.chown', side_effect=None):
                     with patch('wazuh.core.utils.chmod', side_effect=None):
                         assert configuration.upload_group_file('default',
@@ -527,10 +690,118 @@ def test_upload_group_file(mock_safe_move, mock_open, mock_wazuh_uid, mock_wazuh
             configuration.upload_group_file('default', [], 'a.conf')
 
 
+MASK = '*****'
+SECRET_NAMES = ('api_token', 'secret_key', 'access_key')
+CURRENT_GROUP_CONF = """<agent_config os="Linux">
+  <github>
+    <api_auth>
+      <org_name>acme</org_name>
+      <api_token>gh-s3cr&amp;t"1</api_token>
+    </api_auth>
+  </github>
+  <wodle name="aws-s3">
+    <bucket type="cloudtrail">
+      <name>first</name>
+      <access_key>AK1</access_key>
+      <secret_key>SK1</secret_key>
+    </bucket>
+    <bucket type="cloudtrail">
+      <name>second</name>
+      <access_key>AK2</access_key>
+      <secret_key>SK2</secret_key>
+    </bucket>
+  </wodle>
+</agent_config>
+"""
+
+
+def _upload_masked(tmp_dir, new_conf: str, current_conf: str = CURRENT_GROUP_CONF, sensitive_names=SECRET_NAMES):
+    """Run upload_group_configuration on a real group directory and return the text it would install."""
+    group_dir = tmp_dir / 'grp'
+    group_dir.mkdir()
+    if current_conf is not None:
+        (group_dir / 'agent.conf').write_text(current_conf)
+    written = []
+    with patch('wazuh.core.common.SHARED_PATH', new=str(tmp_dir)), \
+            patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_dir)), \
+            patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(0, b'', False)), \
+            patch('wazuh.core.configuration.common.wazuh_uid'), \
+            patch('wazuh.core.configuration.common.wazuh_gid'), \
+            patch('wazuh.core.configuration.safe_move',
+                  side_effect=lambda src, *_args, **_kwargs: written.append(open(src).read())):
+        configuration.upload_group_configuration('grp', new_conf, sensitive_names=sensitive_names, mask_text=MASK)
+    return written[0]
+
+
+def test_upload_group_configuration_restores_masked_secrets(tmp_path):
+    """The text served masked and sent back unchanged keeps every secret; other edits are applied."""
+    masked = (CURRENT_GROUP_CONF.replace('gh-s3cr&amp;t"1', MASK).replace('AK1', MASK).replace('SK1', MASK)
+              .replace('AK2', MASK).replace('SK2', MASK).replace('acme', 'other-org')
+              .replace('<api_token>', '<API_TOKEN>').replace('</api_token>', '</API_TOKEN>'))
+    written = _upload_masked(tmp_path, masked)
+
+    assert MASK not in written
+    assert '<API_TOKEN>gh-s3cr&t"1</API_TOKEN>' in written
+    assert '<org_name>other-org</org_name>' in written
+    # Each repeated option gets the value at its own rank
+    assert written.index('AK1') < written.index('SK1') < written.index('AK2') < written.index('SK2')
+    assert written.index('<name>first</name>') < written.index('AK1') < written.index('<name>second</name>')
+
+
+def test_upload_group_configuration_keeps_new_secrets(tmp_path):
+    """A caller setting a real value stores it: only the mask is restored."""
+    written = _upload_masked(tmp_path, CURRENT_GROUP_CONF.replace('gh-s3cr&amp;t"1', 'new-token')
+                             .replace('AK1', MASK))
+    assert '<api_token>new-token</api_token>' in written
+    assert '<access_key>AK1</access_key>' in written
+
+
+def test_upload_group_configuration_mask_in_comment_is_left(tmp_path):
+    """A mask inside a comment is not an option: it is written as sent, and needs no counterpart."""
+    written = _upload_masked(tmp_path, f'<agent_config>\n  <!-- <api_token>{MASK}</api_token> -->\n'
+                                       '  <localfile><location>x</location></localfile>\n</agent_config>')
+    assert f'<!-- <api_token>{MASK}</api_token> -->' in written
+
+
+def test_upload_group_configuration_without_sensitive_names_stores_as_sent(tmp_path):
+    """With no credential names given, nothing is restored."""
+    written = _upload_masked(tmp_path, CURRENT_GROUP_CONF.replace('AK1', MASK), sensitive_names=())
+    assert f'<access_key>{MASK}</access_key>' in written
+
+
+@pytest.mark.parametrize('new_conf, current_conf, where', [
+    # Moved to a block with other attributes
+    (CURRENT_GROUP_CONF.replace('os="Linux"', 'os="Windows"').replace('gh-s3cr&amp;t"1', MASK), CURRENT_GROUP_CONF,
+     'agent_config[os="Windows"]/github/api_auth/api_token'),
+    # One more option at that place than the current file holds: which one is meant is not known
+    (CURRENT_GROUP_CONF.replace('</wodle>', f'<bucket type="cloudtrail"><name>third</name><access_key>{MASK}'
+                                            '</access_key></bucket></wodle>'), CURRENT_GROUP_CONF,
+     'agent_config[os="Linux"]/wodle[name="aws-s3"]/bucket[type="cloudtrail"]/access_key'),
+    # A new option, nothing to restore it from
+    (f'<agent_config><github><api_auth><api_token>{MASK}</api_token></api_auth></github></agent_config>',
+     CURRENT_GROUP_CONF, 'agent_config/github/api_auth/api_token'),
+    # The current option is not a value
+    (f'<agent_config><api_token>{MASK}</api_token></agent_config>',
+     '<agent_config><api_token><x>1</x></api_token></agent_config>', 'agent_config/api_token'),
+    # No current file
+    (f'<agent_config><api_token>{MASK}</api_token></agent_config>', None, 'agent_config/api_token'),
+    # A current file that cannot be read as XML
+    (f'<agent_config><api_token>{MASK}</api_token></agent_config>', '<agent_config><api_token>',
+     'agent_config/api_token'),
+])
+def test_upload_group_configuration_refuses_unmatched_mask(tmp_path, new_conf, current_conf, where):
+    """A mask with no unambiguous counterpart is refused with 1133, naming its place; nothing is written or left."""
+    with pytest.raises(WazuhError, match='.* 1133 .*') as exc:
+        _upload_masked(tmp_path, new_conf, current_conf)
+    assert exc.value.message.endswith(where)
+    assert not [name for name in os.listdir(tmp_path) if name.startswith('api_tmp_file_')]
+    if current_conf is not None:
+        assert (tmp_path / 'grp' / 'agent.conf').read_text() == current_conf
+
 @pytest.mark.parametrize('group_id', INVALID_GROUP_IDS)
 @patch('wazuh.core.configuration.safe_move')
 @patch('wazuh.core.configuration.tempfile.mkstemp')
-@patch('wazuh.core.configuration.subprocess.check_output')
+@patch('wazuh.core.configuration._run_verify_agent_conf')
 def test_upload_group_invalid_group_id(mock_check_output, mock_mkstemp, mock_safe_move, group_id):
     """Check that a group_id that is not a plain group name is rejected before anything is written or moved."""
     with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')):
@@ -545,103 +816,87 @@ def test_upload_group_invalid_group_id(mock_check_output, mock_mkstemp, mock_saf
     mock_safe_move.assert_not_called()
 
 
-@pytest.mark.parametrize("agent_id, component, socket, socket_dir, rec_msg", [
-    ('000', 'auth', 'auth', 'sockets', 'ok {"auth": {"use_password": "yes"}}'),
-    ('000', 'auth', 'auth', 'sockets', 'ok {"auth": {"use_password": "no"}}'),
-    ('000', 'auth', 'auth', 'sockets', 'ok {"auth": {}}'),
-    ('000', 'agent', 'analysis', 'sockets', {"error": 0, "data": {"enabled": "yes"}}),
-    ('000', 'agentless', 'agentless', 'sockets', 'ok {"agentless": {"enabled": "yes"}}'),
-    ('000', 'analysis', 'analysis', 'sockets', {"error": 0, "data": {"enabled": "yes"}}),
-    ('000', 'com', 'com', 'sockets', 'ok {"com": {"enabled": "yes"}}'),
-    ('000', 'csyslog', 'csyslog', 'sockets', 'ok {"csyslog": {"enabled": "yes"}}'),
-    ('000', 'integrator', 'integrator', 'sockets', 'ok {"integrator": {"enabled": "yes"}}'),
-    ('000', 'logcollector', 'logcollector', 'sockets', 'ok {"logcollector": {"enabled": "yes"}}'),
-    ('000', 'mail', 'mail', 'sockets', 'ok {"mail": {"enabled": "yes"}}'),
-    ('000', 'monitor', 'monitor', 'sockets', 'ok {"monitor": {"enabled": "yes"}}'),
-    ('000', 'request', 'remote', 'sockets', {"error": 0, "data": {"enabled": "yes"}}),
-    ('000', 'syscheck', 'syscheck', 'sockets', 'ok {"syscheck": {"enabled": "yes"}}'),
-    ('000', 'wazuh-db', 'wdb', 'db', {"error": 0, "data": {"enabled": "yes"}}),
-    ('000', 'wmodules', 'wmodules', 'sockets', 'ok {"wmodules": {"enabled": "yes"}}'),
-    ('001', 'auth', 'remote', 'sockets', 'ok {"auth": {"use_password": "yes"}}'),
-    ('001', 'auth', 'remote', 'sockets', 'ok {"auth": {"use_password": "no"}}'),
-    ('001', 'auth', 'remote', 'sockets', 'ok {"auth": {}}'),
-    ('001', 'agent', 'remote', 'sockets', 'ok {"agent": {"enabled": "yes"}}'),
-    ('001', 'agentless', 'remote', 'sockets', 'ok {"agentless": {"enabled": "yes"}}'),
-    ('001', 'analysis', 'remote', 'sockets', 'ok {"analysis": {"enabled": "yes"}}'),
-    ('001', 'com', 'remote', 'sockets', 'ok {"com": {"enabled": "yes"}}'),
-    ('001', 'csyslog', 'remote', 'sockets', 'ok {"csyslog": {"enabled": "yes"}}'),
-    ('001', 'integrator', 'remote', 'sockets', 'ok {"integrator": {"enabled": "yes"}}'),
-    ('001', 'logcollector', 'remote', 'sockets', 'ok {"logcollector": {"enabled": "yes"}}'),
-    ('001', 'mail', 'remote', 'sockets', 'ok {"mail": {"enabled": "yes"}}'),
-    ('001', 'monitor', 'remote', 'sockets', 'ok {"monitor": {"enabled": "yes"}}'),
-    ('001', 'request', 'remote', 'sockets', 'ok {"request": {"enabled": "yes"}}'),
-    ('001', 'syscheck', 'remote', 'sockets', 'ok {"syscheck": {"enabled": "yes"}}'),
-    ('001', 'wmodules', 'remote', 'sockets', 'ok {"wmodules": {"enabled": "yes"}}')
+def test_get_active_configuration_reads_authd_pass_from_the_configuration_directory(tmp_path):
+    """The enrollment password comes from common.AUTHD_PASS (the configuration directory), not from WAZUH_PATH/etc."""
+    authd_pass = tmp_path / 'authd.pass'
+    authd_pass.write_text('secret\n')
+
+    with patch('wazuh.core.common.AUTHD_PASS', new=str(authd_pass)), \
+            patch('wazuh.core.common.WAZUH_PATH', new='/nonexistent-home'), \
+            patch('os.path.exists', return_value=True), \
+            patch('wazuh.core.wazuh_socket.WazuhSocket.__init__', return_value=None), \
+            patch('wazuh.core.wazuh_socket.WazuhSocket.send'), \
+            patch('wazuh.core.wazuh_socket.WazuhSocket.close'), \
+            patch('wazuh.core.wazuh_socket.WazuhSocket.receive',
+                  return_value=b'ok {"auth": {"use_password": true}}'):
+        result = configuration.get_active_configuration(component='auth', configuration='auth')
+
+    assert result['authd.pass'] == 'secret'
+
+
+@pytest.mark.parametrize("component, socket, socket_dir, rec_msg", [
+    ('auth', 'auth.sock', 'sockets', 'ok {"auth": {"use_password": true}}'),
+    ('auth', 'auth.sock', 'sockets', 'ok {"auth": {"use_password": false}}'),
+    ('auth', 'auth.sock', 'sockets', 'ok {"auth": {"use_password": "yes"}}'),
+    ('auth', 'auth.sock', 'sockets', 'ok {"auth": {}}'),
+    ('request', 'remote.sock', 'sockets', {"error": 0, "data": {"enabled": "yes"}}),
+    ('wazuh-manager-db', 'wdb.sock', 'sockets', {"error": 0, "data": {"enabled": "yes"}}),
+    ('wmodules', 'wmodules.sock', 'sockets', 'ok {"wmodules": {"enabled": "yes"}}'),
 ])
 @patch('builtins.open', mock_open(read_data='test_password'))
 @patch('wazuh.core.wazuh_socket.create_wazuh_socket_message')
 @patch('os.path.exists')
-@patch('wazuh.core.common.WAZUH_PATH', new='/var/ossec')
-def test_get_active_configuration(mock_exists, mock_create_wazuh_socket_message, agent_id, component, socket,
+@patch('wazuh.core.common.WAZUH_PATH', new='/var/wazuh-manager')
+def test_get_active_configuration(mock_exists, mock_create_wazuh_socket_message, component, socket,
                                   socket_dir, rec_msg):
     """This test checks the proper working of get_active_configuration function."""
-    sockets_json_protocol = {'remote', 'analysis', 'wdb'}
+    sockets_json_protocol = {'remote.sock', 'wdb.sock'}
     config = MagicMock()
 
-    socket_class = "WazuhSocket" if socket not in sockets_json_protocol or agent_id != '000' else "WazuhSocketJSON"
+    socket_class = "WazuhSocket" if socket not in sockets_json_protocol else "WazuhSocketJSON"
     with patch(f'wazuh.core.wazuh_socket.{socket_class}.close') as mock_close:
         with patch(f'wazuh.core.wazuh_socket.{socket_class}.send') as mock_send:
             with patch(f'wazuh.core.wazuh_socket.{socket_class}.__init__', return_value=None) as mock__init__:
                 with patch(f'wazuh.core.wazuh_socket.{socket_class}.receive',
                            return_value=rec_msg.encode() if socket_class == "WazuhSocket" else rec_msg) as mock_receive:
-                    result = configuration.get_active_configuration(agent_id, component, config)
 
-                    mock__init__.assert_called_with(
-                        f"/var/ossec/queue/{socket_dir}/{socket}" if agent_id == '000' else REMOTED_SOCKET)
+                    result = configuration.get_active_configuration(component=component, configuration=config)
+                    mock__init__.assert_called_with(f"/var/wazuh-manager/queue/{socket_dir}/{socket}")
 
                     if socket_class == "WazuhSocket":
-                        mock_send.assert_called_with(f"getconfig {config}".encode() if agent_id == '000' else \
-                                                         f"{agent_id} {component} getconfig {config}".encode())
+                        mock_send.assert_called_with(f"getconfig {config}".encode())
                     else:  # socket_class == "WazuhSocketJSON"
-                        mock_create_wazuh_socket_message.assert_called_with(origin={'module': ANY},
-                                                                            command="getconfig",
-                                                                            parameters={'section': config})
+                        mock_create_wazuh_socket_message.assert_called_with(
+                            origin={'module': ANY}, command="getconfig", parameters={'section': config}
+                        )
                         mock_send.assert_called_with(mock_create_wazuh_socket_message.return_value)
 
                     mock_receive.assert_called_once()
                     mock_close.assert_called_once()
 
-                    if result.get('auth', {}).get('use_password') == "yes":
+                    if result.get('auth', {}).get('use_password') is True:
                         assert result.get('authd.pass') == 'test_password'
                     else:
                         assert 'authd.pass' not in result
 
 
-@pytest.mark.parametrize('agent_id, component, config, socket_exist, socket_class, expected_error, expected_id', [
-    # Checks for 000 or any other agent
-    ('000', 'test_component', None, ANY, 'WazuhSocket', WazuhError, 1307),  # No configuration
-    ('000', None, 'test_config', ANY, 'WazuhSocket', WazuhError, 1307),  # No component
-    ('000', 'test_component', 'test_config', ANY, 'WazuhSocket', WazuhError, 1101),  # Component not in components
-    ('001', 'syscheck', 'syscheck', ANY, 'WazuhSocket', WazuhError, 1116),  # Cannot send request
-    ('001', 'syscheck', 'syscheck', ANY, 'WazuhSocket', WazuhError, 1117),  # No such file or directory
+@pytest.mark.parametrize('component, config, socket_exist, socket_class, expected_error, expected_id', [
+    ('test_component', None, ANY, 'WazuhSocket', WazuhError, 1307),  # No configuration
+    (None, 'test_config', ANY, 'WazuhSocket', WazuhError, 1307),  # No component
+    ('test_component', 'test_config', ANY, 'WazuhSocket', WazuhError, 1101),  # Component not in components
 
-    # Checks for 000 - Simple messages
-    ('000', 'syscheck', 'syscheck', False, 'WazuhSocket', WazuhError, 1121),  # Socket does not exist
-    ('000', 'syscheck', 'syscheck', True, 'WazuhSocket', WazuhInternalError, 1121),  # Error connecting with socket
-    ('000', 'syscheck', 'syscheck', True, 'WazuhSocket', WazuhInternalError, 1118),  # Data could not be received
+    # Simple messages
+    ('auth', 'auth', False, 'WazuhSocket', WazuhError, 1121),  # Socket does not exist
+    ('auth', 'auth', True, 'WazuhSocket', WazuhInternalError, 1121),  # Error connecting with socket
+    ('auth', 'auth', True, 'WazuhSocket', WazuhInternalError, 1118),  # Data could not be received
 
-    # Checks for 000 - JSON messages
-    ('000', 'request', 'global', False, 'WazuhSocketJSON', WazuhError, 1121),  # Socket does not exist
-    ('000', 'request', 'global', True, 'WazuhSocketJSON', WazuhInternalError, 1121),  # Error connecting with socket
-    ('000', 'request', 'global', True, 'WazuhSocketJSON', WazuhInternalError, 1118),  # Data could not be received
-
-    # Checks for 001
-    ('001', 'syscheck', 'syscheck', ANY, 'WazuhSocket', WazuhInternalError, 1121),  # Error connecting with socket
-    ('001', 'syscheck', 'syscheck', ANY, 'WazuhSocket', WazuhInternalError, 1118)  # Data could not be received
-
+    # JSON messages
+    ('request', 'global', False, 'WazuhSocketJSON', WazuhError, 1121),  # Socket does not exist
+    ('request', 'global', True, 'WazuhSocketJSON', WazuhInternalError, 1121),  # Error connecting with socket
+    ('request', 'global', True, 'WazuhSocketJSON', WazuhInternalError, 1118),  # Data could not be received
 ])
 @patch('os.path.exists')
-def test_get_active_configuration_ko(mock_exists, agent_id, component, config, socket_exist, socket_class,
+def test_get_active_configuration_ko(mock_exists, component, config, socket_exist, socket_class,
                                      expected_error, expected_id):
     """Test all raised exceptions"""
     mock_exists.return_value = socket_exist
@@ -653,90 +908,4 @@ def test_get_active_configuration_ko(mock_exists, agent_id, component, config, s
                        return_value=b'test 1' if expected_id == 1116 else b'test No such file or directory'):
                 with patch(f'wazuh.core.wazuh_socket.{socket_class}.close'):
                     with pytest.raises(expected_error, match=f'.* {expected_id} .*'):
-                        configuration.get_active_configuration(agent_id, component, config)
-
-
-def test_write_ossec_conf():
-    content = "New config"
-    with patch('wazuh.core.configuration.open', mock_open()) as mocked_file:
-        configuration.write_ossec_conf(new_conf=content)
-        mocked_file.assert_called_once_with(OSSEC_CONF, 'w')
-        mocked_file().writelines.assert_called_once_with(content)
-
-
-def test_write_ossec_conf_exceptions():
-    with patch('wazuh.core.configuration.open', return_value=Exception):
-        with pytest.raises(WazuhError, match=".* 1126 .*"):
-            configuration.write_ossec_conf(new_conf="placeholder")
-
-
-@pytest.mark.parametrize(
-    'update_check_config,expected',
-    (
-        [{configuration.GLOBAL_KEY: {configuration.UPDATE_CHECK_OSSEC_FIELD: 'yes'}}, True],
-        [{configuration.GLOBAL_KEY: {configuration.UPDATE_CHECK_OSSEC_FIELD: 'no'}}, False],
-        [{configuration.GLOBAL_KEY: {}}, True],
-        [{}, True],
-        [{'ossec_config': {}}, True]
-    )
-)
-@patch('wazuh.core.configuration.get_ossec_conf')
-def test_update_check_is_enabled(get_ossec_conf_mock, update_check_config, expected):
-    """
-    Test that update_check_is_enabled function returns the expected value,
-    based on the value of UPDATE_CHECK_OSSEC_FIELD.
-    """
-    get_ossec_conf_mock.return_value = update_check_config
-
-    assert configuration.update_check_is_enabled() == expected
-
-
-@pytest.mark.parametrize("error_id, value", [
-    (1101, None),
-    (1102, None),
-    (1103, None),
-    (1106, True)
-])
-def test_update_check_is_enabled_exceptions(error_id, value):
-    """Test update_check_is_enabled exception handling."""
-    with patch('wazuh.core.configuration.get_ossec_conf', side_effect=WazuhError(error_id), return_value=value):
-        if value is not None:
-            assert configuration.update_check_is_enabled() == value
-        else:
-            with pytest.raises(WazuhError, match=f'.* {error_id} .*'):
-                configuration.update_check_is_enabled()
-
-
-@pytest.mark.parametrize(
-    'config, expected',
-    (
-        [{configuration.GLOBAL_KEY: {configuration.CTI_URL_FIELD: configuration.DEFAULT_CTI_URL}},
-         configuration.DEFAULT_CTI_URL],
-        [{configuration.GLOBAL_KEY: {configuration.CTI_URL_FIELD: 'https://test-cti.com'}}, 'https://test-cti.com'],
-        [{configuration.GLOBAL_KEY: {}}, configuration.DEFAULT_CTI_URL],
-        [{}, configuration.DEFAULT_CTI_URL],
-        [{'ossec_config': {}}, configuration.DEFAULT_CTI_URL]
-    )
-)
-@patch('wazuh.core.configuration.get_ossec_conf')
-def test_get_cti_url(get_ossec_conf_mock, config, expected):
-    """Check that get_cti_url function returns the expected value, based on the CTI_URL_FIELD."""
-    get_ossec_conf_mock.return_value = config
-
-    assert configuration.get_cti_url() == expected
-
-
-@pytest.mark.parametrize("error_id, value", [
-    (1101, None),
-    (1102, None),
-    (1103, None),
-    (1106, configuration.DEFAULT_CTI_URL)
-])
-def test_get_cti_url_exceptions(error_id, value):
-    """Test get_cti_url exception handling."""
-    with patch('wazuh.core.configuration.get_ossec_conf', side_effect=WazuhError(error_id), return_value=value):
-        if value is not None:
-            assert configuration.get_cti_url() == value
-        else:
-            with pytest.raises(WazuhError, match=f'.* {error_id} .*'):
-                configuration.get_cti_url()
+                        configuration.get_active_configuration(component=component, configuration=config)

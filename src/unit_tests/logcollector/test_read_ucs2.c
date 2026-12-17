@@ -16,9 +16,9 @@
 #include <stdbool.h>
 #include <string.h>
 
-#include "../../logcollector/logcollector.h"
-#include "../../headers/shared.h"
-#include "../../os_crypto/sha1/sha1_op.h"
+#include "shared.h"
+#include "logcollector.h"
+#include "sha1_op.h"
 #include "../wrappers/common.h"
 
 /* The Windows readers read real files here: the property under test is that the

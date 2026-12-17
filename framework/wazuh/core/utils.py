@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -8,29 +8,23 @@ import json
 import operator
 import os
 import re
-import stat
 import sys
-import tempfile
 import typing
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timezone, tzinfo
 from dateutil.tz import gettz
 from functools import wraps
 from itertools import groupby, chain
 from os import chmod, chown, listdir, mkdir, curdir, rename, utime, remove, path
 import psutil
-from pyexpat import ExpatError
-from requests import get, exceptions
 from shutil import Error, move, copy2
 from signal import signal, alarm, SIGALRM, SIGKILL
 from xml.etree.ElementTree import Element  # nosec B405
 
 from cachetools import cached, TTLCache
 from defusedxml.ElementTree import fromstring
-from defusedxml.minidom import parseString
 
 import wazuh.core.results as results
-from api import configuration
 from wazuh.core import common
 from wazuh.core.exception import WazuhError, WazuhInternalError
 from wazuh.core.wdb import WazuhDBConnection
@@ -97,53 +91,6 @@ def clean_pid_files(daemon: str) -> None:
                     # The owner's exit handler or the control script may have removed it meanwhile;
                     # a leftover pidfile is never a reason to abort the startup.
                     print(f'{daemon}: Could not remove {full_path} ({remove_error}).')
-
-
-def find_nth(string: str, substring: str, n: int) -> int:
-    """Return the index corresponding to the n'th occurrence of a substring within a string.
-
-    Parameters
-    ----------
-    string : str
-        String where the substring is searched.
-    substring : str
-        String to be found in "string".
-    n : int
-        Occurrence to be found.
-
-    Returns
-    -------
-    int
-        Index of the n'th occurrence of a substring within a string.
-    """
-
-    start = string.find(substring)
-    while start >= 0 and n > 1:
-        start = string.find(substring, start + len(substring))
-        n -= 1
-    return start
-
-
-def previous_month(n: int = 1) -> datetime.date:
-    """Return the first date of the previous n month.
-
-    Parameters
-    ----------
-    n : int
-        Number of months.
-
-    Returns
-    -------
-    datetime.date
-        First date of the previous n month.
-    """
-
-    date = get_utc_now().replace(day=1)  # First day of current month
-
-    for i in range(0, int(n)):
-        date = (date - timedelta(days=1)).replace(day=1)  # (first_day - 1) = previous month
-
-    return date.replace(hour=00, minute=00, second=00, microsecond=00)
 
 
 def _distinct_key(value) -> typing.Hashable:
@@ -213,7 +160,8 @@ def process_array(array: list, search_text: str = None, complementary_search: bo
                   search_in_fields: list = None, select: list = None, sort_by: list = None,
                   sort_ascending: bool = True, allowed_sort_fields: list = None, offset: int = 0, limit: int = None,
                   q: str = '', required_fields: list = None, allowed_select_fields: list = None,
-                  filters: dict = None, distinct: bool = False) -> dict:
+                  filters: dict = None, distinct: bool = False, boolean_fields: typing.Collection = (),
+                  nullable_fields: typing.Collection = ()) -> dict:
     """Process a Wazuh framework data array.
 
     Parameters
@@ -248,6 +196,10 @@ def process_array(array: list, search_text: str = None, complementary_search: bo
         Defines required field filters. Format: {"field1":"value1", "field2":["value2","value3"]}
     distinct : bool
         Look for distinct values.
+    boolean_fields : collection
+        Fields whose values are booleans stored as integers. `q` compares them as booleans.
+    nullable_fields : collection
+        Fields for which `q` reads the literal `null` as "no value" instead of as text.
 
     Returns
     -------
@@ -278,7 +230,7 @@ def process_array(array: list, search_text: str = None, complementary_search: bo
                              search_in_fields=search_in_fields)
 
     if q:
-        array = filter_array_by_query(q, array)
+        array = filter_array_by_query(q, array, boolean_fields=boolean_fields, nullable_fields=nullable_fields)
 
     if select:
         # Do not force the inclusion of any fields when we are looking for distinct values
@@ -457,7 +409,8 @@ def get_values(o: object, fields: list = None) -> list:
             if not fields or key in fields:
                 strings.extend(get_values(obj[key]))
     else:
-        strings.append(obj.lower() if isinstance(obj, str) or isinstance(obj, unicode) else str(obj))
+        strings.append(obj.lower() if isinstance(obj, str) or isinstance(obj, unicode)
+                       else ('' if obj is None else str(obj).lower()))
 
     return strings
 
@@ -560,8 +513,14 @@ def select_array(array: list, select: list = None, required_fields: set = None,
         required_fields = set()
 
     select_nested, select_no_nested = detect_nested_select(set(select))
-    if allowed_select_fields and not select_no_nested.issubset(allowed_select_fields):
-        raise WazuhError(1724, "{}".format(', '.join(select_no_nested)))
+    if allowed_select_fields:
+        # A nested field must hang from an allowed field: every select field is looked up in every item, so an
+        # unchecked dotted name would cost one lookup per item without ever being able to return anything.
+        invalid_fields = {field for field in select_no_nested if field not in allowed_select_fields} | \
+                         {field for field in select_nested if field not in allowed_select_fields and
+                          field.split('.', 1)[0] not in allowed_select_fields}
+        if invalid_fields:
+            raise WazuhError(1724, "{}".format(', '.join(sorted(invalid_fields))))
     select = select_nested.union(select_no_nested)
 
     result_list = list()
@@ -579,58 +538,6 @@ def select_array(array: list, select: list = None, required_fields: set = None,
         result_list.append(selected_fields)
 
     return result_list
-
-
-_filemode_table = (
-    ((stat.S_IFLNK, "l"),
-     (stat.S_IFREG, "-"),
-     (stat.S_IFBLK, "b"),
-     (stat.S_IFDIR, "d"),
-     (stat.S_IFCHR, "c"),
-     (stat.S_IFIFO, "p")),
-
-    ((stat.S_IRUSR, "r"),),
-    ((stat.S_IWUSR, "w"),),
-    ((stat.S_IXUSR | stat.S_ISUID, "s"),
-     (stat.S_ISUID, "S"),
-     (stat.S_IXUSR, "x")),
-
-    ((stat.S_IRGRP, "r"),),
-    ((stat.S_IWGRP, "w"),),
-    ((stat.S_IXGRP | stat.S_ISGID, "s"),
-     (stat.S_ISGID, "S"),
-     (stat.S_IXGRP, "x")),
-
-    ((stat.S_IROTH, "r"),),
-    ((stat.S_IWOTH, "w"),),
-    ((stat.S_IXOTH | stat.S_ISVTX, "t"),
-     (stat.S_ISVTX, "T"),
-     (stat.S_IXOTH, "x"))
-)
-
-
-def filemode(mode: int) -> str:
-    """Convert a file's mode to a string of the form '-rwxrwxrwx'.
-
-    Parameters
-    ----------
-    mode : int
-        Mode.
-
-    Returns
-    -------
-    str
-        String.
-    """
-    perm = []
-    for table in _filemode_table:
-        for bit, char in table:
-            if mode & bit == bit:
-                perm.append(char)
-                break
-        else:
-            perm.append("-")
-    return "".join(perm)
 
 
 def tail(filename: str, n: int = 20) -> list:
@@ -719,39 +626,6 @@ def chown_r(file_path: str, uid: int, gid: int):
                 chown(item_path, uid, gid)
             elif path.isdir(item_path):
                 chown_r(item_path, uid, gid)
-
-
-def delete_wazuh_file(full_path: str) -> bool:
-    """Delete a Wazuh file.
-
-    Parameters
-    ----------
-    full_path : str
-        Full path of the file to delete.
-
-    Raises
-    ------
-    WazuhError(1906)
-        File does not exist.
-    WazuhError(1907)
-        File could not be deleted.
-
-    Returns
-    -------
-    bool
-        True if success.
-    """
-    if not full_path.startswith(common.WAZUH_PATH) or '..' in full_path:
-        raise WazuhError(1907)
-
-    if path.exists(full_path):
-        try:
-            remove(full_path)
-            return True
-        except IOError:
-            raise WazuhError(1907)
-    else:
-        raise WazuhError(1906)
 
 
 def safe_move(source: str, target: str, ownership: tuple = None, time: tuple = None, permissions: int = None):
@@ -867,12 +741,6 @@ def get_hash(filename, hash_algorithm='md5', return_hex=True):
     return hashing.hexdigest() if return_hex else hashing.digest()
 
 
-def get_hash_str(my_str, hash_algorithm='md5'):
-    hashing = _get_hashing_algorithm(hash_algorithm)
-    hashing.update(my_str.encode())
-    return hashing.hexdigest()
-
-
 def get_fields_to_nest(fields, force_fields=[], split_character="_"):
     nest = {k: set(filter(lambda x: x != k, chain.from_iterable(g)))
             for k, g in groupby(map(lambda x: x.split(split_character), sorted(fields)),
@@ -949,323 +817,7 @@ def plain_dict_to_nested_dict(data, nested=None, non_nested=None, force_fields=[
     return nested_dict
 
 
-def check_remote_commands(new_conf: Element, original_conf: Element):
-    """Check remote commands are allowed.
-
-    Parameters
-    ----------
-    new_conf : Element
-        New configuration file.
-    original_conf : Element
-        Original configuration file.
-
-    Raises
-    ------
-    WazuhError(1124)
-        Raised if remote command settings are modified in the configuration to upload.
-    """
-
-    def _filter_remote_commands(commands: list, exceptions: list) -> list:
-        """Keep only remote commands that are not part of the exception list.
-
-        Parameters
-        ----------
-        commands : list
-            List of commands to filter.
-        exceptions : list
-            List of exceptions to exclude from filtering.
-
-        Returns
-        -------
-        list
-            List of remote commands.
-        """
-        remote_commands = []
-
-        for command in commands:
-            if command['localfile']['log_format']['value'] in ['command', 'full_command'] \
-                and command['localfile']['command']['value'] not in exceptions:
-                remote_commands.append(command)
-
-        return remote_commands
-
-    def _filter_wodle_commands(commands: list, exceptions: list) -> list:
-        """Keep only wodle commands that are not part of the exception list.
-
-        Parameters
-        ----------
-        commands : list
-            List of commands to filter.
-        exceptions : list
-            List of exceptions to exclude from filtering.
-
-        Returns
-        -------
-        list
-            List of wodle commands.
-        """
-        wodle_commands = []
-
-        for command in commands:
-            if 'command' in command['wodle'] and command['wodle']['command']['value'] not in exceptions:
-                wodle_commands.append(command)
-
-        return wodle_commands
-
-    ALLOW_KEY = 'allow'
-    EXCEPTIONS_KEY = 'exceptions'
-    LOCALFILE_HIERARCHY = ['ossec_config', 'localfile']
-    WODLE_HIERARCHY = ['ossec_config', 'wodle']
-    PREFILTER_HIERARCHY = ['ossec_config', 'syscheck', 'prefilter_cmd']
-    LOCALFILE_SETTINGS = configuration.api_conf['upload_configuration']['remote_commands']['localfile']
-    WODLE_SETTINGS = configuration.api_conf['upload_configuration']['remote_commands']['wodle_command']
-
-    if not LOCALFILE_SETTINGS[ALLOW_KEY]:
-        new_localfile = xml_to_dict(new_conf, LOCALFILE_HIERARCHY)
-        original_localfile = xml_to_dict(original_conf, LOCALFILE_HIERARCHY)
-
-        if normalize(_filter_remote_commands(new_localfile, LOCALFILE_SETTINGS[EXCEPTIONS_KEY])) \
-            != normalize(_filter_remote_commands(original_localfile, LOCALFILE_SETTINGS[EXCEPTIONS_KEY])):
-            raise WazuhError(1124, extra_message="localfile")
-
-    if not WODLE_SETTINGS[ALLOW_KEY]:
-        new_wodle = xml_to_dict(new_conf, WODLE_HIERARCHY)
-        original_wodle = xml_to_dict(original_conf, WODLE_HIERARCHY)
-
-        if normalize(_filter_wodle_commands(new_wodle, WODLE_SETTINGS[EXCEPTIONS_KEY])) \
-            != normalize(_filter_wodle_commands(original_wodle, WODLE_SETTINGS[EXCEPTIONS_KEY])):
-            raise WazuhError(1124, extra_message="wodle")
-
-    # prefilter_cmd has no setting of its own: any disabled remote command setting protects it, exceptions do not apply
-    if not (LOCALFILE_SETTINGS[ALLOW_KEY] and WODLE_SETTINGS[ALLOW_KEY]):
-        if normalize(xml_to_dict(new_conf, PREFILTER_HIERARCHY)) \
-            != normalize(xml_to_dict(original_conf, PREFILTER_HIERARCHY)):
-            raise WazuhError(1124, extra_message="syscheck prefilter_cmd")
-
-
-def xml_to_dict(root, section_path: list):
-    """Extract configuration sections from an XML tree using dotted paths.
-
-    Parameters
-    ----------
-    root : Element
-        Root element containing one or more ossec_config nodes.
-    section_path : list
-        List of strings representing the path to the desired section.
-
-    Returns
-    -------
-    list
-        Dictionaries with the configuration.
-    """
-    def element_to_dict(element):
-        """Convert an XML element into a nested dictionary."""
-        result = {}
-
-        if len(element):
-            for child in element:
-                result[child.tag.lower()] = element_to_dict(child)
-        else:
-            result = {
-                'attrib': element.attrib,
-                'value': element.text.strip() if element.text else None
-            }
-
-        return result
-
-    matched_configurations = []
-    current_nodes = [root]
-
-    for part in section_path:
-        next_nodes = []
-        for node in current_nodes:
-            next_nodes.extend(node.findall(part))
-        current_nodes = next_nodes
-
-    for section in current_nodes:
-        section_dict = {
-            section.tag: element_to_dict(section)
-        }
-        matched_configurations.append(section_dict)
-
-    return matched_configurations
-
-
-def normalize(data, preserve_root_order=True):
-    """Normalize data structures for comparison.
-
-    Parameters
-    ----------
-    data : Any
-        Data to normalize.
-    preserve_root_order : bool, optional
-        Preserve the order of root-level lists.
-    """
-    def _normalize(value, is_root):
-        if isinstance(value, list):
-            items = [_normalize(i, False) for i in value]
-
-            if preserve_root_order and is_root:
-                return items
-
-            return sorted(items, key=str)
-
-        if isinstance(value, dict):
-            return {
-                k: _normalize(v, False)
-                for k, v in sorted(value.items())
-            }
-
-        return value
-
-    return _normalize(data, True)
-
-
-def check_wazuh_limits_unchanged(new_conf, original_conf):
-    """Check if Wazuh limits remain unchanged.
-
-    Parameters
-    ----------
-    new_conf : Element
-        New configuration file.
-    original_conf : Element
-        Original configuration file.
-
-    Raises
-    -------
-    WazuhError(1127)
-        Raised if one of the protected limits is modified in the configuration to upload.
-    """
-    CONFIG_LIMITS_HIERARCHY = ['ossec_config', 'global', 'limits']
-    limits_configuration = configuration.api_conf['upload_configuration']['limits']
-    for disabled_limit in [conf for conf, allowed in limits_configuration.items() if not allowed['allow']]:
-        new_limits = xml_to_dict(new_conf, CONFIG_LIMITS_HIERARCHY + [disabled_limit])
-        original_limits = xml_to_dict(original_conf, CONFIG_LIMITS_HIERARCHY + [disabled_limit])
-
-        if normalize(new_limits) != normalize(original_limits):
-            raise WazuhError(1127, extra_message=f"global > limits > {disabled_limit}")
-
-
-def check_agents_allow_higher_versions(new_conf: Element, original_conf: Element):
-    """Check if higher version agents are allowed.
-
-    Parameters
-    ----------
-    new_conf : Element
-        New configuration file.
-    original_conf : Element
-        Original configuration file.
-
-    Raises
-    ------
-    WazuhError(1129)
-        Raised if the agents allow_higher_versions setting is modified in the configuration to upload.
-    """
-
-    AUTH_HIERARCHY = ['ossec_config', 'auth', 'allow_higher_versions']
-    REMOTE_HIERARCHY = ['ossec_config', 'remote', 'agents', 'allow_higher_versions']
-    upload_configuration = configuration.api_conf['upload_configuration']
-
-    if not upload_configuration['agents']['allow_higher_versions']['allow']:
-        new_auth = xml_to_dict(new_conf, AUTH_HIERARCHY)
-        original_auth = xml_to_dict(original_conf, AUTH_HIERARCHY)
-        if normalize(new_auth) != normalize(original_auth):
-            raise WazuhError(1129, extra_message='auth > allow_higher_versions')
-
-        new_remote = xml_to_dict(new_conf, REMOTE_HIERARCHY)
-        original_remote = xml_to_dict(original_conf, REMOTE_HIERARCHY)
-        if normalize(new_remote) != normalize(original_remote):
-            raise WazuhError(1129, extra_message='remote > allow_higher_versions')
-
-
-def check_indexer(new_conf, original_conf):
-    """Check if modifying the indexer configuration is allowed.
-
-    Parameters
-    ----------
-    new_conf : Element
-        New configuration file.
-    original_conf : Element
-        Original configuration file.
-
-    Raises
-    -------
-    WazuhError(1127)
-        Raised if the indexer section is modified in the configuration to upload.
-    """
-
-    CONFIG_INDEXER_HIERARCHY = ['ossec_config', 'indexer']
-    upload_configuration = configuration.api_conf['upload_configuration']
-
-    if not upload_configuration['indexer']['allow']:
-        new_indexer = xml_to_dict(new_conf, CONFIG_INDEXER_HIERARCHY)
-        original_indexer = xml_to_dict(original_conf, CONFIG_INDEXER_HIERARCHY)
-        if normalize(new_indexer) != normalize(original_indexer):
-            raise WazuhError(1127, extra_message='indexer')
-
-
-def check_virustotal_integration(new_conf: Element):
-    """Check if VirusTotal integration configuration is allowed.
-
-    Parameters
-    ----------
-    new_conf : Element
-        New configuration file.
-
-    Raises
-    ------
-    WazuhError(1131)
-        Raised if there is an unexpected VirusTotal response or connection error.
-    WazuhError(1130)
-        Raised if the VirusTotal API key does not meet the minimum quota requirements.
-    """
-
-    def obtain_vt_api_keys(integrations: list[dict]) -> list[str]:
-        """Obtain Virus Total API keys from the configuration.
-
-        Parameters
-        ----------
-        integrations : list[dict]
-            List of integration configurations from XML.
-
-        Returns
-        -------
-        keys: list[str]
-            Virus Total API keys.
-        """
-        keys = []
-        for integration in integrations:
-            if integration['integration']['name']['value'] == 'virustotal':
-                keys.append(
-                    integration['integration']['api_key']['value']
-                )
-
-        return keys
-
-    CONFIG_VT_HIERARCHY = ['ossec_config', 'integration']
-
-    blocked_configurations = configuration.api_conf['upload_configuration']['integrations']['virustotal']
-
-    if not blocked_configurations['public_key']['allow']:
-        new_vt = xml_to_dict(new_conf, CONFIG_VT_HIERARCHY)
-
-        minimum_quota = blocked_configurations['public_key']['minimum_quota']
-        api_keys = obtain_vt_api_keys(new_vt)
-
-        for api_key in api_keys:
-            headers = {'x-apikey': f'{api_key}'}
-            url = f"https://www.virustotal.com/api/v3/users/{api_key}/overall_quotas"
-            try:
-                virustotal_response = get(url=url, headers=headers, timeout=10).json()
-                response_minimum_quota = virustotal_response["data"]["api_requests_hourly"]["user"]["allowed"]
-            except (exceptions.RequestException, KeyError) as e:
-                extra_msg = "Unexpected VirusTotal response" if type(e) == KeyError else str(e)
-                raise WazuhError(1131, extra_message=f'{extra_msg}')
-            if response_minimum_quota == minimum_quota:
-                raise WazuhError(1130, extra_message='integrations > virustotal')
-
-
-def load_wazuh_xml(xml_path, data=None, raw_entities=False):
+def load_wazuh_xml(xml_path, data=None):
     if not data:
         with open(xml_path) as f:
             try:
@@ -1273,18 +825,14 @@ def load_wazuh_xml(xml_path, data=None, raw_entities=False):
             except Exception as e:
                 raise WazuhError(1113, extra_message=str(e))
 
-    # -- characters are not allowed in XML comments
-    xml_comment = re.compile(r"(<!--(.*?)-->)", flags=re.MULTILINE | re.DOTALL)
-    for comment in xml_comment.finditer(data):
-        good_comment = comment.group(2).replace('--', '..')
-        data = data.replace(comment.group(2), good_comment)
+    # -- characters are not allowed in XML comments. Rewrite each comment in place in a single pass:
+    # replacing every comment body over the whole document is quadratic in the number of comments,
+    # and also rewrites any text outside a comment that happens to match a comment body.
+    data = re.sub(r"<!--(.*?)-->", lambda comment: f"<!--{comment.group(1).replace('--', '..')}-->", data,
+                  flags=re.DOTALL)
 
     # Replace &lt; and &gt; currently present in the config
     data = data.replace('&lt;', '_custom_amp_lt_').replace('&gt;', '_custom_amp_gt_')
-
-    if raw_entities:
-        # os_xml does not decode entities, so '&amp;' has to stay text for a value to compare as the daemons read it
-        data = re.sub(r'&(amp|quot|apos);', r'&amp;\1;', data)
 
     custom_entities = {
         'backslash': '\\'
@@ -1294,8 +842,17 @@ def load_wazuh_xml(xml_path, data=None, raw_entities=False):
     for character, replacement in custom_entities.items():
         data = re.sub(replacement.replace('\\', '\\\\'), f'&{character};', data)
 
-    # < characters should be escaped as &lt; unless < is starting a <tag> or a comment
-    data = re.sub(r"<(?!/?\w+.+>|!--)", "&lt;", data)
+    # < characters should be escaped as &lt; unless < is starting a <tag> or a comment. A <tag> is a name
+    # followed by at least one character and a > later on the same line. Each line's last > is located
+    # once: a lookahead scanning to the end of the line for every < is quadratic in the line length.
+    lt_candidate = re.compile(r"<(?!!--)(/?\w)?")
+
+    def escape_lt(line):
+        last_gt = line.rfind('>')
+        return lt_candidate.sub(
+            lambda lt: lt.group(0) if lt.group(1) and last_gt > lt.end() else f"&lt;{lt.group(1) or ''}", line)
+
+    data = '\n'.join(escape_lt(line) for line in data.split('\n'))
 
     # replace \< by &lt, only outside xml tags;
     data = re.sub(r'^&backslash;<(.*[^>])$', r'&backslash;&lt;\g<1>', data)
@@ -1313,22 +870,27 @@ def load_wazuh_xml(xml_path, data=None, raw_entities=False):
                '\n'.join([f'<!ENTITY {name} "{value}">' for name, value in custom_entities.items()]) + \
                '\n]>\n'
 
-    root = fromstring(f"{entities}<root_tag>{data}</root_tag>", forbid_entities=False)
-    for element in root.iter():
-        # Once the namespace is dropped a prefixed tag would shadow a plain one with the same name
-        children = [child.tag for child in element]
-        if {tag.rpartition('}')[2] for tag in children if '}' in tag} & {tag for tag in children if '}' not in tag}:
-            raise ValueError(f"Namespaced and plain elements share a name inside '{element.tag}'")
-        element.tag = element.tag.rpartition('}')[2]
-
-    return root
+    return fromstring(f"{entities}<root_tag>{data}</root_tag>", forbid_entities=False)
 
 
 class WazuhVersion:
 
-    def __init__(self, version):
+    def __init__(self, version, treat_as_empty: list = None, no_version_string: str = 'N/A'):
 
         pattern = r"(?:Wazuh )?v?(\d+)\.(\d+)\.(\d+)\-?(alpha|beta|rc)?(\d*)"
+
+        self.__empty_string = no_version_string
+
+        treat_as_empty = treat_as_empty or []
+
+        if version in treat_as_empty:
+            self.__mayor = 0
+            self.__minor = 0
+            self.__patch = 0
+            self.__dev = None
+            self.__dev_ver = None
+            return
+
         m = re.match(pattern, version)
 
         if m:
@@ -1340,18 +902,10 @@ class WazuhVersion:
         else:
             raise ValueError("Invalid version format.")
 
-    def to_array(self):
-        array = [str(self.__mayor)]
-        array.extend(str(self.__minor))
-        array.extend(str(self.__patch))
-        if self.__dev:
-            array.append(self.__dev)
-        if self.__dev_ver:
-            array.append(self.__dev_ver)
-        return array
-
     def __to_string(self):
-        ver_string = "{0}.{1}.{2}".format(self.__mayor, self.__minor, self.__patch)
+        if self.__mayor == 0 and self.__minor == 0 and self.__patch == 0:
+            return self.__empty_string
+        ver_string = "v{0}.{1}.{2}".format(self.__mayor, self.__minor, self.__patch)
         if self.__dev:
             ver_string = "{0}-{1}{2}".format(ver_string, self.__dev, self.__dev_ver)
         return ver_string
@@ -1414,13 +968,12 @@ def get_timeframe_in_seconds(timeframe: str) -> int:
         Time in seconds.
     """
     if not timeframe.isdigit():
-        if 'h' not in timeframe and 'd' not in timeframe and 'm' not in timeframe and 's' not in timeframe:
+        if not re.fullmatch(r'(\d+[dhms])+', timeframe):
             raise WazuhError(1411, timeframe)
 
-        regex, seconds = re.compile(r'(\d+)(\w)'), 0
+        seconds = 0
         time_equivalence_seconds = {'d': 86400, 'h': 3600, 'm': 60, 's': 1}
-        for time, unit in regex.findall(timeframe):
-            # it's not necessarry to check whether the unit is in the dictionary, because it's been validated before.
+        for time, unit in re.findall(r'(\d+)([dhms])', timeframe):
             seconds += int(time) * time_equivalence_seconds[unit]
     else:
         seconds = int(timeframe)
@@ -1428,7 +981,8 @@ def get_timeframe_in_seconds(timeframe: str) -> int:
     return seconds
 
 
-def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
+def filter_array_by_query(q: str, input_array: typing.List, boolean_fields: typing.Collection = (),
+                          nullable_fields: typing.Collection = ()) -> typing.List:
     """Filter a list of dictionaries by 'q' parameter, like as a SQL query.
 
     Parameters
@@ -1437,6 +991,15 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
         List to be filtered.
     q : str
         query for filtering a list.
+    boolean_fields : collection
+        Top-level fields whose values are booleans stored as integers (0 or 1), as SQLite returns them. Their
+        values also accept the words `true` and `false` with `=` and `!=`; a numeric literal keeps the integer
+        comparison.
+    nullable_fields : collection
+        Top-level fields for which the literal `null` (any case) with `=` or `!=` addresses a field with no
+        value, as the database queries treat it: a missing key, None or an empty list. On a list, or on a
+        sub-field reached through one, each item is judged on its own and one is enough, as with every other
+        operator. For any other field `null` is plain text.
 
     Returns
     -------
@@ -1459,16 +1022,52 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             In case of a date, return the element after its conversion. Otherwise it return the element.
         """
         date_patterns = ['%Y-%m-%d', '%Y-%m-%dT%H:%M:%SZ', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M:%S.%fZ']
+        # The same timestamps carrying a numeric UTC offset (`+00:00`, `-0300`), as response bodies render
+        # them: parsed as aware datetimes and converted to UTC, never relabelled.
+        offset_date_patterns = ['%Y-%m-%dT%H:%M:%S%z', '%Y-%m-%dT%H:%M:%S.%f%z', '%Y-%m-%d %H:%M:%S%z',
+                                '%Y-%m-%d %H:%M:%S.%f%z']
 
         for pattern in date_patterns:
             try:
                 return get_utc_strptime(element, pattern)
-            except ValueError:
+            except (ValueError, TypeError):
+                pass
+
+        for pattern in offset_date_patterns:
+            try:
+                return datetime.strptime(element, pattern).astimezone(timezone.utc)
+            except (ValueError, TypeError):
                 pass
 
         return element
 
-    def check_clause(value1: typing.Union[str, int], op: str, value2: str) -> bool:
+    # Every clause is checked against every element, so the same literal and the same field value are
+    # converted many times. The type is part of the key: 1, 1.0 and True are equal keys to a dict.
+    converted_dates = {}
+
+    def to_date(element: typing.Any) -> typing.Any:
+        """Memoized check_date_format. Unhashable values are converted every time.
+
+        Parameters
+        ----------
+        element : any
+            Item to check.
+
+        Returns
+        -------
+        any
+            Result of check_date_format for the element.
+        """
+        key = (type(element), element)
+        try:
+            return converted_dates[key]
+        except KeyError:
+            converted_dates[key] = check_date_format(element)
+            return converted_dates[key]
+        except TypeError:
+            return check_date_format(element)
+
+    def check_clause(value1: typing.Union[str, int], op: str, value2: str, boolean: bool = False) -> bool:
         """Check an operation between value1 and value2. 'value1' could be an integer, it is necessary cast value2 to
         integer if this happens
 
@@ -1480,6 +1079,8 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             Operation to be done.
         value2 : str
             Second value of the operation.
+        boolean : bool
+            Whether integer values of value1 are booleans.
 
         Returns
         -------
@@ -1491,22 +1092,73 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
                      '<': operator.lt,
                      '>': operator.gt}
         value1 = [value1] if not isinstance(value1, list) else value1
+        # A boolean word turns the stored 0/1 into a boolean only for equality: a numeric literal keeps
+        # comparing as an integer, and ordering against a boolean word is refused as any other word.
+        as_boolean = boolean and op in ('=', '!=') and value2.lower() in ('true', 'false')
         for val in value1:
             if op == '~':
-                # value1 should be str if operator is '~'
-                val = str(val) if type(val) == int else val
+                # value1 should be str if operator is '~'. None never matches a substring search,
+                # and a dict/list keeps its own '~' semantics (key/element membership) -- only the
+                # scalar types that would otherwise raise inside `in` (bool, int, float, datetime)
+                # need casting to str.
+                if val is None:
+                    continue
+                if isinstance(val, (bool, int, float, datetime)):
+                    val = str(val)
                 if value2 in val:
                     return True
             else:
-                # cast value2 to integer if value1 is integer
-                value2 = check_date_format(value2)
-                if type(value2) == datetime:
-                    val = check_date_format(val)
-                value2 = int(value2) if type(val) == int else value2
-                if operators[op](val, value2):
+                if val is None and op in ('<', '>'):
+                    # a present-but-null field can never satisfy an ordering comparison; skip it
+                    # instead of letting operator.lt/gt raise and failing the whole query for every
+                    # other, well-typed record. `=`/`!=` don't need this -- None == x / None != x
+                    # never raise, they just correctly evaluate to False/True.
+                    continue
+                if as_boolean and type(val) == int:
+                    val = bool(val)
+                # the literal is converted per item, into a local: an item of one type must not change
+                # what the next one is compared against
+                literal = to_date(value2)
+                if type(literal) == datetime:
+                    val = to_date(val)
+                # cast the literal to integer if value1 is integer
+                literal = int(literal) if type(val) == int else literal
+                if type(val) == bool and isinstance(literal, str):
+                    if literal.lower() not in ('true', 'false', '1', '0'):
+                        raise ValueError(f"'{literal}' is not a boolean")
+                    literal = literal.lower() in ('true', '1')
+                if operators[op](val, literal):
                     return True
 
         return False
+
+    def get_null_candidates(value: typing.Any, key_list: list, candidates: list) -> None:
+        """Collect the values a `null` clause is judged on, following a list of keys.
+
+        Unlike `get_match_candidates`, a path that does not reach a value yields a None candidate: a
+        missing key, a sub-field of a scalar and an empty list hold no value, so they are what `null`
+        addresses. Each item of a list is a candidate of its own.
+
+        Parameters
+        ----------
+        value : Any
+            Field value, or the value reached so far.
+        key_list : list
+            Keys still to follow.
+        candidates : list
+            List to be filled.
+        """
+        if isinstance(value, list):
+            if not value:
+                candidates.append(None)
+            for item in value:
+                get_null_candidates(item, key_list, candidates)
+        elif not key_list:
+            candidates.append(value)
+        elif isinstance(value, dict) and key_list[0] in value:
+            get_null_candidates(value[key_list[0]], key_list[1:], candidates)
+        else:
+            candidates.append(None)
 
     def get_match_candidates(iterable: typing.Union[dict, list], key_list: list, candidates: list) -> bool:
         """Get the match candidates following a list of keys.
@@ -1531,6 +1183,9 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             True if there is one match at least. False otherwise.
         """
         for index, key in enumerate(key_list):
+            if not isinstance(iterable, (dict, list)):
+                # a scalar has no sub-fields
+                return False
             if isinstance(iterable, list):
                 candidate_list = list()
                 for element in list(iterable):
@@ -1551,47 +1206,120 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
     # compile regular expression only one time when function is called
     # get elements in a clause
     operators = ['=', '!=', '<', '>', '~']
+    # Each position of a clause has a single way to match, so a clause that is not a term is refused in
+    # time linear in its length.
+    value_char = r"[\[\]\w _\-.:?\\/'\"=@%<>{}+]"
     re_get_elements = re.compile(
         r"\(?" +
         # Field name: name of the field to look on DB.
-        r"([\w]+)" +
+        r"(\w+)" +
         # New capturing group for text after the first dot.
-        r"\.?([\w.]*)?" +
+        r"(?:\.([\w.]*))?" +
         # Operator: looks for '=', '!=', '<', '>' or '~'.
         rf"([{''.join(operators)}]{{1,2}})" +
-        # Value: A string.
-        r"((?:(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}]*)\))*"
-        r"(?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}]+)"
-        r"(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}]*)\))*)+)" +
+        # Value: characters and parenthesised groups of them, with one character at least outside a
+        # group. `+` is accepted for the UTC offset of a timestamp literal.
+        rf"((?:\({value_char}*\))*{value_char}(?:{value_char}|\({value_char}*\))*)" +
         r"\)?"
     )
 
-    # get a list with OR clauses
-    or_clauses = q.split(',')
+    def parse_clause(and_clause: str) -> tuple:
+        """Split an AND clause into its field, subfields, operator and value.
+
+        Parameters
+        ----------
+        and_clause : str
+            Clause to parse.
+
+        Raises
+        ------
+        WazuhError(1407)
+            Parameter q is not valid.
+
+        Returns
+        -------
+        tuple
+            The clause itself, field name, nested field names, operator and value.
+        """
+        try:
+            # The whole clause must be a term: a match would stop at the first character the value cannot hold
+            # and silently drop the rest (`name=default*anything` filtering by `default`).
+            field_name, field_subnames, op, value = re_get_elements.fullmatch(and_clause).groups()
+        except AttributeError:
+            raise WazuhError(1407, extra_message=f"Parameter 'q' is not valid: '{and_clause}'")
+
+        # The regex matches any two of the operator characters, so `>=`, `<=` or `==` parse
+        # as an operator that check_clause has no entry for. That is a malformed query, not
+        # a record that fails to match, so it is reported whatever the collection holds.
+        if op not in operators:
+            raise WazuhError(1407, extra_message=f"Parameter 'q' is not valid: '{and_clause}'")
+
+        return and_clause, field_name, field_subnames, op, value
+
+    # get a list with OR clauses, each one a list of parsed AND clauses. The query is parsed once, before
+    # the array is walked, so its cost does not grow with the number of elements and a malformed clause
+    # is reported whatever the collection holds.
+    or_clauses = [[parse_clause(and_clause) for and_clause in or_clause.split(';')] for or_clause in q.split(',')]
     output_array = []
+    # A literal the field's type cannot address is a property of the record, not of the query: the
+    # same clause evaluates fine against a differently-typed record. So a mismatch only excludes its
+    # own record, and a clause is reported invalid once, after the whole array, and only if no
+    # record could evaluate that clause. Tracked per clause: one malformed clause must not be
+    # excused by a different, well-formed one.
+    mismatched_clauses = set()
+    evaluated_clauses = set()
     # process elements of input_array
     for elem in input_array:
         # if an element matches an OR clause, it will be added to output
-        for or_clause in or_clauses:
+        for and_clauses in or_clauses:
             # all AND clauses should match for adding an element to output
-            and_clauses = or_clause.split(';')
             match = True  # flag for checking clauses
-            for and_clause in and_clauses:
-                # get elements in a clause
-                try:
-                    field_name, field_subnames, op, value = re_get_elements.match(and_clause).groups()
-                except AttributeError:
-                    raise WazuhError(1407, extra_message=f"Parameter 'q' is not valid: '{and_clause}'")
-
+            for and_clause, field_name, field_subnames, op, value in and_clauses:
                 # check if a clause is satisfied
                 match_candidates = list()
-                if field_subnames and field_name in elem and \
-                        get_match_candidates(deepcopy(elem[field_name]), field_subnames.split('.'), match_candidates):
-                    if any([check_clause(candidate, op, value) for candidate in match_candidates if candidate]):
+                if field_name in nullable_fields and op in ('=', '!=') and value.lower() == 'null':
+                    # `null` addresses a field with no value, as WazuhDBQuery turns it into `IS null`.
+                    # wazuh-db leaves a NULL column out of the row, so a missing key is one too.
+                    # As with every other operator, one candidate is enough: an object whose list holds
+                    # both kinds of item matches `=null` and `!=null` alike.
+                    get_null_candidates(elem.get(field_name), field_subnames.split('.') if field_subnames else [],
+                                        match_candidates)
+                    evaluated_clauses.add(and_clause)
+                    if any((candidate is None) == (op == '=') for candidate in match_candidates):
                         continue
-                else:
-                    if field_name in elem and check_clause(elem[field_name], op, value):
-                        continue
+                    match = False
+                    break
+                # get_match_candidates/deepcopy run outside the try below: a failure here is a bug
+                # in candidate lookup itself, not a type-mismatched query literal, so it must not be
+                # relabeled as a WazuhError(1407) client error.
+                has_nested_match = field_subnames and field_name in elem and \
+                    get_match_candidates(deepcopy(elem[field_name]), field_subnames.split('.'), match_candidates)
+                try:
+                    if has_nested_match:
+                        matched = False
+                        for candidate in match_candidates:
+                            if candidate is None:
+                                continue
+                            try:
+                                candidate_matches = check_clause(candidate, op, value)
+                            except (TypeError, ValueError):
+                                mismatched_clauses.add(and_clause)
+                                continue
+                            evaluated_clauses.add(and_clause)
+                            if candidate_matches:
+                                matched = True
+                                break
+                        if matched:
+                            continue
+                    elif field_name in elem and not field_subnames:
+                        # a sub-field nothing holds (of a scalar, or one no item of a dict or list has)
+                        # matches nothing: the clause is never judged against the parent value
+                        elem_matches = check_clause(elem[field_name], op, value, field_name in boolean_fields)
+                        evaluated_clauses.add(and_clause)
+                        if elem_matches:
+                            continue
+                except (TypeError, ValueError):
+                    mismatched_clauses.add(and_clause)
                 match = False
                 break
 
@@ -1599,6 +1327,10 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             if match:
                 output_array.append(elem)
                 break
+
+    for clause in mismatched_clauses - evaluated_clauses:
+        raise WazuhError(1407, extra_message=f"Parameter 'q' is not valid: '{clause}'")
+
     return output_array
 
 
@@ -1620,14 +1352,16 @@ class AbstractDatabaseBackend:
 class WazuhDBBackend(AbstractDatabaseBackend):
     """
     This class describes a wazuh db backend that executes database queries.
+
+    wazuh-db serves two databases: `global` (agents, groups) and `mitre`.
     """
 
-    def __init__(self, agent_id=None, query_format='agent', request_slice=500):
-        if query_format == 'agent' and not path.exists(path.join(common.WDB_PATH, f"{agent_id}.db")):
-            raise WazuhError(2007, extra_message=f"There is no database for agent {agent_id}. "
-                                                 "Please check if the agent has connected to the manager")
+    QUERY_FORMATS = ('global', 'mitre')
 
-        self.agent_id = agent_id
+    def __init__(self, query_format, request_slice=500):
+        if query_format not in self.QUERY_FORMATS:
+            raise ValueError(f"Invalid wazuh-db query format '{query_format}': expected one of {self.QUERY_FORMATS}")
+
         self.query_format = query_format
         self.request_slice = request_slice
 
@@ -1672,14 +1406,7 @@ class WazuhDBBackend(AbstractDatabaseBackend):
 
     def _render_query(self, query):
         """Render query attending the format."""
-        if self.query_format == 'mitre':
-            return f'mitre sql {query}'
-        elif self.query_format == 'task':
-            return f'task sql {query}'
-        elif self.query_format == 'global':
-            return f'global sql {query}'
-        else:
-            return f'agent {self.agent_id} sql {query}'
+        return f'{self.query_format} sql {query}'
 
     def execute(self, query, request, count=False):
         """Execute SQL query through WazuhDB socket."""
@@ -1687,8 +1414,93 @@ class WazuhDBBackend(AbstractDatabaseBackend):
         return self.conn.execute(query=self._render_query(query), count=count)
 
 
+QUERY_OPERATORS = {"=": "=", "!=": "!=", "<": "<", ">": ">", "~": 'LIKE'}
+
+
+def escape_like(value) -> str:
+    """Escape the LIKE wildcards of a value, for a pattern that declares `ESCAPE '\\'`.
+
+    Parameters
+    ----------
+    value : str
+        Value to search for literally.
+
+    Returns
+    -------
+    str
+        The value with '\\', '%' and '_' escaped.
+    """
+    return str(value).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+QUERY_SEPARATORS = {',': 'OR', ';': 'AND', '': ''}
+# To correctly turn a query into SQL, a regex is used. This regex will extract all necessary information:
+# For example, the following regex -> (name!=wazuh;id>5),group=webserver <- would return 3 different matches:
+#   (name != wazuh ;
+#    id   > 5      ),
+#    group=webserver
+QUERY_REGEX = re.compile(
+    # One or more ( characters.
+    r"(\(+)?" +
+    # Field name: name of the field to look on DB.
+    r"([\w.]+)" +
+    # Operator: looks for '=', '!=', '<', '>' or '~'.
+    rf"([{''.join(QUERY_OPERATORS.keys())}]{{1,2}})" +
+    # Value: A string.
+    r"((?:(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}$]*)\))*"
+    r"(?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}$]+)"
+    r"(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}$]*)\))*)+)"
+    # One or more ) characters.
+    r"(\)+)?" +
+    # Separator: looks for ';', ',' or nothing.
+    rf"([{''.join(QUERY_SEPARATORS.keys())}])?"
+)
+
+
+def validate_query(q: str):
+    """Check that a q query is a sequence of terms joined by separators, and that every group in it is closed,
+    and closed after it was opened.
+
+    QUERY_REGEX describes a single term, and findall skips whatever it cannot match. A fragment that is not a term
+    (e.g. ` 2023` in `name~Linux, 2023`) would be dropped silently, leaving the previous term's separator dangling
+    in the SQL, so the terms must cover the whole query, each one but the last ending in a separator.
+
+    WazuhDBQuery renders the q terms as one parenthesised group ANDed with the RBAC and legacy filters, and callers
+    wrap the user's q the same way (e.g. `group=X;(q)`). A ')' closing a group the query never opened would close
+    that enclosing group instead, letting an OR in q escape the conditions ANDed with it. Callers that wrap a q must
+    validate it before wrapping it, since the wrapped query can be balanced when the user's part is not.
+
+    Parameters
+    ----------
+    q : str
+        Query to check.
+
+    Raises
+    ------
+    WazuhError(1407)
+        If the query is not a sequence of terms or its parentheses are not balanced.
+    """
+    level = 0
+    end = 0
+    separator = ''
+    for term in QUERY_REGEX.finditer(q):
+        if term.start() != end or (end and not separator):
+            raise WazuhError(1407, q)
+        open_level, _, _, _, close_level, separator = term.groups(default='')
+        end = term.end()
+        level += len(open_level) - len(close_level)
+        if level < 0:
+            raise WazuhError(1407, q)
+
+    if end != len(q) or separator or level != 0:
+        raise WazuhError(1407, q)
+
+
 class WazuhDBQuery(object):
     """This class describes a database query for wazuh."""
+
+    # Field holding the RBAC resource, used by oversized_run. None means the query does not support that path.
+    oversized_rbac_field = None
+    # Whether the RBAC resources are agent IDs, compared zero-padded to three digits.
+    oversized_rbac_zfill = False
 
     def __init__(self, offset: int, limit: int, table: str, sort: dict, search: dict, select: list, query: str,
                  fields: dict, default_sort_field: str, count: bool, get_data: bool, backend: str,
@@ -1750,36 +1562,16 @@ class WazuhDBQuery(object):
         self.default_sort_field = default_sort_field
         self.default_sort_order = default_sort_order
         self.query_filters = []
+        self._q_filters_start = 0
         self.count = count
         self.data = get_data
         self.total_items = 0
         # Do not include any fields when we are looking for distinct values
         self.min_select_fields = set() if distinct else min_select_fields
-        self.query_operators = {"=": "=", "!=": "!=", "<": "<", ">": ">", "~": 'LIKE'}
-        self.query_separators = {',': 'OR', ';': 'AND', '': ''}
+        self.query_operators = QUERY_OPERATORS
+        self.query_separators = QUERY_SEPARATORS
         self.special_characters = "\'\""
-        self.wildcard_equal_fields = set()
-        # To correctly turn a query into SQL, a regex is used. This regex will extract all necessary information:
-        # For example, the following regex -> (name!=wazuh;id>5),group=webserver <- would return 3 different matches:
-        #   (name != wazuh ;
-        #    id   > 5      ),
-        #    group=webserver
-        self.query_regex = re.compile(
-            # One or more ( characters.
-            r"(\(+)?" +
-            # Field name: name of the field to look on DB.
-            r"([\w.]+)" +
-            # Operator: looks for '=', '!=', '<', '>' or '~'.
-            rf"([{''.join(self.query_operators.keys())}]{{1,2}})" +
-            # Value: A string.
-            r"((?:(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}$]*)\))*"
-            r"(?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}$]+)"
-            r"(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}$]*)\))*)+)"
-            # One or more ) characters.
-            r"(\)+)?" +
-            # Separator: looks for ';', ',' or nothing.
-            rf"([{''.join(self.query_separators.keys())}])?"
-        )
+        self.query_regex = QUERY_REGEX
         self.date_fields = date_fields
         self.extra_fields = extra_fields
         self.q = query
@@ -1801,15 +1593,9 @@ class WazuhDBQuery(object):
             except ValueError:
                 pass
 
-        # Replace special characters with wildcards
-        for sp_char in self.special_characters:
-            if isinstance(query_filter['value'], str) and sp_char in query_filter['value']:
-                if query_filter['operator'] != 'LIKE':
-                    # If original operator was not LIKE, do not append % at the beginning and end of the string
-                    self.wildcard_equal_fields.add(query_filter['field'])
-
-                query_filter['value'] = query_filter['value'].replace(sp_char, '_')
-                query_filter['operator'] = 'LIKE'
+        # Quotes in the value are kept as they are and the operator is never changed: every value is bound (SQLite) or
+        # rendered as a quoted literal (`WazuhDBBackend._substitute_params`), so rewriting a quote into a LIKE wildcard
+        # would only turn `!=` into a positive match and lose the exact match of `=`.
 
     def _add_limit_to_query(self):
         if self.limit:
@@ -1843,13 +1629,15 @@ class WazuhDBQuery(object):
     def _add_search_to_query(self):
         if self.search:
             self.query += " AND NOT" if bool(self.search['negation']) else ' AND'
+            # search is a literal substring match, as '~' in q: '%', '_' and the backslash are escaped
             self.query += " (" + " OR ".join(
-                f'({x.split(" as ")[0]} LIKE :search AND {x.split(" as ")[0]} IS NOT NULL)' for x in
-                self.fields.values()) + ')'
+                f'({x.split(" as ")[0]} LIKE :search ESCAPE \'\\\' AND {x.split(" as ")[0]} IS NOT NULL)'
+                for k, x in self.fields.items() if k not in self.extra_fields) + ')'
             self.query = self.query.replace('WHERE  AND', 'WHERE')
-            self.request['search'] = "%{0}%".format(re.sub(f"[{self.special_characters}]", '_', self.search['value']))
+            self.request['search'] = "%{0}%".format(escape_like(self.search['value']))
 
     def _parse_select_filter(self, select_fields):
+
         if select_fields:
             select_fields_set = set(select_fields)
             allowed_select_fields = set(self.fields.keys()) - self.extra_fields
@@ -1878,8 +1666,7 @@ class WazuhDBQuery(object):
             * value can be anything
             * Separator can be either ; for 'and' or , for 'or'.
         """
-        if not self.query_regex.match(self.q):
-            raise WazuhError(1407, self.q)
+        validate_query(self.q)
 
         level = 0
         allowed_query_fields = set(self.fields.keys()) - self.extra_fields
@@ -1937,6 +1724,9 @@ class WazuhDBQuery(object):
     def _parse_filters(self):
         if self.legacy_filters:
             self._parse_legacy_filters()
+        # q filters are rendered as one parenthesised group, so an OR inside q cannot escape the legacy and RBAC
+        # filters ANDed before it
+        self._q_filters_start = len(self.query_filters)
         if self.q:
             self._parse_query()
         if self.search or self.query_filters:
@@ -1954,10 +1744,12 @@ class WazuhDBQuery(object):
             if q_filter['value'] is not None:
                 self.request[field_filter] = q_filter['value'] if field_name != "version" else re.sub(
                     r'([a-zA-Z])([v])', r'\1 \2', q_filter['value'])
-                if q_filter['operator'] == 'LIKE' and q_filter['field'] not in self.wildcard_equal_fields:
-                    self.request[field_filter] = "%{}%".format(self.request[field_filter])
                 self.query += '{} {} :{}'.format(self.fields[field_name].split(' as ')[0], q_filter['operator'],
                                                  field_filter)
+                if q_filter['operator'] == 'LIKE':
+                    # '~' is a substring match, as on the collections filtered in memory: '%' and '_' are literal
+                    self.request[field_filter] = "%{}%".format(escape_like(self.request[field_filter]))
+                    self.query += " ESCAPE '\\'"
                 if not field_filter.isdigit():
                     # filtering without being uppercase/lowercase sensitive
                     self.query += ' COLLATE NOCASE'
@@ -1968,15 +1760,18 @@ class WazuhDBQuery(object):
         self._parse_filters()
 
         curr_level = 0
-        for q_filter in self.query_filters:
+        last_index = len(self.query_filters) - 1
+        for index, q_filter in enumerate(self.query_filters):
             self._clean_filter(q_filter)
             field_name = q_filter['field'].split('$', 1)[0]
             field_filter = q_filter['field'].replace('.', '_')
             level = q_filter['level']
 
-            repeat_open = level + 1 - curr_level
-            if level == 0 or repeat_open == 0:
-                repeat_open = 1
+            if index == self._q_filters_start:
+                self.query += '('
+
+            # Each filter leaves exactly `level` parentheses open, so the q group is closed by its own ')'
+            repeat_open = max(level + 1 - curr_level, 1)
 
             self.query += '(' * repeat_open
 
@@ -1987,6 +1782,8 @@ class WazuhDBQuery(object):
                 repeat_close += curr_level - level
 
             self.query += ')' * repeat_close
+            if index == last_index and index >= self._q_filters_start:
+                self.query += ')'
             self.query += ' {} '.format(q_filter['separator'])
             curr_level = level
 
@@ -2064,49 +1861,56 @@ class WazuhDBQuery(object):
         WazuhInternalError(1123)
             Error communicating with socket. Query too long.
         """
+        resource = self.oversized_rbac_field
+        if resource is None:
+            raise WazuhInternalError(1123)
+
+        def normalize(value) -> str:
+            return str(value).zfill(3) if self.oversized_rbac_zfill else str(value)
+
         self._add_select_to_query()
         original_select = self.select
-        rbac_ids = set(self.legacy_filters.pop('rbac_ids', set()))
+        rbac_ids = {normalize(item) for item in self.legacy_filters.pop('rbac_ids', set())}
         self._add_filters_to_query()
         self._add_search_to_query()
         self._add_sort_to_query()
 
-        resource = None
-        final_ids = list()
-        resources = list()
-        if self.__class__.__name__ == 'WazuhDBQueryAgents':
-            resource = 'id'
-        elif self.__class__.__name__ == 'WazuhDBQueryGroups':
-            resource = 'name'
-        else:
-            raise WazuhInternalError(1123)
         self.select = [resource]
         self._add_select_to_query()
         self._execute_data_query()
-        try:
-            resources = list(map(lambda d: str(d[resource]).zfill(3), self._data))
-            maximum_value = min(self.limit, len(resources)) if self.limit is not None else len(resources)
-            for item in resources:
-                if self.rbac_negate:
-                    if item.zfill(3) not in rbac_ids:
-                        final_ids.append(item)
-                else:
-                    if item.zfill(3) in rbac_ids:
-                        final_ids.append(item)
-                if len(final_ids) >= maximum_value:
-                    break
-        except NameError:
-            pass
+        resources = [normalize(d[resource]) for d in self._data]
 
-        count = len(resources) - len(set(rbac_ids).intersection(set(resources))) if self.rbac_negate else \
-            len(set(rbac_ids).intersection(set(resources)))
+        # Resolve the RBAC filter here, keeping only the allowed resources in the query's order. The second pass pages
+        # over this list with its own LIMIT/OFFSET, so it must hold every allowed resource up to the end of the page.
+        maximum_value = len(resources) if self.limit is None else min(self.offset + self.limit, len(resources))
+        final_ids = list()
+        for item in resources:
+            if len(final_ids) >= maximum_value:
+                break
+            if (item not in rbac_ids) if self.rbac_negate else (item in rbac_ids):
+                final_ids.append(item)
+
+        count = len(resources) - len(rbac_ids.intersection(resources)) if self.rbac_negate else \
+            len(rbac_ids.intersection(resources))
 
         self.select = original_select
         self.reset()
-        self.legacy_filters['rbac_ids'] = final_ids
+
+        # Nothing is allowed. An empty filter would be dropped rather than match nothing, so do not run the query.
+        if not final_ids:
+            return {'items': [], 'totalItems': 0} if self.data else {'totalItems': 0}
+
+        # final_ids holds the allowed resources whatever the original filter was, so the second pass must use IN.
+        original_negate = self.rbac_negate
         original_count = self.count
+        self.legacy_filters['rbac_ids'] = final_ids
+        self.rbac_negate = False
         self.count = False
-        result = self.general_run()
+        try:
+            result = self.general_run()
+        finally:
+            self.rbac_negate = original_negate
+            self.count = original_count
         if original_count:
             result['totalItems'] = count
 
@@ -2153,32 +1957,6 @@ class WazuhDBQuery(object):
         return value == "all"
 
 
-class WazuhDBQueryDistinct(WazuhDBQuery):
-    """Retrieve unique values for a given field."""
-
-    def _default_query(self):
-        return "SELECT DISTINCT {0} FROM " + self.table
-
-    def _default_count_query(self):
-        return "COUNT (DISTINCT {0})".format(','.join(map(lambda x: self.fields[x], self.select)))
-
-    def _add_filters_to_query(self):
-        WazuhDBQuery._add_filters_to_query(self)
-        self.query += ' WHERE ' if not self.q and 'WHERE' not in self.query else ' AND '
-        self.query += ' AND '.join(
-            ["{0} IS NOT null AND {0} != ''".format(self.fields[field]) for field in self.select])
-
-    def _add_select_to_query(self):
-        if len(self.select) > 1:
-            raise WazuhError(1410)
-
-        WazuhDBQuery._add_select_to_query(self)
-
-    def _format_data_into_dictionary(self):
-        self._data = [next(iter(x.values())) for x in self._data]
-        return WazuhDBQuery._format_data_into_dictionary(self)
-
-
 class WazuhDBQueryGroupBy(WazuhDBQuery):
     """Retrieve unique values for multiple fields using group by."""
 
@@ -2187,12 +1965,13 @@ class WazuhDBQueryGroupBy(WazuhDBQuery):
         self.filter_fields = filter_fields
 
     def _get_total_items(self):
-        # take total items without grouping, and add the group by clause just after getting total items
-        WazuhDBQuery._get_total_items(self)
+        # Group before counting, so the total is the number of rows answered (one per combination of the fields),
+        # as everywhere else, and not the number of items grouped in them (that is each row's 'count').
         self.select.add('count')
         self.inverse_fields['COUNT(*)'] = 'count'
         self.fields['count'] = 'COUNT(*)'
         self.query += ' GROUP BY ' + ','.join(map(lambda x: self.fields[x], self.filter_fields['fields']))
+        WazuhDBQuery._get_total_items(self)
 
     def _add_select_to_query(self):
         WazuhDBQuery._add_select_to_query(self)
@@ -2202,192 +1981,6 @@ class WazuhDBQueryGroupBy(WazuhDBQuery):
                 'fields': set(self.filter_fields)
             }
         self.select = self.select & self.filter_fields['fields']
-
-
-
-
-def add_dynamic_detail(detail: str, value: str, attribs: dict, details: dict):
-    """Add a detail with attributes (i.e. regex with negate or type).
-
-    Parameters
-    ----------
-    detail : str
-        Name of the detail.
-    value : str
-        Detail value.
-    attribs : dict
-        Dictionary with the XML attributes.
-    details : dict
-        Dictionary with all the current details.
-    """
-    if detail in details:
-        new_pattern = details[detail]['pattern'] + value
-        details[detail].clear()
-        details[detail]['pattern'] = new_pattern
-    else:
-        details[detail] = dict()
-        details[detail]['pattern'] = value
-
-    details[detail].update(attribs)
-
-
-def validate_wazuh_xml(content: str, config_file: bool = False):
-    """Validate Wazuh XML files (rules, decoders and ossec.conf)
-
-    Parameters
-    ----------
-    content : str
-        File content.
-    config_file : bool
-        Validate remote commands if True.
-
-    Raises
-    ------
-    WazuhError(1113)
-        XML syntax error.
-    """
-    # Text after the last terminator cannot close a comment; scanning it for each '<!' would be quadratic
-    end = max((i + len(token) for token in ('-->', '!>') if (i := content.rfind(token)) != -1), default=0)
-    uncommented = re.sub(r'<!.*?(?:-->|!>)', '', content[:end], flags=re.DOTALL) + content[end:]
-    # os_xml reads a '<' preceded by an odd number of backslashes as text
-    uncommented = re.sub(r'(?<!\\)((?:\\\\)*)\\<', r'\1\\&lt;', uncommented)
-    # -- characters are not allowed in XML comments
-    content = replace_in_comments(content, '--', '%wildcard%')
-
-    # Create temporary file for parsing xml input
-    try:
-        # Check the syntax of the text as it is uploaded, not only of the copy without comments
-        parseString(f'<root>{content}</root>'.replace('&', '&amp;'))
-        # Beautify xml file and escape '&' character as it could come in some tag values unescaped
-        xml = parseString(f'<root>{uncommented}</root>'.replace('&', '&amp;'))
-        # Remove first line (XML specification: <? xmlversion="1.0" ?>), <root> and </root> tags, and empty lines
-        indent = '  '  # indent parameter for toprettyxml function
-        pretty_xml = '\n'.join(filter(lambda x: x.strip(), xml.toprettyxml(indent=indent).split('\n')[2:-2])) + '\n'
-        # Revert xml.dom replacings
-        # (https://github.com/python/cpython/blob/8e0418688906206fe59bd26344320c0fc026849e/Lib/xml/dom/minidom.py#L305)
-        pretty_xml = pretty_xml.replace("&lt;", "<").replace("&quot;", "\"", ).replace("&gt;", ">") \
-            .replace('&apos;', "'").replace("&amp;", "&")
-        # Delete two first spaces of each line
-        final_xml = re.sub(fr'^{indent}', '', pretty_xml, flags=re.MULTILINE)
-
-        # Check xml format
-        incoming_xml = load_wazuh_xml(xml_path='', data=final_xml, raw_entities=config_file)
-        # Check if remote commands are allowed if it is a configuration file
-        if config_file:
-            current_xml = load_wazuh_xml(xml_path=common.OSSEC_CONF, raw_entities=True)
-            check_remote_commands(incoming_xml, current_xml)
-            check_agents_allow_higher_versions(incoming_xml, current_xml)
-            check_virustotal_integration(incoming_xml)
-            check_indexer(incoming_xml, current_xml)
-            check_wazuh_limits_unchanged(incoming_xml, current_xml)
-
-    except ExpatError:
-        raise WazuhError(1113)
-    except WazuhError as e:
-        raise e
-    except Exception as e:
-        raise WazuhError(1113, str(e))
-
-
-def upload_file(content: str, file_path: str, check_xml_formula_values: bool = True):
-    """Upload files (rules, lists, decoders and ossec.conf).
-
-    Parameters
-    ----------
-    content: str
-        Content of the XML file.
-    file_path: str
-        Destination of the new XML file.
-    check_xml_formula_values: bool
-        Check formula values in the resulting XML if true.
-
-    Raises
-    ------
-    WazuhInternalError(1005)
-        Error reading file.
-    WazuhInternalError(1016)
-        Error moving file.
-    WazuhError(1006)
-        Permision error accessing File or Directory.
-
-    Returns
-    -------
-    WazuhResult
-        Confirmation message.
-    """
-
-    def escape_formula_values(xml_string):
-        """Prepend with a single quote possible formula injections."""
-        formula_characters = ('=', '+', '-', '@')
-        et = fromstring(f'<root>{xml_string}</root>')
-        full_preprend, beginning_preprend = list(), list()
-        for node in et.iter():
-            if node.tag and node.tag.startswith(formula_characters):
-                full_preprend.append(node.tag)
-            if node.text and node.text.startswith(formula_characters) and ("'" in node.text or '"' in node.text):
-                beginning_preprend.append(node.text)
-
-        for text in full_preprend:
-            xml_string = re.sub(f'<{re.escape(text)}>', f"<'{text}'>", xml_string)
-            xml_string = re.sub(f'</{re.escape(text)}>', f"</'{text}'>", xml_string)
-
-        for text in beginning_preprend:
-            xml_string = re.sub(f'>{re.escape(text)}<', f">'{text}<", xml_string)
-
-        return xml_string
-
-    # Path of temporary files for parsing xml input
-    handle, tmp_file_path = tempfile.mkstemp(prefix='api_tmp_file_', suffix='.tmp', dir=common.OSSEC_TMP_PATH)
-    try:
-        with open(handle, 'w') as tmp_file:
-            final_file = escape_formula_values(content) if check_xml_formula_values else content
-            tmp_file.write(final_file)
-        chmod(tmp_file_path, 0o660)
-    except IOError as exc:
-        raise WazuhInternalError(1005) from exc
-
-    # Move temporary file to group folder
-    try:
-        new_conf_path = path.join(common.WAZUH_PATH, file_path)
-        safe_move(tmp_file_path, new_conf_path, ownership=(common.wazuh_uid(), common.wazuh_gid()), permissions=0o660)
-    except PermissionError as exc:
-        raise WazuhError(1006) from exc
-    except Error as exc:
-        raise WazuhInternalError(1016) from exc
-
-    return results.WazuhResult({'message': 'File was successfully updated'})
-
-
-def delete_file_with_backup(backup_file: str, abs_path: str, delete_function: callable):
-    """Try to delete a file doing a backup beforehand.
-
-    Parameters
-    ----------
-    backup_file : str
-        Name of the backup file.
-    abs_path : str
-        Absolute path of the file to delete.
-    delete_function : callable
-        Function that will be used to delete the file.
-
-    Raises
-    ------
-    WazuhError(1019)
-        If there is any `IOError` while doing the backup.
-    """
-    try:
-        full_copy(abs_path, backup_file)
-    except IOError:
-        raise WazuhError(1019)
-    delete_function(filename=path.basename(abs_path))
-
-
-def replace_in_comments(original_content, to_be_replaced, replacement):
-    xml_comment = re.compile(r"(<!--(.*?)-->)", flags=re.MULTILINE | re.DOTALL)
-    for comment in xml_comment.finditer(original_content):
-        good_comment = comment.group(2).replace(to_be_replaced, replacement)
-        original_content = original_content.replace(comment.group(2), good_comment)
-    return original_content
 
 
 def to_relative_path(full_path: str, prefix: str = common.WAZUH_PATH) -> str:
@@ -2493,7 +2086,7 @@ def get_date_from_timestamp(timestamp: float) -> datetime:
     date: datetime
         The default date.
     """
-    return datetime.utcfromtimestamp(timestamp).replace(tzinfo=timezone.utc)
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
 
 
 def get_localtime() -> tzinfo:
@@ -2502,10 +2095,8 @@ def get_localtime() -> tzinfo:
     Returns
     -------
     timezone : tzinfo
-        The localtime timezone. Wazuh custom localtime has precedence over the
-        system one. If none is found, UTC is returned.   """
-    if (tz := gettz(common.WAZUH_LOCALTIME_PATH)) is not None:
-        return tz
+        The system localtime timezone. If none is found, UTC is returned.
+    """
     if (tz := gettz()) is not None:
         return tz
 
@@ -2520,7 +2111,7 @@ def get_utc_now() -> datetime:
     date: datetime
         The current date.
     """
-    return datetime.utcnow().replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc)
 
 
 def get_utc_strptime(date: str, datetime_format: str, date_is_at_utc: bool = True) -> datetime:
@@ -2549,42 +2140,3 @@ def get_utc_strptime(date: str, datetime_format: str, date_is_at_utc: bool = Tru
         dt = dt.replace(tzinfo=get_localtime()).astimezone(timezone.utc)
 
     return dt
-
-
-def check_if_wazuh_agent_version(version_str: str) -> bool:
-    """Check if the string has the expected wazuh agent version format.
-
-    Parameters
-    ----------
-    version_str : str
-        The wazuh version string.
-
-    Returns
-    -------
-    bool
-        True if the string has the expected wazuh version format.
-
-    """
-    if not isinstance(version_str, str):
-        return False
-
-    return bool(re.match(r'^Wazuh v(\d+)\.(\d+)\.(\d+)', version_str))
-
-
-def parse_wazuh_agent_version(version_str: str) -> tuple:
-    """Convert the string vX.Y.Z to a tuple of type (X, Y, Z).
-
-    Parameters
-    ----------
-    version_str : str
-        The wazuh version string.
-
-    Returns
-    -------
-    tuple
-        The tuple of the wazuh version string.
-    """
-    match = re.search(r'v(\d+)\.(\d+)\.(\d+)', version_str)
-    if match:
-        return tuple(map(int, match.groups()))
-    return 0, 0, 0

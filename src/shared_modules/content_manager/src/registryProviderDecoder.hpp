@@ -1,7 +1,6 @@
 /*
  * Wazuh content manager
- * Copyright (C) 2015, Wazuh Inc.
- * March 25, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -30,7 +29,10 @@ public:
      *
      * @param data
      */
-    explicit RegisterProviderDecoder(const std::shared_ptr<std::vector<char>>& data) : m_data {data} {}
+    explicit RegisterProviderDecoder(const std::shared_ptr<std::vector<char>>& data)
+        : m_data {data}
+    {
+    }
 
     /**
      * @brief Decode data.

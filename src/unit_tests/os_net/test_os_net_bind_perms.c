@@ -20,7 +20,7 @@
 #include <sys/un.h>
 
 #include "shared.h"
-#include "../../os_net/os_net.h"
+#include "os_net.h"
 
 #define TDIR  "/tmp/wz_os_net_bind_perms"
 #define SPATH TDIR "/s.sock"

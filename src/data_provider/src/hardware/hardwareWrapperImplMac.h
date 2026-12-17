@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * May 4, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -129,25 +128,25 @@ class OSHardwareWrapperMac final : public IOSHardwareWrapper, public TOsPrimitiv
                 };
             }
 
-            return ramTotal / KByte;
+            return ramTotal;
         }
 
         uint64_t ramFree() const
         {
-            return availableRam(sampleMemory()) / KByte;
+            return availableRam(sampleMemory());
         }
 
         uint64_t ramUsage() const
         {
-            uint64_t ret{0};
             const auto ramTotal{this->ramTotal()};
 
-            if (ramTotal)
+            if (ramTotal == 0)
             {
-                ret = 100 - (100 * ramFree() / ramTotal);
+                return 0;
             }
 
-            return ret;
+            const auto ramFreeValue{this->ramFree()};
+            return ramTotal > ramFreeValue ? ramTotal - ramFreeValue : 0;
         }
 
     private:

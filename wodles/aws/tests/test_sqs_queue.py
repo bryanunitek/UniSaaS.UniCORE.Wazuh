@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -164,6 +164,22 @@ def test_aws_sqs_queue_sync_events(mock_wazuh_integration):
 
         mock_process.assert_called()
         mock_delete.assert_called()
+
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.WazuhIntegration.__init__', side_effect=wazuh_integration.WazuhIntegration.__init__)
+def test_aws_sqs_queue_get_sqs_url_exits_20_on_client_error(mock_wazuh_integration, mock_sts_client):
+    """Test '_get_sqs_url' exits with code 20 when a ClientError is raised (queue does not exist)."""
+    import botocore.exceptions
+    instance = utils.get_mocked_aws_sqs_queue()
+    instance.client.get_queue_url.side_effect = botocore.exceptions.ClientError(
+        {'Error': {'Code': 'AWS.SimpleQueueService.NonExistentQueue', 'Message': 'Queue not found'}},
+        'GetQueueUrl'
+    )
+
+    with pytest.raises(SystemExit) as e:
+        instance._get_sqs_url()
+    assert e.value.code == 20
 
 
 ROUTE = {'log_path': 'key', 'bucket_path': 'bucket'}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,22 +15,48 @@ import sys
 import time
 from os.path import abspath, dirname
 
-sys.path.insert(0, dirname(dirname(abspath(__file__))))
-from utils import MAX_EVENT_SIZE
+# wodles/ holds utils.py but also the installed wodles/docker/ dir, which would shadow the SDK as a
+# namespace package, so keep it on sys.path only while importing utils.
+WODLES_DIR = dirname(dirname(abspath(__file__)))
+sys.path.insert(0, WODLES_DIR)
+try:
+    from utils import MAX_EVENT_SIZE
+finally:
+    sys.path.remove(WODLES_DIR)
+
+DOCKER_MISSING = "'docker' module needs to be installed. Execute 'pip3 install docker' to do it.\n"
 
 try:
     import docker
-except:
-    sys.stderr.write("'docker' module needs to be installed. Execute 'pip3 install docker' to do it.\n")
-    exit(1)
+except ModuleNotFoundError as e:
+    # Only the SDK itself missing; a dependency it cannot find is a broken install.
+    if e.name == 'docker':
+        sys.stderr.write(DOCKER_MISSING)
+    else:
+        sys.stderr.write(f"'docker' module could not be imported: {type(e).__name__}: {e}\n")
+    sys.exit(1)
+except Exception as e:
+    # Installed but broken (for example docker 4.x with urllib3 2.x): name the cause.
+    sys.stderr.write(f"'docker' module could not be imported: {type(e).__name__}: {e}\n")
+    sys.exit(1)
 
+# A docker/ directory elsewhere on the path imports as a namespace package; treat it as a missing SDK.
+if not hasattr(docker, 'from_env'):
+    sys.stderr.write(DOCKER_MISSING)
+    sys.exit(1)
+
+
+def log(msg):
+    if not msg.endswith("\n"):
+        msg += "\n"
+    sys.stderr.write("INFO " + msg)
+    sys.stderr.flush()
 
 class DockerListener:
     wait_time = 5
-    field_debug_name = "Wodle event"
 
     def __init__(self):
-        """"
+        """
         DockerListener constructor
 
         """
@@ -47,7 +73,7 @@ class DockerListener:
         self.thread2 = None
 
     def start(self):
-        self.send_msg(json.dumps({self.field_debug_name: "Started"}))
+        log("Wodle started.\n")
         self.thread1 = threading.Thread(target=self.listen)
         self.thread2 = threading.Thread(target=self.listen)
         self.connect(first_time=True)
@@ -68,14 +94,12 @@ class DockerListener:
                     self.thread1.start()
             else:
                 self.thread1.start()
-            print("Docker service was started.")
-            self.send_msg(json.dumps({self.field_debug_name: "Connected to Docker service"}))
+            log("Docker service was started.\n")
         else:
             if first_time:
-                print("Docker service is not running.")
-                self.send_msg(json.dumps({self.field_debug_name: "Docker service is not running"}))
+                log("Docker service is not running.\n")
             while not self.check_docker_service():
-                print("Reconnecting...")
+                log("Reconnecting...\n")
                 time.sleep(self.wait_time)
             self.connect()
 
@@ -102,12 +126,11 @@ class DockerListener:
                 self.process(event)
         except Exception as e:
             raise e
-        print("Docker service was stopped.")
-        self.send_msg(json.dumps({self.field_debug_name: "Disconnected from the Docker service"}))
+        log("Docker service was stopped.\n")
         self.connect()
 
     def process(self, event):
-        """"
+        """
         Processes a main Docker event
 
         :param event: Docker event.
@@ -131,7 +154,6 @@ class DockerListener:
         """
         try:
             json_msg = json.dumps(self.format_msg(msg))
-            print(json_msg)
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             s.connect(self.wazuh_queue)
 

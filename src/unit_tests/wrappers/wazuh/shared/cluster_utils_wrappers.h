@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,5 +12,6 @@
 #define CLUSTER_UTILS_WRAPPERS_H
 
 char* __wrap_get_node_name(void);
+char* __wrap_get_cluster_name(void);
 
 #endif

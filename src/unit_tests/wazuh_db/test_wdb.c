@@ -1,6 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
- * March, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,7 +14,7 @@
 #include <string.h>
 #include <stdlib.h>
 
-#include "../wazuh_db/wdb.h"
+#include "wdb.h"
 #include "wazuhdb_op.h"
 #include "hash_op.h"
 
@@ -30,6 +29,9 @@
 #include "../wrappers/wazuh/shared/hash_op_wrappers.h"
 #include "../wrappers/wazuh/wazuh_db/wdb_wrappers.h"
 #include "../wrappers/wazuh/shared/hash_op_wrappers.h"
+#include "wazuh_db-config.h"
+#include "../wrappers/wazuh/config/mconf-config_wrappers.h"
+
 
 int wdb_execute_non_select_query(wdb_t * wdb, const char *query);
 int wdb_select_from_temp_table(wdb_t * wdb);
@@ -54,7 +56,7 @@ int setup_wdb(void **state) {
     test_struct_t *init_data = NULL;
     os_calloc(1,sizeof(test_struct_t),init_data);
     os_calloc(1,sizeof(wdb_t),init_data->wdb);
-    os_strdup("000",init_data->wdb->id);
+    os_strdup("001",init_data->wdb->id);
     os_calloc(256,sizeof(char),init_data->output);
     os_calloc(1,sizeof(sqlite3 *),init_data->wdb->db);
     init_data->wdb->stmt[0] = (sqlite3_stmt*)1;
@@ -86,129 +88,6 @@ int  wazuh_db_config_teardown() {
 }
 
 /* Tests wdb_open_global */
-
-void test_wdb_open_tasks_pool_success_wdb_in_pool_db_open(void **state)
-{
-    wdb_t *ret = NULL;
-
-    wdb_t *node = wdb_init(WDB_TASK_NAME);
-    node->db = (sqlite3 *)1;
-
-    expect_string(__wrap_wdb_pool_get_or_create, name, WDB_TASK_NAME);
-    will_return(__wrap_wdb_pool_get_or_create, node);
-
-    ret = wdb_open_tasks();
-
-    assert_string_equal(ret->id, WDB_TASK_NAME);
-    assert_non_null(ret->db);
-    wdb_destroy(ret);
-}
-
-void test_wdb_open_tasks_pool_success_wdb_in_pool_db_null(void **state)
-{
-    wdb_t *ret = NULL;
-
-    wdb_t *node = wdb_init(WDB_TASK_NAME);
-    sqlite3 *db = (sqlite3 *)1;
-
-    expect_string(__wrap_wdb_pool_get_or_create, name, WDB_TASK_NAME);
-    will_return(__wrap_wdb_pool_get_or_create, node);
-
-    expect_string(__wrap_sqlite3_open_v2, filename, "queue/tasks/tasks.db");
-    will_return(__wrap_sqlite3_open_v2, db);
-    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READWRITE);
-    will_return(__wrap_sqlite3_open_v2, OS_SUCCESS);
-
-    ret = wdb_open_tasks();
-
-    assert_string_equal(ret->id, WDB_TASK_NAME);
-    assert_non_null(ret->db);
-    wdb_destroy(ret);
-}
-
-void test_wdb_open_tasks_create_error(void **state)
-{
-    wdb_t *ret = NULL;
-    wdb_t *node = wdb_init(WDB_TASK_NAME);
-
-    expect_string(__wrap_wdb_pool_get_or_create, name, WDB_TASK_NAME);
-    will_return(__wrap_wdb_pool_get_or_create, node);
-
-    expect_string(__wrap_sqlite3_open_v2, filename, "queue/tasks/tasks.db");
-    will_return(__wrap_sqlite3_open_v2, NULL);
-    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READWRITE);
-    will_return(__wrap_sqlite3_open_v2, OS_INVALID);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Tasks database not found, creating.");
-    will_return(__wrap_sqlite3_close_v2, OS_SUCCESS);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    expect_string(__wrap_sqlite3_open_v2, filename, "queue/tasks/tasks.db");
-    will_return(__wrap_sqlite3_open_v2, NULL);
-    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-    will_return(__wrap_sqlite3_open_v2, OS_INVALID);
-
-    will_return(__wrap_sqlite3_errmsg, "out of memory");
-    expect_string(__wrap__mdebug1, formatted_msg, "Couldn't create SQLite database 'queue/tasks/tasks.db': out of memory");
-    will_return(__wrap_sqlite3_close_v2, OS_SUCCESS);
-
-    expect_string(__wrap__merror, formatted_msg, "Couldn't create SQLite database 'queue/tasks/tasks.db'");
-
-    ret = wdb_open_tasks();
-
-    assert_null(ret);
-    wdb_destroy(node);
-}
-
-void test_wdb_open_tasks_retry_open_error(void **state)
-{
-    wdb_t *ret = NULL;
-    wdb_t *node = wdb_init(WDB_TASK_NAME);
-    sqlite3 *db = (sqlite3 *)1;
-
-    expect_string(__wrap_wdb_pool_get_or_create, name, WDB_TASK_NAME);
-    will_return(__wrap_wdb_pool_get_or_create, node);
-
-    expect_string(__wrap_sqlite3_open_v2, filename, "queue/tasks/tasks.db");
-    will_return(__wrap_sqlite3_open_v2, NULL);
-    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READWRITE);
-    will_return(__wrap_sqlite3_open_v2, OS_INVALID);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Tasks database not found, creating.");
-    will_return(__wrap_sqlite3_close_v2, OS_SUCCESS);
-
-    // wdb_create_file ok
-    expect_string(__wrap_sqlite3_open_v2, filename, "queue/tasks/tasks.db");
-    will_return(__wrap_sqlite3_open_v2, db);
-    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-    will_return(__wrap_sqlite3_open_v2, OS_SUCCESS);
-    will_return(__wrap_sqlite3_prepare_v2, 1);
-    will_return(__wrap_sqlite3_prepare_v2, SQLITE_OK);
-    expect_sqlite3_step_call(SQLITE_DONE);
-    will_return(__wrap_sqlite3_finalize, SQLITE_OK);
-    will_return(__wrap_sqlite3_close_v2, OS_SUCCESS);
-    will_return(__wrap_getuid, 1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Ignoring chown when creating file from SQL.");
-    expect_string(__wrap_chmod, path, "queue/tasks/tasks.db");
-    will_return(__wrap_chmod, 0);
-
-    expect_string(__wrap_sqlite3_open_v2, filename, "queue/tasks/tasks.db");
-    will_return(__wrap_sqlite3_open_v2, NULL);
-    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READWRITE);
-    will_return(__wrap_sqlite3_open_v2, OS_INVALID);
-
-
-    will_return(__wrap_sqlite3_errmsg, "out of memory");
-    expect_string(__wrap__merror, formatted_msg, "Can't open SQLite database 'queue/tasks/tasks.db': out of memory");
-    will_return(__wrap_sqlite3_close_v2, OS_SUCCESS);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_open_tasks();
-
-    assert_null(ret);
-    wdb_destroy(node);
-}
 
 void test_wdb_open_global_pool_success_wdb_in_pool_db_open(void **state)
 {
@@ -257,6 +136,54 @@ void test_wdb_open_global_create_error(void **state)
     expect_string(__wrap__merror, formatted_msg, "Couldn't create SQLite database 'queue/db/global.db'");
 
     ret = wdb_open_global();
+
+    assert_null(ret);
+    wdb_destroy(node);
+}
+
+/* Tests wdb_open_mitre */
+
+void test_wdb_open_mitre_read_only(void **state)
+{
+    wdb_t *ret = NULL;
+    wdb_t *node = wdb_init(WDB_MITRE_NAME);
+
+    expect_string(__wrap_wdb_pool_get_or_create, name, WDB_MITRE_NAME);
+    will_return(__wrap_wdb_pool_get_or_create, node);
+
+    // Never READWRITE: `mitre sql` takes any statement, and the database must not change
+    expect_string(__wrap_sqlite3_open_v2, filename, "var/db/mitre.db");
+    will_return(__wrap_sqlite3_open_v2, (sqlite3 *)1);
+    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READONLY);
+    will_return(__wrap_sqlite3_open_v2, SQLITE_OK);
+
+    ret = wdb_open_mitre();
+
+    assert_ptr_equal(ret, node);
+    assert_string_equal(ret->id, WDB_MITRE_NAME);
+    assert_non_null(ret->db);
+    wdb_destroy(ret);
+}
+
+void test_wdb_open_mitre_error(void **state)
+{
+    wdb_t *ret = NULL;
+    wdb_t *node = wdb_init(WDB_MITRE_NAME);
+
+    expect_string(__wrap_wdb_pool_get_or_create, name, WDB_MITRE_NAME);
+    will_return(__wrap_wdb_pool_get_or_create, node);
+
+    expect_string(__wrap_sqlite3_open_v2, filename, "var/db/mitre.db");
+    will_return(__wrap_sqlite3_open_v2, NULL);
+    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READONLY);
+    will_return(__wrap_sqlite3_open_v2, SQLITE_CANTOPEN);
+
+    will_return(__wrap_sqlite3_errmsg, "unable to open database file");
+    expect_string(__wrap__merror, formatted_msg, "Can't open SQLite database 'var/db/mitre.db': unable to open database file");
+    will_return(__wrap_sqlite3_close_v2, OS_SUCCESS);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_open_mitre();
 
     assert_null(ret);
     wdb_destroy(node);
@@ -798,7 +725,7 @@ void test_wdb_init_stmt_in_cache_success(void **state) {
     will_return(__wrap_sqlite3_reset, SQLITE_OK);
     will_return(__wrap_sqlite3_clear_bindings, SQLITE_OK);
 
-    sqlite3_stmt* result = wdb_init_stmt_in_cache(data->wdb, WDB_STMT_FIM_LOAD);
+    sqlite3_stmt* result = wdb_init_stmt_in_cache(data->wdb, WDB_STMT_GLOBAL_INSERT_AGENT);
 
     assert_non_null(result);
 }
@@ -820,9 +747,9 @@ void test_wdb_init_stmt_in_cache_invalid_transaction(void **state) {
 
 void test_wdb_init_stmt_in_cache_invalid_statement(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
-    int STR_SIZE = 48;
-    char error_message[STR_SIZE];
-    snprintf(error_message, STR_SIZE, "DB(000) SQL statement index (%d) out of bounds", WDB_STMT_SIZE);
+    int MSG_SIZE = 48;
+    char error_message[MSG_SIZE];
+    snprintf(error_message, MSG_SIZE, "DB(001) SQL statement index (%d) out of bounds", WDB_STMT_SIZE);
 
     will_return_always(__wrap_time, 0);
 
@@ -863,27 +790,25 @@ void test_wdb_get_internal_config() {
 /* Tests wdb_get_config */
 
 void test_wdb_get_config(){
+    /* The effective `wdb` section of the document: backup.global.{...}, no "database" array */
+    expect_string(__wrap_w_mconf_section, section, "wdb");
+    will_return(__wrap_w_mconf_section,
+                cJSON_Parse("{\"backup\":{\"global\":{\"enabled\":true,\"interval\":\"1d\",\"max_files\":3}}}"));
+
     cJSON *ret = wdb_get_config();
 
     cJSON *root = cJSON_GetObjectItem(ret, "wdb");
     assert_true(cJSON_IsObject(root));
 
-    cJSON *cfg_array = cJSON_GetObjectItem(root, "backup");
-    assert_true(cJSON_IsArray(cfg_array));
+    cJSON *backup = cJSON_GetObjectItem(root, "backup");
+    assert_true(cJSON_IsObject(backup));
+    assert_null(cJSON_GetObjectItem(backup, "database"));
 
-    cJSON *cfg = 0;
-    cJSON_ArrayForEach(cfg, cfg_array){
-        assert_true(cJSON_IsObject(cfg));
-
-        cJSON *c0 = cJSON_GetObjectItem(cfg, "database");
-        assert_true(cJSON_IsString(c0));
-        cJSON *c1 = cJSON_GetObjectItem(cfg, "enabled");
-        assert_true(cJSON_IsBool(c1));
-        cJSON *c2 = cJSON_GetObjectItem(cfg, "interval");
-        assert_true(cJSON_IsNumber(c2));
-        cJSON *c3 = cJSON_GetObjectItem(cfg, "max_files");
-        assert_true(cJSON_IsNumber(c3));
-    }
+    cJSON *global = cJSON_GetObjectItem(backup, "global");
+    assert_true(cJSON_IsObject(global));
+    assert_true(cJSON_IsBool(cJSON_GetObjectItem(global, "enabled")));
+    assert_true(cJSON_IsString(cJSON_GetObjectItem(global, "interval")));
+    assert_true(cJSON_IsNumber(cJSON_GetObjectItem(global, "max_files")));
 
     cJSON_Delete(ret);
 }
@@ -1028,7 +953,7 @@ void test_wdb_close_success(){
 void test_wdb_get_db_free_pages_percentage_page_count_error(void **state) {
     wdb_t *wdb = calloc(1, sizeof(wdb_t));
     wdb->db = calloc(1, sizeof(sqlite3 *));
-    os_strdup("000",wdb->id);
+    os_strdup("001",wdb->id);
 
     // wdb_execute_single_int_select_query -> page_count
     will_return(__wrap_sqlite3_prepare_v2, NULL);
@@ -1036,7 +961,7 @@ void test_wdb_get_db_free_pages_percentage_page_count_error(void **state) {
     will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
     expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Error getting total_pages for '000' database.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Error getting total_pages for '001' database.");
 
     assert_int_equal(OS_INVALID, wdb_get_db_free_pages_percentage(wdb));
 
@@ -1048,7 +973,7 @@ void test_wdb_get_db_free_pages_percentage_page_count_error(void **state) {
 void test_wdb_get_db_free_pages_percentage_page_free_error(void **state) {
     wdb_t *wdb = calloc(1, sizeof(wdb_t));
     wdb->db = calloc(1, sizeof(sqlite3 *));
-    os_strdup("000",wdb->id);
+    os_strdup("001",wdb->id);
 
     // wdb_execute_single_int_select_query -> page_count
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -1065,7 +990,7 @@ void test_wdb_get_db_free_pages_percentage_page_free_error(void **state) {
     will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
     expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Error getting free_pages for '000' database.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Error getting free_pages for '001' database.");
 
     assert_int_equal(OS_INVALID, wdb_get_db_free_pages_percentage(wdb));
 
@@ -1077,7 +1002,7 @@ void test_wdb_get_db_free_pages_percentage_page_free_error(void **state) {
 void test_wdb_get_db_free_pages_percentage_success_10(void **state) {
     wdb_t *wdb = calloc(1, sizeof(wdb_t));
     wdb->db = calloc(1, sizeof(sqlite3 *));
-    os_strdup("000",wdb->id);
+    os_strdup("001",wdb->id);
 
     // wdb_execute_single_int_select_query -> page_count
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -1688,12 +1613,12 @@ void test_wdb_check_fragmentation_node_null(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, NULL);
 
     wdb_check_fragmentation();
@@ -1702,19 +1627,44 @@ void test_wdb_check_fragmentation_node_null(void **state)
     os_free(value);
 }
 
+void test_wdb_check_fragmentation_skips_mitre(void **state)
+{
+    // wdb_pool_keys
+    rb_tree * tree = rbtree_init();
+    char *value = strdup("testing");
+    rbtree_insert(tree, WDB_MITRE_NAME, value);
+    char** keys = rbtree_keys(tree);
+
+    will_return(__wrap_wdb_pool_keys, keys);
+
+    // Open (read-only), yet never measured nor vacuumed: no SQLite call is expected
+    wdb_t *node = wdb_init(WDB_MITRE_NAME);
+    node->db = (sqlite3 *)1;
+    expect_string(__wrap_wdb_pool_get, name, WDB_MITRE_NAME);
+    will_return(__wrap_wdb_pool_get, node);
+
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    wdb_check_fragmentation();
+
+    rbtree_destroy(tree);
+    os_free(value);
+    wdb_destroy(node);
+}
+
 void test_wdb_check_fragmentation_get_state_error(void **state)
 {
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -1732,9 +1682,9 @@ void test_wdb_check_fragmentation_get_state_error(void **state)
     will_return(__wrap_sqlite3_prepare_v2, SQLITE_ERROR);
     will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
     expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
-    expect_string(__wrap__mdebug1, formatted_msg, "Error getting total_pages for '000' database.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Error getting total_pages for '001' database.");
 
-    expect_string(__wrap__merror, formatted_msg, "Couldn't get current state for the database '000'");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't get current state for the database '001'");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -1750,14 +1700,14 @@ void test_wdb_check_fragmentation_get_last_vacuum_data_error(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -1807,7 +1757,7 @@ void test_wdb_check_fragmentation_get_last_vacuum_data_error(void **state)
     expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
     expect_string(__wrap__mdebug2, formatted_msg, "SQL: SELECT key, value FROM metadata WHERE key in ('last_vacuum_time', 'last_vacuum_value');");
 
-    expect_string(__wrap__merror, formatted_msg, "Couldn't get last vacuum info for the database '000'");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't get last vacuum info for the database '001'");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -1825,15 +1775,15 @@ void test_wdb_check_fragmentation_commit_error(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 1;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -1916,7 +1866,7 @@ void test_wdb_check_fragmentation_commit_error(void **state)
     will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
     expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
 
-    expect_string(__wrap__merror, formatted_msg, "Couldn't execute commit statement, before vacuum, for the database '000'");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't execute commit statement, before vacuum, for the database '001'");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -1934,15 +1884,15 @@ void test_wdb_check_fragmentation_vacuum_error(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2025,7 +1975,7 @@ void test_wdb_check_fragmentation_vacuum_error(void **state)
     will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
     expect_string(__wrap__mdebug1, formatted_msg, "SQLite: ERROR MESSAGE");
 
-    expect_string(__wrap__merror, formatted_msg, "Couldn't execute vacuum for the database '000'");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't execute vacuum for the database '001'");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -2043,15 +1993,15 @@ void test_wdb_check_fragmentation_get_fragmentation_after_vacuum_error(void **st
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2137,7 +2087,7 @@ void test_wdb_check_fragmentation_get_fragmentation_after_vacuum_error(void **st
 
     will_return(__wrap_time_diff, 2);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '000' database. Time: 2000.000 ms.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '001' database. Time: 2000.000 ms.");
 
     // wdb_get_db_state
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -2149,7 +2099,7 @@ void test_wdb_check_fragmentation_get_fragmentation_after_vacuum_error(void **st
     will_return(__wrap_sqlite3_finalize, SQLITE_OK);
     expect_string(__wrap__mdebug1, formatted_msg, "Error creating temporary table.");
 
-    expect_string(__wrap__merror, formatted_msg, "Couldn't get fragmentation after vacuum for the database '000'");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't get fragmentation after vacuum for the database '001'");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -2167,15 +2117,15 @@ void test_wdb_check_fragmentation_update_last_vacuum_data_error(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2261,7 +2211,7 @@ void test_wdb_check_fragmentation_update_last_vacuum_data_error(void **state)
 
     will_return(__wrap_time_diff, 2);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '000' database. Time: 2000.000 ms.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '001' database. Time: 2000.000 ms.");
 
     // wdb_get_db_state
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -2295,7 +2245,7 @@ void test_wdb_check_fragmentation_update_last_vacuum_data_error(void **state)
     will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
     expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
 
-    expect_string(__wrap__merror, formatted_msg, "Couldn't update last vacuum info for the database '000'");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't update last vacuum info for the database '001'");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -2313,15 +2263,15 @@ void test_wdb_check_fragmentation_success_with_warning(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2381,7 +2331,7 @@ void test_wdb_check_fragmentation_success_with_warning(void **state)
 
     will_return(__wrap_time_diff, 2);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '000' database. Time: 2000.000 ms.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '001' database. Time: 2000.000 ms.");
 
     // wdb_get_db_state
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -2421,7 +2371,7 @@ void test_wdb_check_fragmentation_success_with_warning(void **state)
     will_return(__wrap_sqlite3_step, SQLITE_DONE);
     will_return(__wrap_sqlite3_finalize, SQLITE_OK);
 
-    expect_string(__wrap__mwarn, formatted_msg, "After vacuum, the database '000' has become just as fragmented or worse");
+    expect_string(__wrap__mwarn, formatted_msg, "After vacuum, the database '001' has become just as fragmented or worse");
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -2439,15 +2389,15 @@ void test_wdb_check_fragmentation_success(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2507,7 +2457,7 @@ void test_wdb_check_fragmentation_success(void **state)
 
     will_return(__wrap_time_diff, 2);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '000' database. Time: 2000.000 ms.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '001' database. Time: 2000.000 ms.");
 
     // wdb_get_db_state
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -2563,15 +2513,15 @@ void test_wdb_check_fragmentation_no_vacuum_free_pages(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2639,15 +2589,15 @@ void test_wdb_check_fragmentation_no_vacuum_current_fragmentation(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2716,15 +2666,15 @@ void test_wdb_check_fragmentation_no_vacuum_current_fragmentation_delta(void **s
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2819,15 +2769,15 @@ void test_wdb_check_fragmentation_vacuum_first(void **state)
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -2887,7 +2837,7 @@ void test_wdb_check_fragmentation_vacuum_first(void **state)
 
     will_return(__wrap_time_diff, 2);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '000' database. Time: 2000.000 ms.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '001' database. Time: 2000.000 ms.");
 
     // wdb_get_db_state
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -2945,15 +2895,15 @@ void test_wdb_check_fragmentation_vacuum_current_fragmentation_delta(void **stat
     // wdb_pool_keys
     rb_tree * tree = rbtree_init();
     char *value = strdup("testing");
-    rbtree_insert(tree, "000", value);
+    rbtree_insert(tree, "001", value);
     char** keys = rbtree_keys(tree);
 
     will_return(__wrap_wdb_pool_keys, keys);
 
-    wdb_t *node = wdb_init("000");
+    wdb_t *node = wdb_init("001");
     node->db = (sqlite3 *)1;
     node->transaction = 0;
-    expect_string(__wrap_wdb_pool_get, name, "000");
+    expect_string(__wrap_wdb_pool_get, name, "001");
     will_return(__wrap_wdb_pool_get, node);
 
     // wdb_get_db_state
@@ -3039,7 +2989,7 @@ void test_wdb_check_fragmentation_vacuum_current_fragmentation_delta(void **stat
 
     will_return(__wrap_time_diff, 2);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '000' database. Time: 2000.000 ms.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Vacuum executed on the '001' database. Time: 2000.000 ms.");
 
     // wdb_get_db_state
     will_return(__wrap_sqlite3_prepare_v2, 1);
@@ -3088,49 +3038,14 @@ void test_wdb_check_fragmentation_vacuum_current_fragmentation_delta(void **stat
     wdb_destroy(node);
 }
 
-void test_wdb_set_synchronous_normal_null_errmsg(void ** state) {
-    wdb_t * wdb = wdb_init("000");
-    assert_non_null(wdb);
-    wdb->db = (sqlite3 *)1;
-
-    expect_string(__wrap_sqlite3_exec, sql, "PRAGMA synchronous=1;");
-    will_return(__wrap_sqlite3_exec, NULL);
-    will_return(__wrap_sqlite3_exec, 0);
-
-    int retval = wdb_set_synchronous_normal(wdb);
-
-    assert_int_equal(retval, 0);
-    wdb_destroy(wdb);
-}
-
-void test_wdb_set_synchronous_normal_with_errmsg(void ** state) {
-    wdb_t * wdb = wdb_init("000");
-    assert_non_null(wdb);
-    wdb->db = (sqlite3 *)1;
-
-    expect_string(__wrap_sqlite3_exec, sql, "PRAGMA synchronous=1;");
-    will_return(__wrap_sqlite3_exec, "synchronous ERROR");
-    will_return(__wrap_sqlite3_exec, -1);
-
-    expect_string(__wrap__merror, formatted_msg, "Cannot set synchronous mode: 'synchronous ERROR'");
-
-    int result = wdb_set_synchronous_normal(wdb);
-
-    assert_int_equal(result, -1);
-    wdb_destroy(wdb);
-}
-
-
 int main() {
     const struct CMUnitTest tests[] = {
-        // wdb_open_tasks
-        cmocka_unit_test(test_wdb_open_tasks_pool_success_wdb_in_pool_db_open),
-        cmocka_unit_test(test_wdb_open_tasks_pool_success_wdb_in_pool_db_null),
-        cmocka_unit_test(test_wdb_open_tasks_create_error),
-        cmocka_unit_test(test_wdb_open_tasks_retry_open_error),
         // wdb_open_global
         cmocka_unit_test(test_wdb_open_global_pool_success_wdb_in_pool_db_open),
         cmocka_unit_test(test_wdb_open_global_create_error),
+        // wdb_open_mitre
+        cmocka_unit_test(test_wdb_open_mitre_read_only),
+        cmocka_unit_test(test_wdb_open_mitre_error),
         // wdb_exec_row_stm
         cmocka_unit_test_setup_teardown(test_wdb_exec_row_stmt_multi_column_one_int, setup_wdb, teardown_wdb),
         cmocka_unit_test_setup_teardown(test_wdb_exec_row_stmt_multi_column_multiple_int, setup_wdb, teardown_wdb),
@@ -3217,6 +3132,7 @@ int main() {
         cmocka_unit_test(test_wdb_update_last_vacuum_data_ok_constraint),
         // wdb_check_fragmentation
         cmocka_unit_test(test_wdb_check_fragmentation_node_null),
+        cmocka_unit_test(test_wdb_check_fragmentation_skips_mitre),
         cmocka_unit_test(test_wdb_check_fragmentation_get_state_error),
         cmocka_unit_test(test_wdb_check_fragmentation_get_last_vacuum_data_error),
         cmocka_unit_test(test_wdb_check_fragmentation_commit_error),
@@ -3230,9 +3146,6 @@ int main() {
         cmocka_unit_test(test_wdb_check_fragmentation_no_vacuum_current_fragmentation_delta),
         cmocka_unit_test(test_wdb_check_fragmentation_vacuum_first),
         cmocka_unit_test(test_wdb_check_fragmentation_vacuum_current_fragmentation_delta),
-        // wdb_set_synchronous_normal
-        cmocka_unit_test(test_wdb_set_synchronous_normal_null_errmsg),
-        cmocka_unit_test(test_wdb_set_synchronous_normal_with_errmsg),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

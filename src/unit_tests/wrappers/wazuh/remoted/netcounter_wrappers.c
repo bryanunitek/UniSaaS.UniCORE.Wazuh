@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <shared.h>
-#include <os_net/os_net.h>
+#include "os_net.h"
 #include "netcounter_wrappers.h"
 
 void __wrap_rem_setCounter(int fd, size_t counter) {

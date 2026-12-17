@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -17,8 +17,6 @@
 #endif // WIN32
 
 #include <cJSON.h>
-
-char *__wrap_decode_win_permissions(char *raw_perm);
 
 void __wrap_decode_win_acl_json(cJSON *perms);
 

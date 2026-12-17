@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -13,19 +13,32 @@
 
 #include "shared.h"
 #include "syscheck.h"
+#include "file.h"
 #include "audit_op.h"
 
 #define WHODATA_PERMS (AUDIT_PERM_WRITE | AUDIT_PERM_ATTR)
+// Max number of audisp plugin configurations that audisp_get_candidates() may return. Each extra
+// candidate costs an Auditd restart when it has to be probed, so the list is deliberately short.
+#define MAX_AUDISP_CANDIDATES 2
+
+// Max time to wait for the audisp plugin to create the who-data socket, and how often to look
+#define AUDIT_SOCKET_WAIT_MS 5000
+#define AUDIT_SOCKET_POLL_MS 100
+// Connection attempts before deeming the socket stale
+#define AUDIT_SOCKET_CONNECT_RETRIES 3
+
 #define VERCODE(M,m,p)  ((((unsigned)(M) & 0xFF) << 16) | (((unsigned)(m) & 0xFF) << 8) | ((unsigned)(p) & 0xFF))
 #define AUDIT_HEALTHCHECK_KEY "wazuh_hc"
 #define AUDIT_KEY "wazuh_fim"
 
-typedef struct {
-    char *path;
+typedef struct
+{
+    char* path;
     int pending_removal;
 } whodata_directory_t;
 
-typedef enum audit_key_type {
+typedef enum audit_key_type
+{
     FIM_AUDIT_UNKNOWN_KEY = 0,
     FIM_AUDIT_KEY,
     FIM_AUDIT_HC_KEY,

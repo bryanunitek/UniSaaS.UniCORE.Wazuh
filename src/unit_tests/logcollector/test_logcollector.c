@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,11 +13,11 @@
 #include <cmocka.h>
 #include <stdio.h>
 
-#include "../../headers/shared.h"
-#include "../../logcollector/logcollector.h"
+#include "shared.h"
+#include "logcollector.h"
 #include <math.h>
 #include <pthread.h>
-#include "../../os_crypto/sha1/sha1_op.h"
+#include "sha1_op.h"
 
 #include "../wrappers/common.h"
 #include "../wrappers/wazuh/shared/hash_op_wrappers.h"
@@ -28,9 +28,12 @@
 #include "../wrappers/wazuh/os_crypto/sha1_op_wrappers.h"
 #include "../wrappers/posix/pthread_wrappers.h"
 #include "../wrappers/posix/signal_wrappers.h"
+#include "../wrappers/posix/unistd_wrappers.h"
 
 
 extern OSHash *files_status;
+extern atomic_int_t _startup_completed;
+extern OSHash *msg_queues_table;
 
 bool w_get_hash_context(logreader *lf, EVP_MD_CTX **context, int64_t position);
 ssize_t w_set_to_pos(logreader *lf, long pos, int mode);
@@ -42,6 +45,7 @@ void w_initialize_file_status();
 int w_update_hash_node(char * path, int64_t pos);
 int w_set_to_last_line_read(logreader *lf);
 void free_files_status_data(os_file_status_t *data);
+bool host_ip_in_formats();
 
 // Auxiliar structs
 typedef struct test_logcollector_s {
@@ -87,6 +91,7 @@ static int setup_local_hashmap(void **state) {
 }
 
 static int teardown_local_hashmap(void **state) {
+    atomic_int_set(&_startup_completed, 0);
     if (teardown_hashmap(state) != 0) {
         return 1;
     }
@@ -352,6 +357,10 @@ void test_w_update_file_status_fail_update_add_table_hash(void ** state) {
     expect_value(__wrap_OS_SHA1_Stream, buf, NULL);
     will_return(__wrap_OS_SHA1_Stream, "a7a899f25aeda32989d1029839ef2e594835c211");
 
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, path);
+    will_return(__wrap_OSHash_Get_ex, NULL);
+
     will_return(__wrap_OSHash_Update_ex, 0);
 
     OSHash_Add_ex_check_data = 0;
@@ -372,6 +381,10 @@ void test_w_update_file_status_update_fail_add_OK(void ** state) {
 
     expect_value(__wrap_OS_SHA1_Stream, buf, NULL);
     will_return(__wrap_OS_SHA1_Stream, "a7a899f25aeda32989d1029839ef2e594835c211");
+
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, path);
+    will_return(__wrap_OSHash_Get_ex, NULL);
 
     will_return(__wrap_OSHash_Update_ex, 0);
 
@@ -403,6 +416,10 @@ void test_w_update_file_status_update_OK(void ** state) {
 
     expect_value(__wrap_OS_SHA1_Stream, buf, NULL);
     will_return(__wrap_OS_SHA1_Stream, "a7a899f25aeda32989d1029839ef2e594835c211");
+
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, path);
+    will_return(__wrap_OSHash_Get_ex, NULL);
 
     will_return(__wrap_OSHash_Update_ex, 1);
 
@@ -966,11 +983,10 @@ void test_w_save_file_status_fwrite_error(void ** state) {
     expect_string(__wrap_clearerr, __stream, "test");
 
     expect_value(__wrap_fclose, _File, "test");
-    will_return(__wrap_fclose, 0);
+    will_return(__wrap_fclose, 1);
 
-    // The status file is left untouched
-    expect_string(__wrap_remove, filename, "queue/logcollector/file_status.json.tmp");
-    will_return(__wrap_remove, 0);
+    expect_string(__wrap_unlink, file, "queue/logcollector/file_status.json.tmp");
+    will_return(__wrap_unlink, 0);
 
     w_save_file_status();
 }
@@ -1037,12 +1053,14 @@ void test_w_save_file_status_OK(void ** state) {
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, "test");
 
-    will_return(__wrap_fwrite, strlen("test_1234"));
+    will_return(__wrap_fwrite, 9);
 
     expect_value(__wrap_fclose, _File, "test");
     will_return(__wrap_fclose, 0);
 
-    expect_rename_ex("queue/logcollector/file_status.json.tmp", "queue/logcollector/file_status.json", 0);
+    expect_string(__wrap_rename, __old, "queue/logcollector/file_status.json.tmp");
+    expect_string(__wrap_rename, __new, "queue/logcollector/file_status.json");
+    will_return(__wrap_rename, 0);
 
     w_save_file_status();
 }
@@ -1074,86 +1092,6 @@ void test_w_logcollector_shutdown_releases_macos_and_saves_status(void ** state)
 
     assert_int_equal(macos_log_shutdown, 1);
     macos_log_shutdown = 0;
-}
-
-void test_w_save_file_status_short_write(void ** state) {
-    test_logcollector_t *test_data = *state;
-
-    os_file_status_t * data = test_data->status;
-    OSHashNode *hash_node = test_data->node;
-
-    strcpy(data->hash,"test1234");
-    data->offset = 5;
-
-    hash_node->key = "test";
-    hash_node->data = data;
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    strcpy(macos_log_vault.timestamp,"hi 123");
-    macos_log_vault.settings = "my settings";
-
-    expect_value(__wrap_OSHash_Begin, self, files_status);
-    will_return(__wrap_OSHash_Begin, hash_node);
-
-    will_return(__wrap_cJSON_CreateObject, (cJSON *) 1);
-
-    expect_string(__wrap_cJSON_AddArrayToObject, name, "files");
-    will_return(__wrap_cJSON_AddArrayToObject, (cJSON *) 1);
-
-    will_return(__wrap_cJSON_CreateObject, (cJSON *) 1);
-
-    expect_string(__wrap_cJSON_AddStringToObject, name, "path");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "test");
-    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
-
-    expect_string(__wrap_cJSON_AddStringToObject, name, "hash");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "test1234");
-    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
-
-    expect_string(__wrap_cJSON_AddStringToObject, name, "offset");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "5");
-    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
-
-    expect_function_call(__wrap_cJSON_AddItemToArray);
-    will_return(__wrap_cJSON_AddItemToArray, true);
-
-    expect_value(__wrap_OSHash_Next, self, files_status);
-    will_return(__wrap_OSHash_Next, NULL);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    will_return(__wrap_cJSON_PrintUnformatted, strdup("test_1234"));
-
-    expect_function_call(__wrap_cJSON_Delete);
-
-    expect_string(__wrap_wfopen, path, "queue/logcollector/file_status.json.tmp");
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, "test");
-
-    // A partial write must not replace the status file
-    will_return(__wrap_fwrite, strlen("test_1234") - 1);
-
-    errno = 0;
-    expect_string(__wrap__merror, formatted_msg, "(1110): Could not write file 'queue/logcollector/file_status.json.tmp' due to [(0)-(Success)].");
-
-    expect_function_call(__wrap_clearerr);
-    expect_string(__wrap_clearerr, __stream, "test");
-
-    expect_value(__wrap_fclose, _File, "test");
-    will_return(__wrap_fclose, 0);
-
-    expect_string(__wrap_remove, filename, "queue/logcollector/file_status.json.tmp");
-    will_return(__wrap_remove, 0);
-
-    w_save_file_status();
 }
 
 void test_w_save_file_status_fclose_error(void ** state) {
@@ -1218,92 +1156,16 @@ void test_w_save_file_status_fclose_error(void ** state) {
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, "test");
 
-    will_return(__wrap_fwrite, strlen("test_1234"));
+    will_return(__wrap_fwrite, 9);
 
-    // A failed flush on close must not replace the status file
     expect_value(__wrap_fclose, _File, "test");
     will_return(__wrap_fclose, EOF);
 
-    errno = 0;
-    expect_string(__wrap__merror, formatted_msg, "(1110): Could not write file 'queue/logcollector/file_status.json.tmp' due to [(0)-(Success)].");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Could not close file 'queue/logcollector/file_status.json.tmp': Success");
 
-    expect_string(__wrap_remove, filename, "queue/logcollector/file_status.json.tmp");
-    will_return(__wrap_remove, 0);
-
-    w_save_file_status();
-}
-
-void test_w_save_file_status_rename_error(void ** state) {
-    test_logcollector_t *test_data = *state;
-
-    os_file_status_t * data = test_data->status;
-    OSHashNode *hash_node = test_data->node;
-
-    strcpy(data->hash,"test1234");
-    data->offset = 5;
-
-    hash_node->key = "test";
-    hash_node->data = data;
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    strcpy(macos_log_vault.timestamp,"hi 123");
-    macos_log_vault.settings = "my settings";
-
-    expect_value(__wrap_OSHash_Begin, self, files_status);
-    will_return(__wrap_OSHash_Begin, hash_node);
-
-    will_return(__wrap_cJSON_CreateObject, (cJSON *) 1);
-
-    expect_string(__wrap_cJSON_AddArrayToObject, name, "files");
-    will_return(__wrap_cJSON_AddArrayToObject, (cJSON *) 1);
-
-    will_return(__wrap_cJSON_CreateObject, (cJSON *) 1);
-
-    expect_string(__wrap_cJSON_AddStringToObject, name, "path");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "test");
-    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
-
-    expect_string(__wrap_cJSON_AddStringToObject, name, "hash");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "test1234");
-    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
-
-    expect_string(__wrap_cJSON_AddStringToObject, name, "offset");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "5");
-    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
-
-    expect_function_call(__wrap_cJSON_AddItemToArray);
-    will_return(__wrap_cJSON_AddItemToArray, true);
-
-    expect_value(__wrap_OSHash_Next, self, files_status);
-    will_return(__wrap_OSHash_Next, NULL);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    will_return(__wrap_cJSON_PrintUnformatted, strdup("test_1234"));
-
-    expect_function_call(__wrap_cJSON_Delete);
-
-    expect_string(__wrap_wfopen, path, "queue/logcollector/file_status.json.tmp");
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, "test");
-
-    will_return(__wrap_fwrite, strlen("test_1234"));
-
-    expect_value(__wrap_fclose, _File, "test");
-    will_return(__wrap_fclose, 0);
-
-    expect_rename_ex("queue/logcollector/file_status.json.tmp", "queue/logcollector/file_status.json", -1);
-
-    expect_string(__wrap_remove, filename, "queue/logcollector/file_status.json.tmp");
-    will_return(__wrap_remove, 0);
+    expect_string(__wrap_unlink, file, "queue/logcollector/file_status.json.tmp");
+    will_return(__wrap_unlink, 0);
 
     w_save_file_status();
 }
@@ -2637,6 +2499,7 @@ void test_w_set_to_last_line_read_OSHash_Get_ex_fail(void ** state) {
     logreader log_reader = {.fp = (FILE *)1, .file = "test"};
 
     test_position = &position_stack;
+    atomic_int_set(&_startup_completed, 0);
 
     expect_function_call(__wrap_pthread_rwlock_wrlock);
     expect_function_call(__wrap_pthread_rwlock_unlock);
@@ -2651,7 +2514,6 @@ void test_w_set_to_last_line_read_OSHash_Get_ex_fail(void ** state) {
     will_return(__wrap_OSHash_Get_ex, NULL);
 
     //w_set_pos
-    long pos = 0;
     int mode = OS_BINARY;
 
     expect_any(__wrap_w_fseek, x);
@@ -2661,10 +2523,6 @@ void test_w_set_to_last_line_read_OSHash_Get_ex_fail(void ** state) {
     expect_value(__wrap_w_ftell, x, 1);
     will_return(__wrap_w_ftell, 1);
 
-    expect_value(__wrap_w_ftell, x, 1);
-    will_return(__wrap_w_ftell, 1);
-
-
     //w_update_hash_node
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, log_reader.file);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
@@ -2673,6 +2531,164 @@ void test_w_set_to_last_line_read_OSHash_Get_ex_fail(void ** state) {
     will_return(__wrap_OS_SHA1_File_Nbytes, 1);
 
     will_return(__wrap_OSHash_Update_ex, 1);
+
+    int ret = w_set_to_last_line_read(&log_reader);
+
+    assert_int_equal(ret, 0);
+}
+
+/* Runtime case: _startup_completed == 1, no bookmark → SEEK_SET (read from beginning) */
+void test_w_set_to_last_line_read_no_bookmark_runtime(void ** state) {
+    fpos_t position_stack = {.__pos = 1};
+    logreader log_reader = {.fp = (FILE *)1, .file = "test"};
+
+    test_position = &position_stack;
+
+    atomic_int_set(&_startup_completed, 1);
+
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+    os_file_status_t * data;
+    os_malloc(sizeof(os_file_status_t), data);
+    data->context = EVP_MD_CTX_new();
+
+    __real_OSHash_Add_ex(mock_hashmap, log_reader.file, data);
+
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, "test");
+    will_return(__wrap_OSHash_Get_ex, NULL);
+
+    // Expect debug message for runtime discovery
+    expect_string(__wrap__mdebug1, formatted_msg,
+        "New file 'test' discovered at runtime with no bookmark. Reading from beginning.");
+
+    //w_set_pos (SEEK_SET: runtime, no bookmark — read from beginning)
+    long pos = 0;
+    int mode = OS_BINARY;
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 0);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_value(__wrap_w_ftell, x, 1);
+    will_return(__wrap_w_ftell, 0);
+
+    //w_update_hash_node with offset 0 (beginning of file)
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, log_reader.file);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 0);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "32bb98743e298dee0a654a654765c765d765ae80");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    will_return(__wrap_OSHash_Update_ex, 1);
+
+    int ret = w_set_to_last_line_read(&log_reader);
+
+    assert_int_equal(ret, 0);
+}
+
+/* Runtime case: _startup_completed == 1, no bookmark, w_update_hash_node fails */
+void test_w_set_to_last_line_read_no_bookmark_runtime_hash_error(void ** state) {
+    fpos_t position_stack = {.__pos = 1};
+    logreader log_reader = {.fp = (FILE *)1, .file = "test"};
+
+    test_position = &position_stack;
+
+    atomic_int_set(&_startup_completed, 1);
+
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+    os_file_status_t * data;
+    os_malloc(sizeof(os_file_status_t), data);
+    data->context = EVP_MD_CTX_new();
+
+    __real_OSHash_Add_ex(mock_hashmap, log_reader.file, data);
+
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, "test");
+    will_return(__wrap_OSHash_Get_ex, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg,
+        "New file 'test' discovered at runtime with no bookmark. Reading from beginning.");
+
+    //w_set_pos (SEEK_SET)
+    int mode = OS_BINARY;
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 0);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_value(__wrap_w_ftell, x, 1);
+    will_return(__wrap_w_ftell, 0);
+
+    //w_update_hash_node fails
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, log_reader.file);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 0);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "32bb98743e298dee0a654a654765c765d765ae80");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    will_return(__wrap_OSHash_Update_ex, 0);
+
+    expect_value(__wrap_OSHash_Add_ex, self, files_status);
+    expect_string(__wrap_OSHash_Add_ex, key, log_reader.file);
+    will_return(__wrap_OSHash_Add_ex, 0);
+
+    expect_string(__wrap__merror, formatted_msg,
+        "(1299): Failure to update 'test' to 'file_status' hash table");
+
+    int ret = w_set_to_last_line_read(&log_reader);
+
+    assert_int_equal(ret, 0);
+}
+
+/* Startup case: _startup_completed == 0, no bookmark, w_update_hash_node fails */
+void test_w_set_to_last_line_read_no_bookmark_startup_hash_error(void ** state) {
+    fpos_t position_stack = {.__pos = 1};
+    logreader log_reader = {.fp = (FILE *)1, .file = "test"};
+
+    test_position = &position_stack;
+
+    atomic_int_set(&_startup_completed, 0);
+
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+    os_file_status_t * data;
+    os_malloc(sizeof(os_file_status_t), data);
+    data->context = EVP_MD_CTX_new();
+
+    __real_OSHash_Add_ex(mock_hashmap, log_reader.file, data);
+
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, "test");
+    will_return(__wrap_OSHash_Get_ex, NULL);
+
+    //w_set_pos (SEEK_END: startup)
+    int mode = OS_BINARY;
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 0);
+    will_return(__wrap_w_fseek, 0);
+
+    // w_ftell called once inside w_set_to_pos; return value used as end_pos
+    expect_value(__wrap_w_ftell, x, 1);
+    will_return(__wrap_w_ftell, 100);
+
+    //w_update_hash_node fails
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, log_reader.file);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 100);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "32bb98743e298dee0a654a654765c765d765ae80");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    will_return(__wrap_OSHash_Update_ex, 0);
+
+    expect_value(__wrap_OSHash_Add_ex, self, files_status);
+    expect_string(__wrap_OSHash_Add_ex, key, log_reader.file);
+    will_return(__wrap_OSHash_Add_ex, 0);
+
+    expect_string(__wrap__merror, formatted_msg,
+        "(1299): Failure to update 'test' to 'file_status' hash table");
 
     int ret = w_set_to_last_line_read(&log_reader);
 
@@ -3317,6 +3333,325 @@ void check_ignore_and_restrict_restricted(void ** state) {
     assert_true(ret);
 }
 
+/* w_msg_queue_push */
+
+static void init_msg_queue_push(w_msg_queue_t * msg_queue, logtarget * target, socket_forwarder * forwarder, size_t size) {
+    memset(msg_queue, 0, sizeof(*msg_queue));
+    memset(forwarder, 0, sizeof(*forwarder));
+    forwarder->name = "test_target";
+    target->log_socket = forwarder;
+    target->format = NULL;
+    msg_queue->msg_queue = queue_init(size);
+    w_mutex_init(&msg_queue->mutex, NULL);
+    w_cond_init(&msg_queue->available, NULL);
+}
+
+static void free_msg_queue_push(w_msg_queue_t * msg_queue) {
+    w_message_t * message;
+
+    while (message = (w_message_t *) queue_pop(msg_queue->msg_queue), message) {
+        free(message->buffer);
+        free(message);
+    }
+    queue_free(msg_queue->msg_queue);
+    w_mutex_destroy(&msg_queue->mutex);
+    w_cond_destroy(&msg_queue->available);
+}
+
+static void drop_one_line(w_msg_queue_t * msg_queue, logtarget * target) {
+    expect_string(__wrap__mdebug2, formatted_msg, "Discarding log line for target 'test_target'");
+    assert_int_equal(w_msg_queue_push(msg_queue, "b", NULL, 2, target, 0), -1);
+}
+
+static void free_one_message(w_msg_queue_t * msg_queue) {
+    w_message_t * message = (w_message_t *) queue_pop(msg_queue->msg_queue);
+
+    assert_non_null(message);
+    free(message->buffer);
+    free(message);
+}
+
+void test_w_msg_queue_push_recovery_summary_after_burst(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    int i;
+
+    init_msg_queue_push(&msg_queue, &target, &forwarder, 2);
+
+    assert_int_equal(w_msg_queue_push(&msg_queue, "a", NULL, 2, &target, 0), 0);
+
+    // last_warned == 0 after memset, so the first drop warns immediately
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'test_target' message queue is full (2). 1 log line(s) lost since the last warning.");
+    drop_one_line(&msg_queue, &target);
+    assert_int_not_equal(msg_queue.last_warned, 0);
+
+    for (i = 0; i < 4; i++) {
+        drop_one_line(&msg_queue, &target);
+    }
+    assert_int_equal(msg_queue.dropped_since_warning, 4);
+
+    // Recovery within the interval of the last warning stays silent and keeps counting
+    free_one_message(&msg_queue);
+    assert_int_equal(w_msg_queue_push(&msg_queue, "c", NULL, 2, &target, 0), 0);
+    assert_int_equal(msg_queue.dropped_since_warning, 4);
+
+    // Once the interval elapsed, the next accepted line reports the accumulated count
+    msg_queue.last_warned = time(NULL) - 61;
+    free_one_message(&msg_queue);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'test_target' message queue accepting lines again. 4 log line(s) lost since the last warning.");
+    assert_int_equal(w_msg_queue_push(&msg_queue, "d", NULL, 2, &target, 0), 0);
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+    assert_true(time(NULL) - msg_queue.last_warned < 5);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_msg_queue_push_second_episode_rate_limited(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    time_t warned;
+
+    init_msg_queue_push(&msg_queue, &target, &forwarder, 2);
+
+    assert_int_equal(w_msg_queue_push(&msg_queue, "a", NULL, 2, &target, 0), 0);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'test_target' message queue is full (2). 1 log line(s) lost since the last warning.");
+    drop_one_line(&msg_queue, &target);
+    warned = msg_queue.last_warned;
+
+    // Second episode inside the interval: no warning, last_warned is not refreshed
+    free_one_message(&msg_queue);
+    assert_int_equal(w_msg_queue_push(&msg_queue, "c", NULL, 2, &target, 0), 0);
+    drop_one_line(&msg_queue, &target);
+    drop_one_line(&msg_queue, &target);
+    assert_int_equal(msg_queue.dropped_since_warning, 2);
+    assert_int_equal(msg_queue.last_warned, warned);
+
+    // After the interval the "queue is full" warning fires again with the accumulated count
+    msg_queue.last_warned = time(NULL) - 61;
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'test_target' message queue is full (2). 3 log line(s) lost since the last warning.");
+    drop_one_line(&msg_queue, &target);
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+    assert_true(time(NULL) - msg_queue.last_warned < 5);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+static void * push_after_delay(void * arg) {
+    w_msg_queue_t * msg_queue = arg;
+    logtarget target;
+    socket_forwarder forwarder;
+
+    memset(&forwarder, 0, sizeof(forwarder));
+    forwarder.name = "test_target";
+    target.log_socket = &forwarder;
+    target.format = NULL;
+
+    sleep(3);
+    w_msg_queue_push(msg_queue, "z", NULL, 2, &target, 0);
+    return NULL;
+}
+
+static void pop_with_pending_drops(time_t age, const char * expected_warning) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    pthread_t thread;
+    w_message_t * message;
+
+    init_msg_queue_push(&msg_queue, &target, &forwarder, 4);
+    msg_queue.target_name = "test_target";
+    msg_queue.dropped_since_warning = 7;
+    msg_queue.last_warned = time(NULL) - age;
+
+    expect_string(__wrap__mwarn, formatted_msg, expected_warning);
+    assert_int_equal(pthread_create(&thread, NULL, push_after_delay, &msg_queue), 0);
+
+    // The queue is empty: the consumer reports the pending drops itself, then blocks until a line arrives
+    message = w_msg_queue_pop(&msg_queue);
+    pthread_join(thread, NULL);
+
+    assert_non_null(message);
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+    free(message->buffer);
+    free(message);
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_msg_queue_pop_reports_pending_drops_when_drained(void ** state) {
+    pop_with_pending_drops(61, "Target 'test_target' message queue accepting lines again. 7 log line(s) lost since the last warning.");
+}
+
+void test_w_msg_queue_pop_waits_for_interval_before_reporting(void ** state) {
+    time_t start = time(NULL);
+
+    // 58 s into the interval: the consumer sleeps ~2 s, reports, and only then receives the pushed line
+    pop_with_pending_drops(58, "Target 'test_target' message queue accepting lines again. 7 log line(s) lost since the last warning.");
+    assert_true(time(NULL) - start >= 1);
+}
+
+void test_w_msg_queue_push_no_summary_without_drops(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+
+    init_msg_queue_push(&msg_queue, &target, &forwarder, 4);
+
+    assert_int_equal(w_msg_queue_push(&msg_queue, "a", NULL, 2, &target, 0), 0);
+    assert_int_equal(w_msg_queue_push(&msg_queue, "b", NULL, 2, &target, 0), 0);
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+/* host_ip_in_formats */
+
+static logreader * host_ip_logff_bak;
+static logreader_glob * host_ip_globs_bak;
+
+static int setup_host_ip_formats(void ** state) {
+    host_ip_logff_bak = logff;
+    host_ip_globs_bak = globs;
+    logff = NULL;
+    globs = NULL;
+    return 0;
+}
+
+static int teardown_host_ip_formats(void ** state) {
+    logff = host_ip_logff_bak;
+    globs = host_ip_globs_bak;
+    return 0;
+}
+
+void test_host_ip_in_formats_no_localfiles(void ** state) {
+    assert_false(host_ip_in_formats());
+}
+
+void test_host_ip_in_formats_not_used(void ** state) {
+    outformat plain = { .target = NULL, .format = "$(hostname) $(location): $(log)" };
+    outformat * formats[] = { &plain, NULL };
+    logreader gfiles[] = { { .file = NULL, .logformat = "syslog", .out_format = formats } };
+    logreader files[] = {
+        { .file = "/var/log/a.log", .logformat = "syslog" },
+        { .file = "/var/log/b.log", .logformat = "syslog", .out_format = formats },
+        { .logformat = NULL }
+    };
+    logreader_glob glob_list[] = { { .gpath = "/var/log/*.txt", .gfiles = gfiles }, { .gpath = NULL } };
+
+    logff = files;
+    globs = glob_list;
+
+    assert_false(host_ip_in_formats());
+}
+
+void test_host_ip_in_formats_file(void ** state) {
+    outformat plain = { .target = NULL, .format = "$(log)" };
+    outformat with_ip = { .target = "custom", .format = "$(host_ip) $(log)" };
+    outformat * formats[] = { &plain, &with_ip, NULL };
+    logreader files[] = {
+        { .file = "/var/log/a.log", .logformat = "syslog" },
+        { .file = "/var/log/b.log", .logformat = "syslog", .out_format = formats },
+        { .logformat = NULL }
+    };
+
+    logff = files;
+
+    assert_true(host_ip_in_formats());
+}
+
+// LogCollectorStart() clears the file of command entries before the formats are checked.
+void test_host_ip_in_formats_after_command(void ** state) {
+    outformat with_ip = { .target = NULL, .format = "$(host_ip) $(log)" };
+    outformat * formats[] = { &with_ip, NULL };
+    logreader files[] = {
+        { .file = NULL, .logformat = "command", .command = "df -P" },
+        { .file = NULL, .logformat = "full_command", .command = "last -n 20" },
+        { .file = "/var/log/b.log", .logformat = "syslog", .out_format = formats },
+        { .logformat = NULL }
+    };
+
+    logff = files;
+
+    assert_true(host_ip_in_formats());
+}
+
+void test_host_ip_in_formats_glob(void ** state) {
+    outformat with_ip = { .target = NULL, .format = "ip: $(host_ip)" };
+    outformat * formats[] = { &with_ip, NULL };
+    logreader gfiles[] = { { .file = NULL, .logformat = "syslog", .out_format = formats } };
+    logreader files[] = { { .file = "/var/log/a.log", .logformat = "syslog" }, { .logformat = NULL } };
+    logreader_glob glob_list[] = { { .gpath = "/var/log/*.txt", .gfiles = gfiles }, { .gpath = NULL } };
+
+    logff = files;
+    globs = glob_list;
+
+    assert_true(host_ip_in_formats());
+}
+
+/* w_create_output_threads */
+
+int __wrap_CreateThread(void * (*function_pointer)(void *), void *data) {
+    check_expected_ptr(function_pointer);
+    check_expected_ptr(data);
+    return 1;
+}
+
+static void expect_output_thread(const char * target) {
+    expect_value(__wrap_CreateThread, function_pointer, w_output_thread);
+    expect_string(__wrap_CreateThread, data, target);
+}
+
+// Fake target queue table. It lives in static storage and the setup/teardown pair
+// swaps it in and out of msg_queues_table: cmocka runs the teardown even when a
+// check fails and longjmps out of the test, so the global is always restored.
+#define OUTPUT_THREADS_ROWS 37
+static OSHashNode * output_threads_rows[OUTPUT_THREADS_ROWS + 1];
+static OSHash output_threads_table = { .rows = OUTPUT_THREADS_ROWS, .table = output_threads_rows };
+static OSHash * output_threads_table_bak;
+
+static int setup_output_threads(void ** state) {
+    memset(output_threads_rows, 0, sizeof(output_threads_rows));
+    output_threads_table_bak = msg_queues_table;
+    msg_queues_table = &output_threads_table;
+    return 0;
+}
+
+static int teardown_output_threads(void ** state) {
+    msg_queues_table = output_threads_table_bak;
+    memset(output_threads_rows, 0, sizeof(output_threads_rows));
+    return 0;
+}
+
+void test_w_create_output_threads_chained_targets(void ** state) {
+    // Two targets sharing a bucket (the second one added is chained at the head)
+    // plus one alone in another bucket: each one needs its own sender thread.
+    static OSHashNode agent;
+    static OSHashNode sock_b;
+    static OSHashNode sock_c;
+
+    agent = (OSHashNode){ .key = "agent", .prev = &sock_b };
+    sock_b = (OSHashNode){ .key = "sock_b", .next = &agent };
+    sock_c = (OSHashNode){ .key = "sock_c" };
+    output_threads_rows[3] = &sock_b;
+    output_threads_rows[10] = &sock_c;
+
+    expect_output_thread("sock_b");
+    expect_output_thread("agent");
+    expect_output_thread("sock_c");
+
+    w_create_output_threads();
+}
+
+void test_w_create_output_threads_empty_table(void ** state) {
+    // No CreateThread call expected.
+    w_create_output_threads();
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         // Test w_get_hash_context
@@ -3354,11 +3689,9 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_save_file_status_str_NULL, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_save_file_status_wfopen_error, setup_log_context, teardown_log_context),
         cmocka_unit_test_setup_teardown(test_w_save_file_status_fwrite_error, setup_log_context, teardown_log_context),
+        cmocka_unit_test_setup_teardown(test_w_save_file_status_fclose_error, setup_log_context, teardown_log_context),
         cmocka_unit_test_setup_teardown(test_w_save_file_status_OK, setup_log_context, teardown_log_context),
         cmocka_unit_test_setup_teardown(test_w_logcollector_shutdown_releases_macos_and_saves_status, setup_local_hashmap, teardown_local_hashmap),
-        cmocka_unit_test_setup_teardown(test_w_save_file_status_short_write, setup_log_context, teardown_log_context),
-        cmocka_unit_test_setup_teardown(test_w_save_file_status_fclose_error, setup_log_context, teardown_log_context),
-        cmocka_unit_test_setup_teardown(test_w_save_file_status_rename_error, setup_log_context, teardown_log_context),
 
         // Test w_load_files_status
         cmocka_unit_test(test_w_load_files_status_empty_array),
@@ -3406,6 +3739,9 @@ int main(void) {
         // Test w_set_to_last_line_read
         cmocka_unit_test(test_w_set_to_last_line_read_null_reader),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_OSHash_Get_ex_fail, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_no_bookmark_runtime, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_no_bookmark_runtime_hash_error, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_no_bookmark_startup_hash_error, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test(test_w_set_to_last_line_read_fstat_fail),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_OS_SHA1_File_Nbytes_fail, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_diferent_file, setup_local_hashmap, teardown_local_hashmap),
@@ -3441,7 +3777,25 @@ int main(void) {
         cmocka_unit_test_setup_teardown(check_ignore_and_restrict_not_ignored, setup_regex, teardown_regex),
         cmocka_unit_test_setup_teardown(check_ignore_and_restrict_ignored, setup_regex, teardown_regex),
         cmocka_unit_test_setup_teardown(check_ignore_and_restrict_not_restricted, setup_regex, teardown_regex),
-        cmocka_unit_test_setup_teardown(check_ignore_and_restrict_restricted, setup_regex, teardown_regex)
+        cmocka_unit_test_setup_teardown(check_ignore_and_restrict_restricted, setup_regex, teardown_regex),
+
+        // Test w_msg_queue_push
+        cmocka_unit_test(test_w_msg_queue_push_recovery_summary_after_burst),
+        cmocka_unit_test(test_w_msg_queue_push_second_episode_rate_limited),
+        cmocka_unit_test(test_w_msg_queue_pop_reports_pending_drops_when_drained),
+        cmocka_unit_test(test_w_msg_queue_pop_waits_for_interval_before_reporting),
+        cmocka_unit_test(test_w_msg_queue_push_no_summary_without_drops),
+
+        // Test host_ip_in_formats
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_no_localfiles, setup_host_ip_formats, teardown_host_ip_formats),
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_not_used, setup_host_ip_formats, teardown_host_ip_formats),
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_file, setup_host_ip_formats, teardown_host_ip_formats),
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_after_command, setup_host_ip_formats, teardown_host_ip_formats),
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_glob, setup_host_ip_formats, teardown_host_ip_formats),
+
+        // Test w_create_output_threads
+        cmocka_unit_test_setup_teardown(test_w_create_output_threads_chained_targets, setup_output_threads, teardown_output_threads),
+        cmocka_unit_test_setup_teardown(test_w_create_output_threads_empty_table, setup_output_threads, teardown_output_threads)
 
     };
 

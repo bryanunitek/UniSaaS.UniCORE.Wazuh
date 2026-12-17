@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,12 +13,13 @@
 #include <cmocka.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "shared.h"
 #include "../wrappers/common.h"
 #include "../wrappers/libc/stdio_wrappers.h"
 #include "../wrappers/wazuh/shared/binaries_op_wrappers.h"
-#include "../headers/version_op.h"
+#include "version_op.h"
 
 /* setup/teardowns */
 static int setup_group(void **state) {
@@ -2110,431 +2111,6 @@ void test_get_unix_version_fail_os_release_uname_darwin_no_key(void **state)
     assert_string_equal(ret->sysname, "Linux");
 }
 
-void test_get_unix_version_fail_os_release_uname_sunos(void **state)
-{
-    (void) state;
-    os_info *ret;
-
-    // Fail to open /etc/os-release
-    expect_string(__wrap_wfopen, path, "/etc/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /usr/lib/os-release
-    expect_string(__wrap_wfopen, path, "/usr/lib/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/centos-release
-    expect_string(__wrap_wfopen, path, "/etc/centos-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/fedora-release
-    expect_string(__wrap_wfopen, path, "/etc/fedora-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/redhat-release
-    expect_string(__wrap_wfopen, path, "/etc/redhat-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/arch-release
-    expect_string(__wrap_wfopen, path, "/etc/arch-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/gentoo-release
-    expect_string(__wrap_wfopen, path, "/etc/gentoo-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/SuSE-release
-    expect_string(__wrap_wfopen, path, "/etc/SuSE-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/lsb-release
-    expect_string(__wrap_wfopen, path, "/etc/lsb-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/debian_version
-    expect_string(__wrap_wfopen, path, "/etc/debian_version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/slackware-version
-    expect_string(__wrap_wfopen, path, "/etc/slackware-version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/alpine-release
-    expect_string(__wrap_wfopen, path, "/etc/alpine-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // uname
-    char *uname_path = NULL;
-    os_strdup("/path/to/uname", uname_path);
-    expect_string(__wrap_get_binary_path, command, "uname");
-    will_return(__wrap_get_binary_path, uname_path);
-    will_return(__wrap_get_binary_path, 0);
-
-    expect_string(__wrap_popen, command, "/path/to/uname");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "SunOS\n");
-
-    // Open /etc/release
-    expect_string(__wrap_wfopen, path, "/etc/release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "Oracle Solaris 11.1 SPARC");
-
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 1);
-
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-    ret = get_unix_version();
-    *state = ret;
-
-    assert_non_null(ret);
-    assert_string_equal(ret->os_name, "SunOS");
-    assert_string_equal(ret->os_major, "11");
-    assert_string_equal(ret->os_minor, "1");
-    assert_string_equal(ret->os_version, "11.1");
-    assert_string_equal(ret->os_platform, "sunos");
-    assert_string_equal(ret->sysname, "Linux");
-}
-
-// Scenario two: The content of /etc/release is Solaris 10 x/y ...
-void test_get_unix_version_fail_os_release_uname_sunos_10_scenario_one(void **state)
-{
-    (void) state;
-    os_info *ret;
-
-    // Fail to open /etc/os-release
-    expect_string(__wrap_wfopen, path, "/etc/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /usr/lib/os-release
-    expect_string(__wrap_wfopen, path, "/usr/lib/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/centos-release
-    expect_string(__wrap_wfopen, path, "/etc/centos-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/fedora-release
-    expect_string(__wrap_wfopen, path, "/etc/fedora-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/redhat-release
-    expect_string(__wrap_wfopen, path, "/etc/redhat-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/arch-release
-    expect_string(__wrap_wfopen, path, "/etc/arch-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/gentoo-release
-    expect_string(__wrap_wfopen, path, "/etc/gentoo-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/SuSE-release
-    expect_string(__wrap_wfopen, path, "/etc/SuSE-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/lsb-release
-    expect_string(__wrap_wfopen, path, "/etc/lsb-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/debian_version
-    expect_string(__wrap_wfopen, path, "/etc/debian_version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/slackware-version
-    expect_string(__wrap_wfopen, path, "/etc/slackware-version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/alpine-release
-    expect_string(__wrap_wfopen, path, "/etc/alpine-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // uname
-    char *uname_path = NULL;
-    os_strdup("/path/to/uname", uname_path);
-    expect_string(__wrap_get_binary_path, command, "uname");
-    will_return(__wrap_get_binary_path, uname_path);
-    will_return(__wrap_get_binary_path, 0);
-
-    expect_string(__wrap_popen, command, "/path/to/uname");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "SunOS\n");
-
-    // Open /etc/release
-    expect_string(__wrap_wfopen, path, "/etc/release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "Solaris 10 1/13");
-
-
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 1);
-
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-    ret = get_unix_version();
-    *state = ret;
-
-    assert_non_null(ret);
-    assert_string_equal(ret->os_name, "SunOS");
-    assert_string_equal(ret->os_major, "10");
-    assert_string_equal(ret->os_version, "10");
-    assert_string_equal(ret->os_platform, "sunos");
-    assert_string_equal(ret->sysname, "Linux");
-}
-
-// Scenario two: The content of /etc/release is Oracle Solaris 10 x/y ...
-void test_get_unix_version_fail_os_release_uname_sunos_10_scenario_two(void **state)
-{
-    (void) state;
-    os_info *ret;
-
-    // Fail to open /etc/os-release
-    expect_string(__wrap_wfopen, path, "/etc/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /usr/lib/os-release
-    expect_string(__wrap_wfopen, path, "/usr/lib/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/centos-release
-    expect_string(__wrap_wfopen, path, "/etc/centos-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/fedora-release
-    expect_string(__wrap_wfopen, path, "/etc/fedora-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/redhat-release
-    expect_string(__wrap_wfopen, path, "/etc/redhat-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/arch-release
-    expect_string(__wrap_wfopen, path, "/etc/arch-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/gentoo-release
-    expect_string(__wrap_wfopen, path, "/etc/gentoo-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/SuSE-release
-    expect_string(__wrap_wfopen, path, "/etc/SuSE-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/lsb-release
-    expect_string(__wrap_wfopen, path, "/etc/lsb-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/debian_version
-    expect_string(__wrap_wfopen, path, "/etc/debian_version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/slackware-version
-    expect_string(__wrap_wfopen, path, "/etc/slackware-version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/alpine-release
-    expect_string(__wrap_wfopen, path, "/etc/alpine-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // uname
-    char *uname_path = NULL;
-    os_strdup("/path/to/uname", uname_path);
-    expect_string(__wrap_get_binary_path, command, "uname");
-    will_return(__wrap_get_binary_path, uname_path);
-    will_return(__wrap_get_binary_path, 0);
-
-    expect_string(__wrap_popen, command, "/path/to/uname");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "SunOS\n");
-
-    // Open /etc/release
-    expect_string(__wrap_wfopen, path, "/etc/release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "Oracle Solaris 10 1/13");
-
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 1);
-
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-    ret = get_unix_version();
-    *state = ret;
-
-    assert_non_null(ret);
-    assert_string_equal(ret->os_name, "SunOS");
-    assert_string_equal(ret->os_major, "10");
-    assert_string_equal(ret->os_version, "10");
-    assert_string_equal(ret->os_platform, "sunos");
-    assert_string_equal(ret->sysname, "Linux");
-}
-
-void test_get_unix_version_fail_os_release_uname_hp_ux(void **state)
-{
-    (void) state;
-    os_info *ret;
-
-    // Fail to open /etc/os-release
-    expect_string(__wrap_wfopen, path, "/etc/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /usr/lib/os-release
-    expect_string(__wrap_wfopen, path, "/usr/lib/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/centos-release
-    expect_string(__wrap_wfopen, path, "/etc/centos-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/fedora-release
-    expect_string(__wrap_wfopen, path, "/etc/fedora-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/redhat-release
-    expect_string(__wrap_wfopen, path, "/etc/redhat-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/arch-release
-    expect_string(__wrap_wfopen, path, "/etc/arch-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/gentoo-release
-    expect_string(__wrap_wfopen, path, "/etc/gentoo-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/SuSE-release
-    expect_string(__wrap_wfopen, path, "/etc/SuSE-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/lsb-release
-    expect_string(__wrap_wfopen, path, "/etc/lsb-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/debian_version
-    expect_string(__wrap_wfopen, path, "/etc/debian_version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/slackware-version
-    expect_string(__wrap_wfopen, path, "/etc/slackware-version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/alpine-release
-    expect_string(__wrap_wfopen, path, "/etc/alpine-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // uname
-    char *uname_path = NULL;
-    os_strdup("/path/to/uname", uname_path);
-    expect_string(__wrap_get_binary_path, command, "uname");
-    will_return(__wrap_get_binary_path, uname_path);
-    will_return(__wrap_get_binary_path, 0);
-
-    expect_string(__wrap_popen, command, "/path/to/uname");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "HP-UX\n");
-
-    // uname - r
-    expect_string(__wrap_popen, command, "/path/to/uname -r");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "B.3.5");
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-    ret = get_unix_version();
-    *state = ret;
-
-    assert_non_null(ret);
-    assert_string_equal(ret->os_name, "HP-UX");
-    assert_string_equal(ret->os_major, "3");
-    assert_string_equal(ret->os_minor, "5");
-    assert_string_equal(ret->os_version, "3.5");
-    assert_string_equal(ret->os_platform, "hp-ux");
-    assert_string_equal(ret->sysname, "Linux");
-}
-
 void test_get_unix_version_fail_os_release_uname_bsd(void **state)
 {
     (void) state;
@@ -2744,118 +2320,6 @@ void test_get_unix_version_zscaler(void **state)
     assert_string_equal(ret->os_platform, "bsd");
 }
 
-void test_get_unix_version_fail_os_release_uname_aix(void **state)
-{
-    (void) state;
-    os_info *ret;
-
-    // Fail to open /etc/os-release
-    expect_string(__wrap_wfopen, path, "/etc/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /usr/lib/os-release
-    expect_string(__wrap_wfopen, path, "/usr/lib/os-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/centos-release
-    expect_string(__wrap_wfopen, path, "/etc/centos-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/fedora-release
-    expect_string(__wrap_wfopen, path, "/etc/fedora-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/redhat-release
-    expect_string(__wrap_wfopen, path, "/etc/redhat-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/arch-release
-    expect_string(__wrap_wfopen, path, "/etc/arch-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/gentoo-release
-    expect_string(__wrap_wfopen, path, "/etc/gentoo-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/SuSE-release
-    expect_string(__wrap_wfopen, path, "/etc/SuSE-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/lsb-release
-    expect_string(__wrap_wfopen, path, "/etc/lsb-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/debian_version
-    expect_string(__wrap_wfopen, path, "/etc/debian_version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/slackware-version
-    expect_string(__wrap_wfopen, path, "/etc/slackware-version");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // Fail to open /etc/alpine-release
-    expect_string(__wrap_wfopen, path, "/etc/alpine-release");
-    expect_string(__wrap_wfopen, mode, "r");
-    will_return(__wrap_wfopen, 0);
-
-    // uname
-    char *uname_path = NULL;
-    os_strdup("/path/to/uname", uname_path);
-    expect_string(__wrap_get_binary_path, command, "uname");
-    will_return(__wrap_get_binary_path, uname_path);
-    will_return(__wrap_get_binary_path, 0);
-
-    expect_string(__wrap_popen, command, "/path/to/uname");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "AIX\n");
-
-    // oslevel
-    char *oslevel_path = NULL;
-    os_strdup("/path/to/oslevel", oslevel_path);
-    expect_string(__wrap_get_binary_path, command, "oslevel");
-    will_return(__wrap_get_binary_path, oslevel_path);
-    will_return(__wrap_get_binary_path, 0);
-
-    expect_string(__wrap_popen, command, "/path/to/oslevel");
-    expect_string(__wrap_popen, type, "r");
-    will_return(__wrap_popen, 1);
-
-    expect_value(__wrap_fgets, __stream, 1);
-    will_return(__wrap_fgets, "7.1\n");
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-
-    expect_value(__wrap_pclose, __stream, 1);
-    will_return(__wrap_pclose, 1);
-
-    ret = get_unix_version();
-    *state = ret;
-
-    assert_non_null(ret);
-    assert_string_equal(ret->os_name, "AIX");
-    assert_string_equal(ret->os_major, "7");
-    assert_string_equal(ret->os_minor, "1");
-    assert_string_equal(ret->os_version, "7.1");
-    assert_string_equal(ret->os_platform, "aix");
-    assert_string_equal(ret->sysname, "Linux");
-}
-
 void test_OSX_ReleaseName(void **state) {
     (void)state;
 
@@ -3048,6 +2512,106 @@ void test_compare_wazuh_versions_truncated_version(void **state)
     assert_int_equal(ret, 1);
 }
 
+// The gates call compare_wazuh_versions(manager, agent, false) and refuse the agent when it is < 0, so a
+// zero-padded agent version that the old nine-byte copy cut short must still compare greater.
+void test_compare_wazuh_versions_zero_padded_major(void **state)
+{
+    (void) state;
+
+    assert_int_equal(compare_wazuh_versions("v5.0.0", "v000000006.0.0", false), -1);
+    assert_int_equal(compare_wazuh_versions("v000000006.0.0", "v6.0.0", true), 0);
+}
+
+void test_compare_wazuh_versions_zero_padded_minor(void **state)
+{
+    (void) state;
+
+    assert_int_equal(compare_wazuh_versions("v5.0.0", "v5.0000001", false), -1);
+    assert_int_equal(compare_wazuh_versions("v5.0000001", "v5.1", true), 0);
+}
+
+void test_compare_wazuh_versions_zero_padded_major_only(void **state)
+{
+    (void) state;
+
+    assert_int_equal(compare_wazuh_versions("v5.0.0", "v0000000099", false), -1);
+    assert_int_equal(compare_wazuh_versions("v0000000099", "v99.0.0", true), 0);
+}
+
+void test_compare_wazuh_versions_long_patch_not_truncated(void **state)
+{
+    (void) state;
+
+    assert_int_equal(compare_wazuh_versions("v10.14.100", "v10.14.10", true), 1);
+    assert_int_equal(compare_wazuh_versions("v10.14.10", "v10.14.100", true), -1);
+    assert_int_equal(compare_wazuh_versions("v123.456.789", "v123.456.789", true), 0);
+}
+
+void test_compare_wazuh_versions_huge_part_saturates(void **state)
+{
+    (void) state;
+
+    assert_int_equal(compare_wazuh_versions("v99999999999999999999.0.0", "v5.0.0", true), 1);
+    assert_int_equal(compare_wazuh_versions("v5.0.0", "v99999999999999999999.0.0", true), -1);
+    assert_int_equal(compare_wazuh_versions("v99999999999999999999.0.0", "v99999999999999999999.0.0", true), 0);
+}
+
+void test_compare_wazuh_versions_suffix_and_empty_parts(void **state)
+{
+    (void) state;
+
+    assert_int_equal(compare_wazuh_versions("v4.14.0-rc1", "v4.14.0", true), 0);
+    assert_int_equal(compare_wazuh_versions("v5..1", "v5.1.0", true), 0);
+    assert_int_equal(compare_wazuh_versions("v4.14", "v4.14.0", true), 0);
+    assert_int_equal(compare_wazuh_versions("4.14.0", "v4.14.0", true), 0);
+    assert_int_equal(compare_wazuh_versions("v-5.0.0", "v0.0.0", true), 0);
+}
+
+#define VERSION_THREADS 8
+#define VERSION_ITERATIONS 5000
+
+static void *compare_wazuh_versions_thread(void *arg)
+{
+    const int index = *(int *) arg;
+    char lower[16];
+    char higher[16];
+    int mismatches = 0;
+    int iteration;
+
+    // Each thread compares a different pair, so any cross-thread state would change an answer.
+    snprintf(lower, sizeof(lower), "v4.%d.0", index);
+    snprintf(higher, sizeof(higher), "v4.%d.1", index);
+
+    for (iteration = 0; iteration < VERSION_ITERATIONS; iteration++) {
+        mismatches += compare_wazuh_versions(lower, higher, true) != -1;
+        mismatches += compare_wazuh_versions(higher, lower, true) != 1;
+        mismatches += compare_wazuh_versions(lower, higher, false) != 0;
+    }
+
+    *(int *) arg = mismatches;
+    return NULL;
+}
+
+// The old implementation split with strtok(), whose cursor is process-global; remoted calls this
+// function from its worker threads.
+void test_compare_wazuh_versions_reentrant_across_threads(void **state)
+{
+    (void) state;
+    pthread_t threads[VERSION_THREADS];
+    int results[VERSION_THREADS];
+    int index;
+
+    for (index = 0; index < VERSION_THREADS; index++) {
+        results[index] = index;
+        assert_int_equal(pthread_create(&threads[index], NULL, compare_wazuh_versions_thread, &results[index]), 0);
+    }
+
+    for (index = 0; index < VERSION_THREADS; index++) {
+        assert_int_equal(pthread_join(threads[index], NULL), 0);
+        assert_int_equal(results[index], 0);
+    }
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
 #ifdef __linux__
@@ -3092,13 +2656,8 @@ int main(void) {
             cmocka_unit_test_teardown(test_get_unix_version_darwin_mapped_codename, delete_os_info),
             cmocka_unit_test_teardown(test_get_unix_version_darwin_golden_gate_codename, delete_os_info),
             cmocka_unit_test_teardown(test_get_unix_version_darwin_unmapped_codename, delete_os_info),
-            cmocka_unit_test_teardown(test_get_unix_version_fail_os_release_uname_sunos, delete_os_info),
-            cmocka_unit_test_teardown(test_get_unix_version_fail_os_release_uname_sunos_10_scenario_one, delete_os_info),
-            cmocka_unit_test_teardown(test_get_unix_version_fail_os_release_uname_sunos_10_scenario_two, delete_os_info),
-            cmocka_unit_test_teardown(test_get_unix_version_fail_os_release_uname_hp_ux, delete_os_info),
             cmocka_unit_test_teardown(test_get_unix_version_fail_os_release_uname_bsd, delete_os_info),
             cmocka_unit_test_teardown(test_get_unix_version_zscaler, delete_os_info),
-            cmocka_unit_test_teardown(test_get_unix_version_fail_os_release_uname_aix, delete_os_info),
             cmocka_unit_test(test_OSX_ReleaseName),
 #endif
             // compare_wazuh_versions
@@ -3116,7 +2675,14 @@ int main(void) {
             cmocka_unit_test(test_compare_wazuh_versions_long_string_v1),
             cmocka_unit_test(test_compare_wazuh_versions_long_string_v2),
             cmocka_unit_test(test_compare_wazuh_versions_long_string_both),
-            cmocka_unit_test(test_compare_wazuh_versions_truncated_version)
+            cmocka_unit_test(test_compare_wazuh_versions_truncated_version),
+            cmocka_unit_test(test_compare_wazuh_versions_zero_padded_major),
+            cmocka_unit_test(test_compare_wazuh_versions_zero_padded_minor),
+            cmocka_unit_test(test_compare_wazuh_versions_zero_padded_major_only),
+            cmocka_unit_test(test_compare_wazuh_versions_long_patch_not_truncated),
+            cmocka_unit_test(test_compare_wazuh_versions_huge_part_saturates),
+            cmocka_unit_test(test_compare_wazuh_versions_suffix_and_empty_parts),
+            cmocka_unit_test(test_compare_wazuh_versions_reentrant_across_threads)
     };
     return cmocka_run_group_tests(tests, setup_group, teardown_group);
 }

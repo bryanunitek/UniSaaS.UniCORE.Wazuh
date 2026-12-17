@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,7 +10,7 @@
 #ifndef STDIO_WRAPPERS_LIBPLIST_H
 #define STDIO_WRAPPERS_LIBPLIST_H
 
-#include "external/libplist/include/plist/plist.h"
+#include <plist/plist.h>
 
 #undef plist_from_bin
 #define plist_from_bin wrap_plist_from_bin

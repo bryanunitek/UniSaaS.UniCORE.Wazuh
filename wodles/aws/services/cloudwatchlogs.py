@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -7,13 +7,15 @@ import re
 import sqlite3
 import sys
 
-import botocore
 from datetime import datetime
 from datetime import timezone
 from os import path
 
 sys.path.append(path.dirname(path.realpath(__file__)))
 import aws_service
+
+# After the boto3 check in wazuh_integration (exit code 4).
+import botocore
 
 sys.path.insert(0, path.dirname(path.dirname(path.abspath(__file__))))
 import aws_tools

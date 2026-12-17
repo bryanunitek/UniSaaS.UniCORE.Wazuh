@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,7 +13,7 @@
 #include <cmocka.h>
 #include <stdio.h>
 
-#include "../headers/shared.h"
+#include "shared.h"
 
 #define OS_TRIMCRLF_ARRAY_SIZE 11
 #define OS_TRIMCRLF_MAX_STR_SIZE 8

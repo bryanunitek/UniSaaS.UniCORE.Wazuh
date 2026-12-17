@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -6,13 +6,13 @@ import json
 import os
 import re
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine
 from importlib import reload
 
-from wazuh.core.exception import WazuhError
+from wazuh.core.exception import WazuhError, WazuhInternalError
 from wazuh.core.results import AffectedItemsWazuhResult, WazuhResult
 from wazuh.rbac.tests.utils import init_db
 
@@ -30,6 +30,9 @@ def db_setup():
 
     init_db('schema_security_test.sql', test_data_path)
     reload(decorator)
+    # The secrets gate resolves the node it serves from the cluster configuration. Pin it here:
+    # what these tests are about is which node a permission was granted on, not where they run.
+    decorator._node_id = 'master-node'
 
     yield decorator
 
@@ -135,8 +138,7 @@ def _conf_payload():
     return {
         "auth": {
             "use_password": "yes",
-            "ssl_manager_key": "etc/sslmanager.key",
-            "key_request": {"enabled": "no"}
+            "ssl_manager_key": "etc/certs/remoted-key.pem"
         },
         "integration": [{
             "name": "slack",
@@ -149,7 +151,7 @@ def _conf_payload():
 def _conf_result_payload():
     r = AffectedItemsWazuhResult(all_msg="ok", some_msg="ok", none_msg="ok")
     r.affected_items.append({
-        "auth": {"use_password": "no", "ssl_manager_key": "etc/sslmanager.key"},
+        "auth": {"use_password": "no", "ssl_manager_key": "etc/certs/remoted-key.pem"},
         "integration": [{"name": "virustotal", "api_key": "VTAPIKEY"}],
         "authd.pass": "P4ssW0rd!"
     })
@@ -238,14 +240,13 @@ def test_mask_sensitive_config_raw_xml_haproxy_helper_passwords(db_setup):
 
 
 def test_mask_sensitive_config_with_permissions(db_setup):
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': {'*:*:*': 'allow'}})
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
 
     @db_setup.mask_sensitive_config()
     def get_conf():
         return _conf_payload()
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': True, 'node_name': 'node01'}):
-        result = get_conf()
+    result = get_conf()
     assert result["authd.pass"] == "P4ssW0rd!"
     assert result["integration"][0]["hook_url"] == "https://hooks.slack.com/services/T000/B000/XXXX"
 
@@ -297,14 +298,13 @@ def test_mask_sensitive_config_on_wazuh_result(db_setup):
 
 
 def test_mask_sensitive_config_on_wazuh_result_with_permissions(db_setup):
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': {'*:*:*': 'allow'}})
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
 
     @db_setup.mask_sensitive_config()
     def get_conf_result():
         return _agent_conf_wazuh_result_payload()
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': True, 'node_name': 'node01'}):
-        res = get_conf_result()
+    res = get_conf_result()
     assert res['data']["key"] == "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH"
 
 
@@ -321,86 +321,212 @@ def test_mask_sensitive_config_keeps_label_names(db_setup):
 
 
 # ---------------------------------------------------------------------------
-# Tests for _has_update_permissions (the RBAC gate for masking)
+# Tests for can_read_secrets (the RBAC gate for masking: an action of its own, over ONE node)
 # ---------------------------------------------------------------------------
 
-def test_has_update_permissions_no_perms(db_setup):
+def test_can_read_secrets_no_perms(db_setup):
     """Returns False when RBAC context holds no relevant action."""
     db_setup.rbac.set({'rbac_mode': 'white'})
-    assert db_setup._has_update_permissions() is False
+    assert db_setup.can_read_secrets() is False
 
 
-def test_has_update_permissions_read_only_role(db_setup):
-    """Returns False for a user that only holds :read — the readonly-role CVE attack vector."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:read': {'*:*': 'allow'}})
-    assert db_setup._has_update_permissions() is False
+def test_can_read_secrets_on_the_served_node(db_setup):
+    """Returns True when cluster:read_secrets is granted over the node being served."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+    assert db_setup.can_read_secrets() is True
 
 
-def test_has_update_permissions_empty_action_dict(db_setup):
-    """Returns False when update_config key exists but the resource map is empty."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': {}})
-    assert db_setup._has_update_permissions() is False
+def test_can_read_secrets_on_another_node(db_setup):
+    """Returns False when the grant is over a DIFFERENT node.
+
+    These endpoints run on the node they answer for -- the two node-configuration ones inside the
+    target worker's clusterd -- so an allow scoped to the master must not uncover a worker's
+    secrets, however many nodes the caller can otherwise reach.
+    """
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:worker1': 'allow'}})
+    assert db_setup.can_read_secrets() is False
 
 
-def test_has_update_permissions_non_dict_action_value(db_setup):
+def test_can_read_secrets_on_every_node(db_setup):
+    """Returns True for the shipped `secrets_read` policy, which grants it over node:id:*."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:*': 'allow'}})
+    assert db_setup.can_read_secrets() is True
+
+
+def test_can_read_secrets_denied_on_the_served_node(db_setup):
+    """A deny over the served node wins over an allow on every node, as everywhere else in RBAC."""
+    db_setup.rbac.set({
+        'rbac_mode': 'white',
+        'cluster:read_secrets': {
+            'node:id:*': 'allow',
+            'node:id:master-node': 'deny'
+        }
+    })
+    assert db_setup.can_read_secrets() is False
+
+
+def test_can_read_secrets_denied_on_another_node(db_setup):
+    """A deny over a different node leaves the served one alone."""
+    db_setup.rbac.set({
+        'rbac_mode': 'white',
+        'cluster:read_secrets': {
+            'node:id:*': 'allow',
+            'node:id:worker1': 'deny'
+        }
+    })
+    assert db_setup.can_read_secrets() is True
+
+
+def test_can_read_secrets_black_mode_without_the_action(db_setup):
+    """`black` means everything not denied is allowed, and this gate is no exception."""
+    db_setup.rbac.set({'rbac_mode': 'black'})
+    assert db_setup.can_read_secrets() is True
+
+
+def test_can_read_secrets_black_mode_with_a_deny(db_setup):
+    """...and a deny over the served node still masks in black mode."""
+    db_setup.rbac.set({'rbac_mode': 'black', 'cluster:read_secrets': {'node:id:master-node': 'deny'}})
+    assert db_setup.can_read_secrets() is False
+
+
+def test_can_read_secrets_manager_action_is_not_a_key(db_setup):
+    """`manager:read_secrets` is in no catalog and no policy: it no longer lifts the mask."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'manager:read_secrets': {'node:id:master-node': 'allow'}})
+    assert db_setup.can_read_secrets() is False
+
+
+def test_can_read_secrets_read_only_role(db_setup):
+    """Returns False for a user that only holds :read -- the readonly-role CVE attack vector."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'manager:read': {'*:*:*': 'allow'}})
+    assert db_setup.can_read_secrets() is False
+
+
+def test_can_read_secrets_empty_action_dict(db_setup):
+    """Returns False when the action key exists but the resource map is empty."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {}})
+    assert db_setup.can_read_secrets() is False
+
+
+def test_can_read_secrets_non_dict_action_value(db_setup):
     """Returns False when the action value is not a dict (malformed RBAC token)."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': None})
-    assert db_setup._has_update_permissions() is False
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': None})
+    assert db_setup.can_read_secrets() is False
 
 
-def test_has_update_permissions_none_rbac(db_setup):
+def test_can_read_secrets_none_rbac(db_setup):
     """Returns False gracefully when the RBAC context variable returns None."""
     db_setup.rbac.set(None)
-    assert db_setup._has_update_permissions() is False
+    assert db_setup.can_read_secrets() is False
 
 
-def test_has_update_permissions_deny_manager_update_config(db_setup):
-    """Returns False when manager:update_config has effect=deny."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': {'*:*:*': 'deny'}})
-    with patch.object(db_setup, 'read_config', return_value={'disabled': True, 'node_name': 'node01'}):
-        assert db_setup._has_update_permissions() is False
+def test_can_read_secrets_masks_when_the_node_cannot_be_resolved(db_setup):
+    """No node to check the permission against means no permission: the values stay masked."""
+    db_setup._node_id = None
+    db_setup.rbac.set({'rbac_mode': 'black'})
+
+    with patch('wazuh.core.cluster.cluster.get_node', side_effect=WazuhError(3006)):
+        assert db_setup.can_read_secrets() is False
 
 
-def test_has_update_permissions_deny_cluster_update_config(db_setup):
-    """Returns False when cluster:update_config is denied on the local node, even if allowed on every node."""
-    db_setup.rbac.set({'rbac_mode': 'white',
-                       'cluster:update_config': {'node:id:*': 'allow', 'node:id:master-node': 'deny'}})
-    with patch.object(db_setup, 'read_config', return_value={'disabled': False, 'node_name': 'master-node'}):
-        assert db_setup._has_update_permissions() is False
+def test_local_node_id_is_read_once_from_the_cluster_configuration(db_setup):
+    """The node is the one this process serves, resolved lazily and cached."""
+    db_setup._node_id = None
+
+    with patch('wazuh.core.cluster.cluster.get_node', return_value={'node': 'worker1'}) as get_node:
+        assert db_setup._local_node_id() == 'worker1'
+        assert db_setup._local_node_id() == 'worker1'
+
+    get_node.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Tests for _audit_logger (the audit line has to be written by whoever is running)
+# ---------------------------------------------------------------------------
+
+def test_audit_logger_is_the_api_one_when_it_is_configured(db_setup):
+    """In the API process 'wazuh-api' has handlers and the line belongs next to the request line."""
+    with patch.object(db_setup.logger, 'hasHandlers', return_value=True):
+        assert db_setup._audit_logger() is db_setup.logger
+
+
+def test_audit_logger_falls_back_where_the_api_logger_is_unconfigured(db_setup):
+    """A forwarded read runs in wazuh-manager-clusterd, which only configures 'wazuh'.
+
+    Without the fallback the record is dropped before reaching a file and the disclosure that
+    matters most -- the one on another node -- is the one that leaves no trace.
+    """
+    with patch.object(db_setup.logger, 'hasHandlers', return_value=False):
+        assert db_setup._audit_logger() is db_setup.framework_logger
+
+
+def test_secret_read_is_audited_through_the_fallback_logger(db_setup):
+    """The line is written whichever process served it."""
+    db_setup.current_user.set('auditor')
+    audit = MagicMock()
+
+    with patch.object(db_setup.logger, 'hasHandlers', return_value=False), \
+            patch.object(db_setup, 'framework_logger', audit):
+        db_setup._audit_secret_read(_conf_payload())
+
+    audit.info.assert_called_once()
+    assert 'secret_read' in audit.info.call_args[0][0]
+
+
+def test_agent_keys_read_is_audited(db_setup):
+    """The key endpoint answers with the secret itself, so it records its own disclosure."""
+    db_setup.current_user.set('auditor')
+    audit = MagicMock()
+
+    with patch.object(db_setup.logger, 'hasHandlers', return_value=False), \
+            patch.object(db_setup, 'framework_logger', audit):
+        db_setup.audit_agent_keys_read(['001', '003'])
+
+    audit.info.assert_called_once()
+    line = audit.info.call_args[0][0]
+    assert 'secret_read' in line and "user='auditor'" in line and 'agent.key (001, 003)' in line
+
+
+def test_no_agent_key_served_is_not_audited(db_setup):
+    """A denied or empty read discloses nothing, so it must not leave a disclosure line."""
+    audit = MagicMock()
+
+    with patch.object(db_setup.logger, 'hasHandlers', return_value=False), \
+            patch.object(db_setup, 'framework_logger', audit):
+        db_setup.audit_agent_keys_read([])
+
+    audit.info.assert_not_called()
 
 
 def test_mask_sensitive_config_raw_xml_with_deny_rule(db_setup):
-    """Verifies that cluster.key is masked when user has manager:update_config deny rule."""
+    """Verifies that cluster.key is masked when the read-secrets action is denied."""
     db_setup.rbac.set({
         'rbac_mode': 'white',
-        'manager:read': {'*:*': 'allow'},
-        'manager:update_config': {'*:*:*': 'deny'}
+        'manager:read': {'*:*:*': 'allow'},
+        'cluster:read_secrets': {'node:id:*': 'deny'}
     })
 
     @db_setup.mask_sensitive_config()
     def get_conf_raw():
         return _XML_WITH_CLUSTER_KEY
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': True, 'node_name': 'node01'}):
-        result = get_conf_raw()
+    result = get_conf_raw()
     assert "SECRETCLUSTERKEY" not in result
     assert "<key>*****</key>" in result
 
 
 def test_mask_sensitive_config_raw_xml_with_cluster_deny_rule(db_setup):
-    """Verifies that cluster.key is masked when user has cluster:update_config deny rule on the local node."""
+    """Verifies that cluster.key is masked when user has cluster:read_secrets deny rule."""
     db_setup.rbac.set({
         'rbac_mode': 'white',
         'cluster:read': {'*:*': 'allow'},
-        'cluster:update_config': {'node:id:*': 'allow', 'node:id:master-node': 'deny'}
+        'cluster:read_secrets': {'node:id:master-node': 'deny'}
     })
 
     @db_setup.mask_sensitive_config()
     def get_conf_raw():
         return _XML_WITH_CLUSTER_KEY
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': False, 'node_name': 'master-node'}):
-        result = get_conf_raw()
+    result = get_conf_raw()
     assert "SECRETCLUSTERKEY" not in result
     assert "<key>*****</key>" in result
 
@@ -470,28 +596,26 @@ def test_mask_sensitive_config_raw_xml_without_permissions(db_setup):
 
 
 def test_mask_sensitive_config_raw_xml_with_permissions(db_setup):
-    """Raw XML is returned unmodified for users with update-config permissions."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': {'*:*:*': 'allow'}})
+    """Raw XML is returned unmodified for users holding the read-secrets action."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
 
     @db_setup.mask_sensitive_config()
     def get_conf_raw():
         return _XML_WITH_CLUSTER_KEY
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': True, 'node_name': 'node01'}):
-        result = get_conf_raw()
+    result = get_conf_raw()
     assert result == _XML_WITH_CLUSTER_KEY
 
 
 def test_mask_sensitive_config_raw_xml_cluster_perm(db_setup):
-    """cluster:update_config over the local node is the privileged permission when the cluster is enabled."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:update_config': {'node:id:*': 'allow'}})
+    """The wildcard grant of the shipped policy also lifts the mask."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:*': 'allow'}})
 
     @db_setup.mask_sensitive_config()
     def get_conf_raw():
         return _XML_WITH_CLUSTER_KEY
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': False, 'node_name': 'master-node'}):
-        result = get_conf_raw()
+    result = get_conf_raw()
     assert result == _XML_WITH_CLUSTER_KEY
 
 
@@ -507,8 +631,12 @@ def test_mask_sensitive_config_raw_xml_no_cluster_block(db_setup):
     assert result == _XML_WITHOUT_CLUSTER_KEY
 
 
-def test_mask_sensitive_config_does_not_raise_on_masking_error(db_setup):
-    """If masking raises internally the endpoint must still return a result."""
+def test_mask_sensitive_config_fails_closed_on_masking_error(db_setup):
+    """If masking raises internally the request fails; the unmasked payload is never returned.
+
+    This used to be the opposite: the decorator swallowed the error and handed the caller the
+    payload it had failed to mask, which is the one outcome the masking exists to prevent.
+    """
     db_setup.rbac.set({'rbac_mode': 'white'})
 
     with patch.object(db_setup, '_mask_payload', side_effect=RuntimeError("boom")):
@@ -516,9 +644,186 @@ def test_mask_sensitive_config_does_not_raise_on_masking_error(db_setup):
         def get_conf():
             return _conf_payload()
 
-        # Should NOT raise; the decorator catches the error gracefully.
+        with pytest.raises(WazuhInternalError, match='.*1000.*'):
+            get_conf()
+
+
+def test_update_config_no_longer_lifts_the_mask(db_setup):
+    """Being allowed to WRITE the configuration is no longer a way to read the secrets in it."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'manager:update_config': {'*:*:*': 'allow'},
+                       'cluster:update_config': {'node:id:*': 'allow'}})
+
+    @db_setup.mask_sensitive_config()
+    def get_conf():
+        return _conf_payload()
+
+    assert get_conf()["authd.pass"] == "*****"
+
+
+def test_secret_read_is_audited_with_the_user_and_never_the_value(db_setup):
+    """Serving a secret in clear leaves a line naming who read what, and not what it was."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+    db_setup.current_user.set('auditor')
+
+    @db_setup.mask_sensitive_config()
+    def get_conf():
+        return _conf_payload()
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
         result = get_conf()
-        assert result is not None
+
+    assert result["authd.pass"] == "P4ssW0rd!"
+    mock_info.assert_called_once()
+    line = mock_info.call_args[0][0]
+    assert 'secret_read' in line and "user='auditor'" in line and 'authd.pass' in line
+    assert 'P4ssW0rd!' not in line
+
+
+def test_no_audit_line_when_nothing_sensitive_was_served(db_setup):
+    """The action alone is not a disclosure: a payload without secrets is not audited."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+
+    @db_setup.mask_sensitive_config()
+    def get_conf():
+        return {"auth": {"use_password": "no"}}
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
+        get_conf()
+
+    mock_info.assert_not_called()
+
+
+def test_no_audit_line_when_the_payload_was_masked(db_setup):
+    """A caller without the action gets the mask and leaves no secret_read behind."""
+    db_setup.rbac.set({'rbac_mode': 'white'})
+
+    @db_setup.mask_sensitive_config()
+    def get_conf():
+        return _conf_payload()
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
+        assert get_conf()["authd.pass"] == "*****"
+
+    mock_info.assert_not_called()
+
+
+def test_secret_read_is_audited_on_raw_xml_and_on_affected_items(db_setup):
+    """The detector follows the same shapes the masking does: strings and AffectedItemsWazuhResult."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+
+    @db_setup.mask_sensitive_config()
+    def get_result():
+        return _conf_result_payload()
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
+        assert get_result().affected_items[0]["authd.pass"] == "P4ssW0rd!"
+
+    assert 'secret_read' in mock_info.call_args[0][0]
+
+
+def test_secret_read_is_audited_for_the_bare_cluster_key(db_setup):
+    """`GET /cluster/local/config` answers a flat object whose `key` is the cluster key.
+
+    That member is masked by a rule of its own, not by a dotted path, so the audit has to know about
+    it too: without this the one endpoint that always carries a secret was the one never recorded.
+    """
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+
+    @db_setup.mask_sensitive_config()
+    def get_cluster_conf():
+        return {"name": "wazuh", "node_name": "master", "key": "264ae8ec9f19"}
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
+        result = get_cluster_conf()
+
+    assert result["key"] == "264ae8ec9f19"
+    line = mock_info.call_args[0][0]
+    assert 'secret_read' in line and 'cluster.key' in line and '264ae8ec9f19' not in line
+
+
+@pytest.mark.parametrize('payload_factory', [
+    # A group file read raw: the configuration is a WazuhResult whose 'data' is the XML text.
+    lambda: WazuhResult({'data': '<agent_config>\n  <wodle name="aws-s3">\n    <bucket>\n'
+                                 '      <access_key>AKIA0123</access_key>\n      <secret_key>s3cr3t</secret_key>\n'
+                                 '    </bucket>\n  </wodle>\n</agent_config>\n'}),
+    # The same group configuration read as JSON: the names are keys at any depth.
+    lambda: AffectedItemsWazuhResult(affected_items=[
+        {'config': {'wodle': {'name': 'aws-s3', 'bucket': {'access_key': 'AKIA0123', 'secret_key': 's3cr3t'}}}}]),
+])
+def test_secret_read_is_audited_for_credential_named_fields(db_setup, payload_factory):
+    """A group file or configuration served in clear with credential-named fields names the user and the fields,
+    as the masking would have hidden them, and never their values."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+    db_setup.current_user.set('auditor')
+
+    @db_setup.mask_sensitive_config()
+    def get_group_conf():
+        return payload_factory()
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
+        get_group_conf()
+
+    mock_info.assert_called_once()
+    line = mock_info.call_args[0][0]
+    assert line == "secret_read: user='auditor' served in clear: access_key, secret_key"
+    assert 'AKIA0123' not in line and 's3cr3t' not in line
+
+
+def test_no_audit_line_for_a_group_file_without_credentials(db_setup):
+    """A group file with no credential-named field is not a disclosure."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'cluster:read_secrets': {'node:id:master-node': 'allow'}})
+
+    @db_setup.mask_sensitive_config()
+    def get_group_conf():
+        return WazuhResult({'data': '<agent_config>\n  <localfile>\n    <location>/var/log/syslog</location>\n'
+                                    '  </localfile>\n</agent_config>\n'})
+
+    with patch.object(db_setup.logger, 'info') as mock_info:
+        get_group_conf()
+
+    mock_info.assert_not_called()
+
+
+# Tests for unmask_xml_by_path (the write-side twin of the masking)
+
+_UNMASK_KEY = 'c98b62a9b6169ac5f67dae55ae4a9088'
+_UNMASK_XML = ("<wazuh_config>\n  <indexer>\n    <ssl>\n      <key>etc/certs/indexer-connector-key.pem</key>\n"
+               "    </ssl>\n  </indexer>\n  <cluster>\n    <name>wazuh</name>\n    <key>" + _UNMASK_KEY +
+               "</key>\n  </cluster>\n</wazuh_config>\n")
+
+
+def test_unmask_xml_by_path_reverts_the_mask(db_setup):
+    """What the read side masks, the write side restores: GET then PUT unchanged keeps the text byte for byte."""
+    masked = db_setup._mask_all_sensitive_fields(_UNMASK_XML, db_setup.MASK_DEFAULT)
+    assert _UNMASK_KEY not in masked
+
+    assert db_setup.unmask_xml_by_path(masked, 'cluster.key', _UNMASK_KEY) == _UNMASK_XML
+
+
+def test_unmask_xml_by_path_tolerates_whitespace_around_the_mask(db_setup):
+    masked = _UNMASK_XML.replace(f'<key>{_UNMASK_KEY}</key>', f'<key> {db_setup.MASK_DEFAULT}\n</key>')
+
+    assert db_setup.unmask_xml_by_path(masked, 'cluster.key', _UNMASK_KEY) == _UNMASK_XML
+
+
+@pytest.mark.parametrize('sent', [
+    'd4f1e0a57c2b9368a1e4f7c0b2d85e19',
+    '',
+    '****',
+    '*****x',
+])
+def test_unmask_xml_by_path_leaves_any_other_value_alone(db_setup, sent):
+    """Only the exact mask is replaced: a real value, or anything that merely resembles the mask, reaches the
+    caller's checks as written."""
+    text = _UNMASK_XML.replace(_UNMASK_KEY, sent)
+
+    assert db_setup.unmask_xml_by_path(text, 'cluster.key', _UNMASK_KEY) == text
+
+
+def test_unmask_xml_by_path_without_the_field(db_setup):
+    text = "<wazuh_config>\n  <cluster>\n    <name>wazuh</name>\n  </cluster>\n</wazuh_config>\n"
+
+    assert db_setup.unmask_xml_by_path(text, 'cluster.key', _UNMASK_KEY) == text
 
 
 _CREDENTIAL_JSON = {"wmodules": [
@@ -584,27 +889,6 @@ def test_mask_sensitive_config_masks_credential_fields(db_setup, payload):
         assert f'"{name}": "{value}"' in text or f'<{name}>{value}</{name}>' in text
 
 
-_GROUP_UPDATE = {'update_actions': ['group:update_config'], 'update_resources': ['group:id:{group_list}']}
-
-
-@pytest.mark.parametrize('group_perms, group_list, expected', [
-    ({'group:update_config': {'group:id:A': 'allow'}}, ['A'], True),
-    ({'group:update_config': {'group:id:A': 'allow'}}, ['B'], False),
-    ({'group:update_config': {'group:id:*': 'allow'}}, ['B'], True),
-    ({'group:update_config': {'group:id:*': 'allow', 'group:id:B': 'deny'}}, ['B'], False),
-    ({'manager:update_config': {'*:*:*': 'allow'}, 'cluster:update_config': {'node:id:*': 'allow'}}, ['A'], False),
-    ({'group:update_config': {'group:id:A': 'allow'}}, None, False),
-    ({'group:update_config': {'group:id:A': 'allow'}}, [], False),
-    ({'group:update_config': {'group:id:A': 'allow'}}, ['A', 'B'], False),
-    ({'group:update_config': {'group:id:A': 'allow', 'group:id:B': 'allow'}}, ['A', 'B'], True),
-])
-def test_has_update_permissions_per_resource(db_setup, group_perms, group_list, expected):
-    """With update_actions, the user must hold them on every requested resource, not on any resource."""
-    db_setup.rbac.set({'rbac_mode': 'white', **group_perms})
-    with patch.object(db_setup, 'get_groups', return_value={'A', 'B'}):
-        assert db_setup._has_update_permissions(**_GROUP_UPDATE, group_list=group_list) is expected
-
-
 @pytest.mark.parametrize('data', [
     pytest.param(lambda: _XML_WITH_CREDENTIALS, id='raw'),
     pytest.param(lambda: [{'file_name': 'agent.conf', 'file_size': 1, 'file_content': _XML_WITH_CREDENTIALS}],
@@ -612,13 +896,17 @@ def test_has_update_permissions_per_resource(db_setup, group_perms, group_list, 
 ])
 @pytest.mark.parametrize('group_perms, masked', [
     ({'group:read': {'group:id:*': 'allow'}}, True),
-    ({'group:update_config': {'group:id:default': 'allow'}}, False),
+    ({'group:update_config': {'group:id:default': 'allow'}}, True),
+    ({'cluster:read_secrets': {'node:id:master-node': 'allow'}}, False),
 ])
 def test_mask_sensitive_config_group_file(db_setup, group_perms, masked, data):
-    """A group file under 'data', raw or packed in merged.mg, is masked unless the user can update that group."""
+    """A group file under 'data', raw or packed in merged.mg, is masked unless the user can read the secrets.
+
+    Being allowed to update the group is not enough: only 'cluster:read_secrets' lifts the mask.
+    """
     db_setup.rbac.set({'rbac_mode': 'white', **group_perms})
 
-    @db_setup.mask_sensitive_config(**_GROUP_UPDATE)
+    @db_setup.mask_sensitive_config()
     def get_file_conf(group_list=None):
         return WazuhResult({'data': data()})
 
@@ -626,12 +914,6 @@ def test_mask_sensitive_config_group_file(db_setup, group_perms, masked, data):
     text = result['data'] if isinstance(result['data'], str) else result['data'][0]['file_content']
     assert ('>S<' not in text) is masked
     assert '<aws_profile>default</aws_profile>' in text
-
-
-def test_has_update_permissions_without_resources(db_setup):
-    """update_actions with no resource to check never lifts the mask."""
-    db_setup.rbac.set({'rbac_mode': 'white', 'group:update_config': {'group:id:A': 'allow'}})
-    assert db_setup._has_update_permissions(['group:update_config'], [], group_list=['A']) is False
 
 
 def test_mask_sensitive_config_raw_xml_escaped_less_than(db_setup):
@@ -645,57 +927,15 @@ def test_mask_sensitive_config_raw_xml_escaped_less_than(db_setup):
     assert get_conf_raw() == '<ossec_config><fluent-forward><password>*****</password></fluent-forward></ossec_config>'
 
 
-@pytest.mark.parametrize('disabled, perms, expected', [
-    (True, {}, True),
-    (True, {'manager:update_config': {'*:*:*': 'deny'}}, False),
-    (True, {'cluster:update_config': {'node:id:*': 'deny'}}, True),
-    (False, {}, True),
-    (False, {'cluster:update_config': {'node:id:*': 'deny'}}, False),
-    (False, {'cluster:update_config': {'node:id:master-node': 'deny'}}, False),
-    (False, {'cluster:update_config': {'node:id:worker1': 'deny'}}, True),
-    (False, {'manager:update_config': {'*:*:*': 'deny'}}, True),
-    (False, {'cluster:update_config': {'node:id:worker1': 'allow', 'node:id:master-node': 'deny'}}, False),
-    (False, {'manager:update_config': {'*:*:*': 'allow'}, 'cluster:update_config': {'node:id:*': 'deny'}}, False),
-    (True, {'manager:update_config': {'*:*:*': 'allow'}}, True),
-])
-def test_has_update_permissions_black_mode(db_setup, disabled, perms, expected):
-    """In black mode the mask follows the permission update_ossec_conf checks, granted unless a policy denies it."""
-    db_setup.rbac.set({'rbac_mode': 'black', **perms})
-    with patch.object(db_setup, 'read_config', return_value={'disabled': disabled, 'node_name': 'master-node'}):
-        assert db_setup._has_update_permissions() is expected
-
-
-@pytest.mark.parametrize('disabled, perms, expected', [
-    (False, {}, False),
-    (False, {'cluster:update_config': {'node:id:worker1': 'allow'}}, False),
-    (False, {'manager:update_config': {'*:*:*': 'allow'}}, False),
-    (False, {'cluster:update_config': {'node:id:master-node': 'allow'}}, True),
-    (False, {'cluster:update_config': {'node:id:worker1': 'allow', 'node:id:master-node': 'deny'}}, False),
-    (False, {'cluster:update_config': {'node:id:*': 'allow'}}, True),
-    (False, {'cluster:update_config': {'node:id:*': 'allow', 'node:id:master-node': 'deny'}}, False),
-    (True, {}, False),
-    (True, {'manager:update_config': {'*:*:*': 'allow'}}, True),
-    (True, {'manager:update_config': {'*:*:*': 'deny'}}, False),
-    (True, {'cluster:update_config': {'node:id:*': 'allow'}}, False),
-    (True, {'cluster:update_config': {'node:id:master-node': 'allow'}}, False),
-])
-def test_has_update_permissions_white_mode(db_setup, disabled, perms, expected):
-    """In white mode the mask is lifted only by an allow of the permission update_ossec_conf checks on this node."""
-    db_setup.rbac.set({'rbac_mode': 'white', **perms})
-    with patch.object(db_setup, 'read_config', return_value={'disabled': disabled, 'node_name': 'master-node'}):
-        assert db_setup._has_update_permissions() is expected
-
-
 def test_mask_sensitive_config_raw_xml_black_mode_without_deny(db_setup):
-    """A black mode user that may update the configuration reads it unmasked, so saving it back keeps the values."""
+    """A black mode user no policy denies 'cluster:read_secrets' over this node reads it unmasked."""
     db_setup.rbac.set({'rbac_mode': 'black'})
 
     @db_setup.mask_sensitive_config()
     def get_conf_raw():
         return _XML_WITH_CREDENTIALS
 
-    with patch.object(db_setup, 'read_config', return_value={'disabled': True, 'node_name': 'node01'}):
-        assert get_conf_raw() == _XML_WITH_CREDENTIALS
+    assert get_conf_raw() == _XML_WITH_CREDENTIALS
 
 
 @pytest.mark.parametrize('repeated', ['<cluster>' * 40000, '\\<api_key>' * 10000], ids=['parent_tag', 'escaped_leaf'])
@@ -1023,3 +1263,84 @@ def test_mask_xml_by_path_three_level_path_missing_middle_tag_is_fast(db_setup):
 
     assert elapsed < 2.0
     assert result == payload
+
+
+@pytest.mark.parametrize('spelling', ['5', '05', '5\n', ' 5 ', '٥', '５', '+5', '0_5'])
+def test_canonicalize_dynamic_ids_maps_every_int_spelling_to_the_denied_id(db_setup, spelling):
+    """Every spelling int() reads as 5 must reach the matcher as '5', so a deny on user:id:5 applies to it."""
+    kwargs = {'user_ids': [spelling, '6'], 'user_id': spelling}
+    db_setup._canonicalize_dynamic_ids(['user:id:{user_ids}', 'user:id:{user_id}'], kwargs)
+
+    assert kwargs == {'user_ids': ['5', '6'], 'user_id': '5'}
+
+
+@pytest.mark.parametrize('broadcasting', [False, True])
+@pytest.mark.parametrize('agent_list', [['999'], ['001', '999'], '999'])
+def test_explicit_ids_are_answered_when_broadcast(db_setup, broadcasting, agent_list):
+    """Ids the caller named are answered whether or not the request is broadcast.
+
+    The restart, reload and upgrade agent endpoints always broadcast, and broadcasting used to mark
+    an explicit agents_list as not explicit -- so list_handler applied exclude_codes and a
+    non-existent id's 1701 vanished, leaving error 0 with nothing in failed_items.
+    """
+    token = db_setup.broadcast.set(broadcasting)
+    try:
+        _, _, add_denied = db_setup._get_required_permissions(actions=['agent:restart'],
+                                                              resources=['agent:id:{agent_list}'],
+                                                              agent_list=agent_list)
+    finally:
+        db_setup.broadcast.reset(token)
+
+    assert add_denied is True
+
+
+def test_omitted_ids_stay_non_explicit_when_broadcast(db_setup):
+    """A broadcast '*' reaches the decorator with agent_list deleted (DAPI does it), and stays
+    non-explicit: exclude_codes still apply to a request that named no agent."""
+    token = db_setup.broadcast.set(True)
+    try:
+        _, _, add_denied = db_setup._get_required_permissions(actions=['agent:restart'],
+                                                              resources=['agent:id:{agent_list}'])
+    finally:
+        db_setup.broadcast.reset(token)
+
+    assert add_denied is False
+
+
+def test_list_handler_keeps_1701_for_explicit_ids(db_setup):
+    """With the ids explicit, a 1701 survives post-processing despite being in exclude_codes."""
+    from wazuh.core.exception import WazuhResourceNotFound
+
+    def node_result():
+        result = AffectedItemsWazuhResult(all_msg='all', some_msg='some', none_msg='none')
+        result.add_failed_item(id_='999', error=WazuhResourceNotFound(1701))
+        return result
+
+    kept = db_setup.list_handler(node_result(), original={'agent_list': ['999']}, allowed={'agent:id': {'999'}},
+                                 target={'agent:id': 'agent_list'}, add_denied=True, exclude_codes=[1701, 1703])
+    assert {error.code for error in kept.failed_items} == {1701}
+
+    dropped = db_setup.list_handler(node_result(), add_denied=False, exclude_codes=[1701, 1703])
+    assert not dropped.failed_items
+
+
+# ---------------------------------------------------------------------------
+# Tests for permitted_agent_ids (agents a caller may read, for functions exposed under another action)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('rbac, expected', [
+    ({'rbac_mode': 'white'}, set()),
+    ({'rbac_mode': 'white', 'agent:read': {'agent:id:*': 'allow'}}, {'001', '002', '003'}),
+    ({'rbac_mode': 'white', 'agent:read': {'agent:id:002': 'allow'}}, {'002'}),
+    ({'rbac_mode': 'white', 'agent:read': {'agent:group:web': 'allow'}}, {'001', '003'}),
+    ({'rbac_mode': 'white', 'agent:read': {'agent:id:*': 'allow', 'agent:group:web': 'deny'}}, {'002'}),
+    ({'rbac_mode': 'black'}, {'001', '002', '003'}),
+    ({'rbac_mode': 'black', 'agent:read': {'agent:id:001': 'deny'}}, {'002', '003'}),
+])
+def test_permitted_agent_ids(db_setup, rbac, expected):
+    """agent:id and agent:group grants and denies, and the RBAC mode, resolve as for an agent:id:* request."""
+    db_setup.rbac.set(rbac)
+    with patch('wazuh.rbac.decorators.get_agents_info', return_value={'001', '002', '003'}), \
+            patch('wazuh.rbac.decorators.expand_group', side_effect=lambda group: {'001', '003'} if group == 'web'
+                  else set()):
+        assert db_setup.permitted_agent_ids() == expected

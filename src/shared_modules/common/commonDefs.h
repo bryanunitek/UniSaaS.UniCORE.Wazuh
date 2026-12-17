@@ -1,12 +1,13 @@
 /*
  * Wazuh DBSYNC
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _COMMON_DEFS_H_
@@ -66,11 +67,6 @@ typedef void* DBSYNC_HANDLE;
  * @brief Represents the transaction handle associated with a database instance.
  */
 typedef void* TXN_HANDLE;
-
-/**
- * @brief Represents the handle associated with the remote synch.
- */
-typedef void* RSYNC_HANDLE;
 
 /**
  * @brief Callback function for results

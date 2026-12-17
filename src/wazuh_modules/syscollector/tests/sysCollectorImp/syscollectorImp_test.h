@@ -1,7 +1,6 @@
 /*
  * Wazuh SyscollectorImp
- * Copyright (C) 2015, Wazuh Inc.
- * November 9, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,6 +11,10 @@
 #define _SYSCOLLECTOR_IMP_TEST_H
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
+#include <memory>
+
+// Forward declaration
+class MockSchemaValidatorEngine;
 
 class SyscollectorImpTest : public ::testing::Test
 {
@@ -22,6 +25,9 @@ class SyscollectorImpTest : public ::testing::Test
 
         void SetUp() override;
         void TearDown() override;
+
+        // Store mock validator to keep it alive during test execution
+        std::shared_ptr<MockSchemaValidatorEngine> m_mockValidator;
 };
 
 #endif //_SYSCOLLECTOR_IMP_TEST_H

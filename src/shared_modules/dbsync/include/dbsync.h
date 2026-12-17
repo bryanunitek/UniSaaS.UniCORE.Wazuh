@@ -1,7 +1,6 @@
 /*
  * Wazuh DBSYNC
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -109,6 +108,19 @@ EXPORTED TXN_HANDLE dbsync_create_txn(const DBSYNC_HANDLE handle,
  *         specific error code (OS dependent) otherwise.
  */
 EXPORTED int dbsync_close_txn(const TXN_HANDLE txn);
+
+/**
+ * @brief Closes the \p txn database transaction keeping the rows it did not synchronize.
+ *
+ * Unlike \ref dbsync_close_txn, the rows the transaction never reached are not
+ * deleted. Meant for a transaction cut short before it saw every row.
+ *
+ * @param txn     Database transaction to be closed.
+ *
+ * @return 0 if succeeded,
+ *         specific error code (OS dependent) otherwise.
+ */
+EXPORTED int dbsync_close_txn_keep_rows(const TXN_HANDLE txn);
 
 /**
  * @brief Synchronizes the \p js_input data using the \p txn current
@@ -257,6 +269,18 @@ EXPORTED int dbsync_update_with_snapshot_cb(const DBSYNC_HANDLE handle,
  *  from the interface.
  */
 EXPORTED void dbsync_free_result(cJSON** js_data);
+
+/**
+ * @brief Closes the database connection and deletes the database file.
+ *
+ * @param handle Handle instance assigned as part of the \ref dbsync_create method().
+ * @param path   Path to the database file to be deleted.
+ *
+ * @return 0 if succeeded,
+ *         specific error code (OS dependent) otherwise.
+ */
+EXPORTED int dbsync_close_and_delete_db(const DBSYNC_HANDLE handle,
+                                        const char*         path);
 
 #ifdef __cplusplus
 }

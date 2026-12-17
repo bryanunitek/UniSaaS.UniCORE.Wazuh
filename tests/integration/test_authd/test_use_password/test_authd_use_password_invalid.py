@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -7,8 +7,8 @@ copyright: Copyright (C) 2015-2024, Wazuh Inc.
 
 type: integration
 
-brief: These tests will check invalid values in the authd.pass (for now just checks 'empty')
-       raises the expected error logs.
+brief: These tests check that an invalid authd.pass (empty or whitespace-only) raises the
+       expected error log and prevents wazuh-manager-authd from starting.
 
 components:
     - authd
@@ -19,7 +19,7 @@ targets:
     - manager
 
 daemons:
-    - wazuh-authd
+    - wazuh-manager-authd
 
 os_platform:
     - linux
@@ -78,7 +78,8 @@ def test_authd_use_password_invalid(test_configuration, test_metadata, set_wazuh
         to come from the cases yaml, this is done this way to handle easily
         the different error logs that could be raised from different inputs.
 
-    wazuh_min_version: 4.6.0
+    wazuh_min_version:
+        5.0.0
 
     tier: 1
 
@@ -103,22 +104,19 @@ def test_authd_use_password_invalid(test_configuration, test_metadata, set_wazuh
             brief: Truncate all the log files and json alerts files before and after the test execution.
 
     assertions:
-        - Error log 'Empty password provided.' is raised in ossec.log.
-        - wazuh-manager.service must not be able to restart.
+        - An 'Invalid password provided' error is raised in wazuh-manager.log.
+        - wazuh-manager-authd does not start with an invalid password file.
 
     input_description:
         ./data/configuration_template/config_authd_use_password_invalid.yaml: Wazuh config needed for the tests.
         ./data/test_cases/cases_authd_use_password_invalid.yaml: Values to be used and expected error.
 
     expected_output:
-        - .*Empty password provided.
-        - .*Invalid password provided.
+        - .*Invalid password provided
     '''
     log = test_metadata['error']
-    if log == 'Invalid password provided.':
-        pytest.xfail(reason="No password validation in authd.pass - Issue wazuh/wazuh#16282.")
 
-    # wazuh-authd exits on the invalid password; depending on the service manager the
+    # wazuh-manager-authd exits on the invalid password; depending on the service manager the
     # restart may report failure or succeed, so tolerate both outcomes.
     try:
         control_service('restart')

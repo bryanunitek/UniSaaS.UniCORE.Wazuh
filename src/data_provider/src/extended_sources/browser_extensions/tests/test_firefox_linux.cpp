@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,11 +11,11 @@
 #include "firefox.hpp"
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
-#include "filesystemHelper.h"
-#include <unistd.h>
-#include <sys/stat.h>
+
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 class MockBrowserExtensionsWrapper : public IBrowserExtensionsWrapper
 {
@@ -25,12 +25,6 @@ class MockBrowserExtensionsWrapper : public IBrowserExtensionsWrapper
         MOCK_METHOD(std::string, getUserId, (std::string), (override));
 };
 
-
-class MockAutomountBrowserExtensionsWrapper : public MockBrowserExtensionsWrapper
-{
-    public:
-        MOCK_METHOD(bool, isUnmountedAutomountPoint, (const std::string&), (override));
-};
 
 // The fixture files must belong to the profile owner, so the owner reported is whoever owns the checkout
 static std::string fixtureOwner(const std::string& path)
@@ -42,7 +36,7 @@ static std::string fixtureOwner(const std::string& path)
 TEST(FirefoxAddonsTests, NumberOfExtensions)
 {
     auto mockAddonsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
-    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "linux");
+    std::string mockHomePath = (std::filesystem::path(__FILE__).parent_path() / "linux").string();
 
     EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return(fixtureOwner(mockHomePath)));
@@ -55,7 +49,7 @@ TEST(FirefoxAddonsTests, NumberOfExtensions)
 TEST(FirefoxAddonsTests, CollectReturnsExpectedJson)
 {
     auto mockAddonsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
-    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "linux");
+    std::string mockHomePath = (std::filesystem::path(__FILE__).parent_path() / "linux").string();
 
     EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return(fixtureOwner(mockHomePath)));
@@ -116,8 +110,9 @@ namespace
         const std::string realProfile = layout == AddonsLayout::SYMLINKED_PROFILE ? root + "/outside/abc.default" : profile;
         const std::string mkdirCmd = "mkdir -p '" + firefoxDir + "' '" + realProfile + "'";
 
-        const std::string source = Utils::joinPaths(Utils::getParentPath((__FILE__)),
-                                                    "linux/mock-user/snap/firefox/common/.mozilla/firefox/pwd5bwxx.default/extensions.json");
+        const std::string source = (std::filesystem::path(__FILE__).parent_path() /
+                                    "linux/mock-user/snap/firefox/common/.mozilla/firefox/pwd5bwxx.default/extensions.json")
+                                   .string();
         bool ready = std::system(mkdirCmd.c_str()) == 0;
 
         if (ready && layout == AddonsLayout::SYMLINKED_FILE)
@@ -290,35 +285,4 @@ TEST_F(FirefoxAddonsMalformedFilesTests, UnexpectedFieldTypesDoNotDropOtherAddon
     }
 
     EXPECT_EQ(emptyIdentifiers, static_cast<size_t>(2));
-}
-
-TEST(FirefoxAddonsTests, UnmountedAutomountedHomeIsNotLookedInto)
-{
-    auto mockWrapper = std::make_shared<::testing::StrictMock<MockAutomountBrowserExtensionsWrapper>>();
-    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "linux");
-
-    EXPECT_CALL(*mockWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
-    EXPECT_CALL(*mockWrapper, isUnmountedAutomountPoint(Utils::joinPaths(mockHomePath, "mock-user")))
-    .WillOnce(::testing::Return(true));
-    // Neither the user lookup nor the profile search may run for a home that is not mounted
-    EXPECT_CALL(*mockWrapper, getUserId(::testing::_)).Times(0);
-
-    FirefoxAddonsProvider provider(mockWrapper);
-    nlohmann::json extensionsJson = provider.collect();
-    EXPECT_TRUE(extensionsJson.empty());
-}
-
-TEST(FirefoxAddonsTests, MountedHomeIsStillCollected)
-{
-    auto mockWrapper = std::make_shared<::testing::StrictMock<MockAutomountBrowserExtensionsWrapper>>();
-    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "linux");
-
-    EXPECT_CALL(*mockWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
-    EXPECT_CALL(*mockWrapper, isUnmountedAutomountPoint(Utils::joinPaths(mockHomePath, "mock-user")))
-    .WillOnce(::testing::Return(false));
-    EXPECT_CALL(*mockWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return(fixtureOwner(mockHomePath)));
-
-    FirefoxAddonsProvider provider(mockWrapper);
-    nlohmann::json extensionsJson = provider.collect();
-    EXPECT_FALSE(extensionsJson.empty());
 }

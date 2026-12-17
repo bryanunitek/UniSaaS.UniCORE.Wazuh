@@ -1,0 +1,748 @@
+run-name: Build Wazuh agent macOS - ${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || github.ref_name }} - ${{ inputs.architecture || 'intel64,arm64' }}
+name: 5.X - Build Wazuh agent macOS (PKG)
+
+on:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      # ---- Sources of the agent package -------------------------------------------------------------
+      # `src/**` is the base because TARGET=agent/winagent compiles most of the tree
+      # (the unconditional add_subdirectory calls and the `if(IS_AGENT)` block of src/CMakeLists.txt).
+      # Every `!` below is a tree the agent configure never enters, or a
+      # file no step of this workflow builds, installs or runs. Ordered: the last matching pattern wins,
+      # so each re-include follows the negation it narrows. The http-request submodule is the gitlink
+      # src/shared_modules/http-request, which `src/**` matches.
+      - "src/**"
+      # Server-only subtrees: add_subdirectory under `if(NOT IS_AGENT)` in src/CMakeLists.txt and
+      # the server branch of src/wazuh_modules/CMakeLists.txt. uds_http_server is registered only by
+      # those server consumers (the NOTE above its add_subdirectory in src/CMakeLists.txt).
+      - "!src/engine/**"
+      - "!src/remoted/**"
+      - "!src/util/**"
+      - "!src/shared_modules/ca_bundle/**"
+      - "!src/shared_modules/indexer_connector/**"
+      - "!src/shared_modules/keystore/**"
+      - "!src/shared_modules/manager_certs/**"
+      - "!src/shared_modules/manager_config/**"
+      - "!src/shared_modules/metrics/**"
+      - "!src/shared_modules/uds_http_server/**"
+      # wm_task_manager.c is wholly inside `#ifndef CLIENT`, so the agent never sees task_manager.h.
+      - "!src/wazuh_modules/task_manager/**"
+      # Server-only subtrees whose public headers the agent still compiles against -- keep `include/`:
+      #   os_auth/include/auth.h             <- src/shared/src/agent_op.c
+      #   wazuh_db/include/wdb.h             <- src/shared/src/agent_validate_op.c, shared/include/wazuhdb_queries_op.h
+      #   content_manager.h, inventory_sync_server.h, keystore_server.h, vulnerability_scanner.h
+      #                                      <- the wm_*.c shims of the same name: the agent branch globs every
+      #                                         src/wazuh_modules/src/*.c (the WAZUH_MODULES_SRC glob in
+      #                                         src/wazuh_modules/CMakeLists.txt)
+      - "!src/os_auth/**"
+      - "src/os_auth/include/**"
+      - "!src/wazuh_db/**"
+      - "src/wazuh_db/include/**"
+      - "!src/shared_modules/content_manager/**"
+      - "src/shared_modules/content_manager/include/**"
+      - "!src/wazuh_modules/inventory_sync_server/**"
+      - "src/wazuh_modules/inventory_sync_server/include/**"
+      - "!src/wazuh_modules/keystore_server/**"
+      - "src/wazuh_modules/keystore_server/include/**"
+      - "!src/wazuh_modules/vulnerability_scanner/**"
+      - "src/wazuh_modules/vulnerability_scanner/include/**"
+      # Test trees and developer tooling. The package build passes no TEST flag, so UNIT_TEST is off:
+      # every add_subdirectory(tests) of an agent tree sits under if(UNIT_TEST), the cmocka wrappers are
+      # globbed under it too (`if(UNIT_TEST)` in src/shared/CMakeLists.txt) and included only under
+      # WAZUH_UNIT_TESTING. testtool/ and example/ are NOT excluded: several are built unconditionally
+      # (e.g. add_subdirectory(testtool) in src/data_provider/CMakeLists.txt, add_subdirectory(example)
+      # and add_subdirectory(testtool) in src/shared_modules/dbsync/CMakeLists.txt).
+      # build.py and ci/ drive only the -rtr component lanes.
+      - "!src/unit_tests/**"
+      - "!src/**/tests/**"
+      - "!src/**/qa/**"
+      - "!src/shared_modules/utils/benchmark/**"
+      - "!src/ci/**"
+      - "!src/build.py"
+      - "!src/Doxyfile"
+      # The manager's credential resolver: only `InstallServer()` in src/init/inst-functions.sh installs it;
+      # an agent package carries at most an inert copy that nothing here runs or checks.
+      - "!src/init/credentials/**"
+      # ...but the shell tests under src/init/tests are packaged: `build()` in packages/macos/package_files/build.sh
+      # copies every *.sh found recursively under src/init, flattened, into the installation scripts
+      # that postinstall.sh runs (a test named like one of them would replace it).
+      - "src/init/tests/**"
+      # Windows-only: add_subdirectory(win32) is winagent-only (src/CMakeLists.txt) and every other
+      # reference to src/win32 sits in a Windows branch (the version_rc_* resources in src/CMakeLists.txt,
+      # the os_win.h include dir in src/client-agent/CMakeLists.txt, the `#ifdef WIN32` include of
+      # src/client-agent/src/agent_auth_cli.c).
+      - "!src/win32/**"
+      # SELinux policy: built only with USE_SELINUX=yes (the `selinux` rule in src/Makefile), which the
+      # `make ... TARGET=agent build` of packages/macos/package_files/build.sh does not pass.
+      - "!src/selinux/**"
+      # install.sh reads the templates, internal options and wpk_root.pem from etc/ (src/init/inst-functions.sh
+      # InstallCommon/InstallAgent, src/init/gen_wazuh.sh); the three files below are read only for a manager
+      # (`InstallCommon()` for the first two, `InstallServer()` for agent.conf, in inst-functions.sh).
+      - "etc/**"
+      - "!etc/wazuh-manager.conf"
+      - "!etc/wazuh-manager-internal-options.conf"
+      - "!etc/agent.conf"
+      # SCA policies and wodles the package installs (`build()` in packages/macos/package_files/build.sh,
+      # `InstallSecurityConfigurationAssessmentFiles()` and `InstallAgent()` in inst-functions.sh), the
+      # installer and the version it stamps (VERSION.json, installed by `InstallCommon()`).
+      - "ruleset/sca/**"
+      - "wodles/**"
+      - "!wodles/**/tests/**"
+      - "install.sh"
+      - "VERSION.json"
+      # `make deps` resolves the indexer-template ref with it (`GIT_REFS_LIST` in src/Makefile).
+      - "tools/get_git_refs.sh"
+      # ---- Packaging --------------------------------------------------------------------------------
+      - "packages/macos/**"
+      # ---- Integration suites selected through .github/test_modules_macos.json ------------------------
+      # Only test_fim and test_logcollector carry darwin tests; add the directory here when a module is
+      # added to the list.
+      - "tests/integration/conftest.py"
+      - "tests/integration/pytest.ini"
+      - "tests/integration/test_fim/**"
+      - "tests/integration/test_logcollector/**"
+      - ".github/test_modules_macos.json"
+      - ".github/workflows/.python-version-it"
+      - ".github/actions/5_testintegration_detect-changes/**"
+      # ---- CI plumbing that decides the result -------------------------------------------------------
+      - ".github/workflows/5_builderpackage_agent-macos.yml"
+      - ".github/workflows/5_testintegration_agent-start.yml"
+      - ".github/workflows/5_testintegration_macos-integration-tests.yml"
+      # Run by 5_testintegration_agent-start.yml (run-test/action.yml). Its Linux-only steps also call
+      # .github/actions/ghcr-pull-and-push/pull_image_from_ghcr.sh and .github/scripts/run_with_retry.sh;
+      # they are skipped for platform=macos, so neither is listed here (5_builderpackage_agent-linux.yml lists both).
+      - ".github/actions/5_testintegration_agent-start/**"
+      # check_files: this lane runs check_files.py against macos_agent_<arch>.csv only.
+      - ".github/actions/check_files/**"
+      - "!.github/actions/check_files/manager_base.csv"
+      - "!.github/actions/check_files/*_linux_agent_amd64.csv"
+      - "!.github/actions/check_files/windows_agent_base.csv"
+      - "!.github/actions/check_files/test_check_files.py"
+      # The package travels build -> S3 -> test/integration through these three.
+      - ".github/actions/upload_s3_artifact/**"
+      - ".github/actions/download_s3_artifact/**"
+      - ".github/actions/download_package/**"
+      - ".github/actions/5_builderpackage_get-last-stable-version/**"
+      - ".github/actions/5_builderpackage_get-upgrade-test-package-url/**"
+      - ".github/actions/5_builderpackage_macos-smoke-upgrade-test/**"
+      # Prose is never built, installed or run by this workflow.
+      - "!**/*.md"
+  workflow_dispatch:
+    inputs:
+      architecture:
+        type: choice
+        description: Package architecture [intel64, arm64].
+        required: true
+        default: intel64
+        options:
+          - intel64
+          - arm64
+      revision:
+        description: |
+          Package revision (name and metadata).
+          Default is '1'.
+        required: false
+        default: '1'
+      debug:
+        type: boolean
+        description: |
+          Build the binaries as debug (without optimizations).
+          Default is 'false'.
+        required: false
+        default: false
+      checksum:
+        type: boolean
+        description: |
+          Generate package checksum.
+          Default is 'false'.
+        required: false
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# Granted at the workflow level so the reusable smoke-test / integration-test
+# calls (which run S3 uploads/downloads over OIDC) can request id-token.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build-macos-intel64:
+    permissions:
+      id-token: write
+      contents: read
+    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.architecture == 'intel64'
+    runs-on: macos-15-large
+    timeout-minutes: 90
+    name: Build PKG package (intel64)
+    outputs:
+      package-name: ${{ steps.build.outputs.package-name }}
+      package-symbols-name: ${{ steps.build.outputs.package-symbols-name }}
+      version: ${{ steps.build.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set VERSION
+        run: |
+          VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' VERSION.json)"
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "ARCH=intel64" >> $GITHUB_ENV
+
+      - name: Append short commit to VERSION file
+        run: |
+          SHORT_COMMIT=$(git rev-parse --short=7 HEAD)
+          if [ -z "$SHORT_COMMIT" ]; then echo "No commit found"; exit 1; fi
+          echo "Found commit: $SHORT_COMMIT"
+          sed -i '' '/"stage":/s/$/,/; /}/{i\
+              "commit": "'"$SHORT_COMMIT"'"'$'\n''}' VERSION.json || exit 1
+          cat VERSION.json
+
+      - name: Install dependencies
+        run: |
+          bash packages/macos/generate_wazuh_packages.sh -i
+
+      - name: Build macOS intel64 package (without notarization)
+        id: build
+        run: |
+          REVISION=${{ inputs.revision || '1' }}
+          FLAGS="-a ${{ env.ARCH }} -j 2 -r $REVISION --verbose "
+          if [ "${{ inputs.checksum }}" == "true" ]; then FLAGS+="--checksum "; fi
+          if [ "${{ inputs.debug }}" == "true" ]; then FLAGS+="--debug "; fi
+          echo "generate_wazuh_packages.sh $FLAGS"
+          sudo bash packages/macos/generate_wazuh_packages.sh $FLAGS
+
+          PACKAGE_NAME=$(find packages/macos/output -maxdepth 1 -type f -name "*agent*.pkg" -exec basename {} 2>/dev/null \;)
+          PACKAGE_SYMBOLS_NAME=$(find packages/macos/output -maxdepth 1 -type f -name "*agent-debug-symbols*.zip" -exec basename {} 2>/dev/null \;)
+
+          echo "package-name=$PACKAGE_NAME" >> $GITHUB_OUTPUT
+          echo "package-symbols-name=$PACKAGE_SYMBOLS_NAME" >> $GITHUB_OUTPUT
+          echo "version=${{ env.VERSION }}" >> $GITHUB_OUTPUT
+
+      - name: Upload package as artifact
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.package-name }}
+          path: packages/macos/output/${{ steps.build.outputs.package-name }}
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Upload debug symbols as artifact
+        if: steps.build.outputs.package-symbols-name != ''
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.package-symbols-name }}
+          path: packages/macos/output/${{ steps.build.outputs.package-symbols-name }}
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Upload checksums as artifacts
+        if: inputs.checksum == true
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.package-name }}-checksums
+          path: |
+            packages/macos/output/${{ steps.build.outputs.package-name }}.sha512
+            packages/macos/output/${{ steps.build.outputs.package-symbols-name }}.sha512
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+  test-macos-intel64:
+    permissions:
+      id-token: write
+      contents: read
+    needs: build-macos-intel64
+    runs-on: macos-15-large
+    timeout-minutes: 30
+    name: Test PKG package (intel64)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download package artifact
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-intel64.outputs.package-name }}
+          path: packages/macos/output
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Set environment variables
+        run: |
+          echo "PACKAGE_NAME=${{ needs.build-macos-intel64.outputs.package-name }}" >> $GITHUB_ENV
+          echo "VERSION=${{ needs.build-macos-intel64.outputs.version }}" >> $GITHUB_ENV
+          echo "ARCH=intel64" >> $GITHUB_ENV
+
+      - name: Test install macOS package
+        run: |
+          sudo installer -pkg packages/macos/output/${{ env.PACKAGE_NAME }} -target / | sudo tee installer.log
+          if grep -q "The install was successful" "installer.log"; then
+            echo "Installation successfully."
+          else
+            echo "The installation could not be completed."
+            exit 1
+          fi
+
+      - name: Checking files after installation
+        run: |
+          python3 -m venv venv
+          source venv/bin/activate
+          python3 -m pip install -r .github/actions/check_files/requirements.txt
+          sudo /Library/Ossec/bin/wazuh-control stop
+          echo "Running check_files.py (base comparison)"
+          sudo python3 .github/actions/check_files/check_files.py -f ".github/actions/check_files/macos_agent_$(uname -m).csv" --wazuh_gid -1 --wazuh_uid -1 --directory '/Library/Ossec'
+          echo "Running check_files.py (actual state dump)"
+          sudo python3 .github/actions/check_files/check_files.py -b 'macos_actual_state.csv' --wazuh_gid -1 --wazuh_uid -1 --directory '/Library/Ossec'
+
+      - name: Uninstall package
+        run: |
+          sudo /bin/rm -r /Library/Ossec
+          sudo /bin/rm -f /Library/LaunchDaemons/com.wazuh.agent.plist
+          sudo /bin/rm -rf /Library/StartupItems/WAZUH
+          sudo /usr/bin/dscl . -delete "/Users/wazuh"
+          sudo /usr/bin/dscl . -delete "/Groups/wazuh"
+          sudo /usr/sbin/pkgutil --forget com.wazuh.pkg.wazuh-agent
+
+      - name: Get last stable version
+        id: last-stable-version
+        uses: ./.github/actions/5_builderpackage_get-last-stable-version
+        with:
+          repo_owner: wazuh
+          repo_name: wazuh
+          testing_version: ${{ env.VERSION }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get package url of the last stable version
+        id: upgrade-package-url
+        uses: ./.github/actions/5_builderpackage_get-upgrade-test-package-url
+        with:
+          component: agent
+          os: macos
+          version: ${{ steps.last-stable-version.outputs.latest_stable_version }}
+          architecture: ${{ env.ARCH }}
+
+      - name: Test uninstall and upgrade from ${{ steps.last-stable-version.outputs.latest_stable_version }} to ${{ env.VERSION }}
+        uses: ./.github/actions/5_builderpackage_macos-smoke-upgrade-test
+        with:
+          old_package_url: ${{ steps.upgrade-package-url.outputs.testing_package_url }}
+          expected_upgrade_version: ${{ env.VERSION }}
+
+  upload-macos-intel64-to-s3:
+    permissions:
+      id-token: write
+      contents: read
+    needs: [build-macos-intel64, test-macos-intel64]
+    if: success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    name: Upload PKG to S3 (intel64)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download package artifacts
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-intel64.outputs.package-name }}
+          path: /tmp
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Download debug symbols artifacts
+        if: needs.build-macos-intel64.outputs.package-symbols-name != ''
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-intel64.outputs.package-symbols-name }}
+          path: /tmp
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Download checksums
+        if: inputs.checksum == true
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-intel64.outputs.package-name }}-checksums
+          path: /tmp
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Set up AWS CLI
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.CI_INTERNAL_DEVELOPMENT_BUCKET_USER_ACCESS_KEY }}
+          aws-secret-access-key: ${{ secrets.CI_INTERNAL_DEVELOPMENT_BUCKET_USER_SECRET_KEY }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Upload package to S3
+        run: |
+          PACKAGE_NAME="${{ needs.build-macos-intel64.outputs.package-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$PACKAGE_NAME" ]; then
+            aws s3 cp /tmp/$PACKAGE_NAME $S3_URI/
+            echo "S3 URI: $S3_URI/$PACKAGE_NAME"
+          else
+            echo "Package file is empty or does not exist."
+            exit 1
+          fi
+
+      - name: Upload checksum to S3
+        if: inputs.checksum == true
+        run: |
+          PACKAGE_NAME="${{ needs.build-macos-intel64.outputs.package-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$PACKAGE_NAME.sha512" ]; then
+            aws s3 cp /tmp/$PACKAGE_NAME.sha512 $S3_URI/
+          else
+            echo "Warning: Checksum file not found, skipping"
+          fi
+
+      - name: Upload debug symbols to S3
+        if: needs.build-macos-intel64.outputs.package-symbols-name != ''
+        run: |
+          SYMBOLS_NAME="${{ needs.build-macos-intel64.outputs.package-symbols-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$SYMBOLS_NAME" ]; then
+            aws s3 cp /tmp/$SYMBOLS_NAME $S3_URI/
+          else
+            echo "Warning: Debug symbols file not found, skipping"
+          fi
+
+      - name: Upload debug symbols checksum to S3
+        if: inputs.checksum == true && needs.build-macos-intel64.outputs.package-symbols-name != ''
+        run: |
+          SYMBOLS_NAME="${{ needs.build-macos-intel64.outputs.package-symbols-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$SYMBOLS_NAME.sha512" ]; then
+            aws s3 cp /tmp/$SYMBOLS_NAME.sha512 $S3_URI/
+          else
+            echo "Warning: Debug symbols checksum file not found, skipping"
+          fi
+
+  build-macos-arm64:
+    permissions:
+      id-token: write
+      contents: read
+    if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.architecture == 'arm64'
+    runs-on: macos-15
+    timeout-minutes: 90
+    name: Build PKG package (arm64)
+    outputs:
+      package-name: ${{ steps.build.outputs.package-name }}
+      package-symbols-name: ${{ steps.build.outputs.package-symbols-name }}
+      version: ${{ steps.build.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set VERSION
+        run: |
+          VERSION="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' VERSION.json)"
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "ARCH=arm64" >> $GITHUB_ENV
+
+      - name: Append short commit to VERSION file
+        run: |
+          SHORT_COMMIT=$(git rev-parse --short=7 HEAD)
+          if [ -z "$SHORT_COMMIT" ]; then echo "No commit found"; exit 1; fi
+          echo "Found commit: $SHORT_COMMIT"
+          sed -i '' '/"stage":/s/$/,/; /}/{i\
+              "commit": "'"$SHORT_COMMIT"'"'$'\n''}' VERSION.json || exit 1
+          cat VERSION.json
+
+      - name: Install dependencies
+        run: |
+          bash packages/macos/generate_wazuh_packages.sh -i
+
+      - name: Build macOS arm64 package (without notarization)
+        id: build
+        run: |
+          REVISION=${{ inputs.revision || '1' }}
+          FLAGS="-a ${{ env.ARCH }} -j 2 -r $REVISION --verbose "
+          if [ "${{ inputs.checksum }}" == "true" ]; then FLAGS+="--checksum "; fi
+          if [ "${{ inputs.debug }}" == "true" ]; then FLAGS+="--debug "; fi
+          echo "generate_wazuh_packages.sh $FLAGS"
+          sudo bash packages/macos/generate_wazuh_packages.sh $FLAGS
+
+          PACKAGE_NAME=$(find packages/macos/output -maxdepth 1 -type f -name "*agent*.pkg" -exec basename {} 2>/dev/null \;)
+          PACKAGE_SYMBOLS_NAME=$(find packages/macos/output -maxdepth 1 -type f -name "*agent-debug-symbols*.zip" -exec basename {} 2>/dev/null \;)
+
+          echo "package-name=$PACKAGE_NAME" >> $GITHUB_OUTPUT
+          echo "package-symbols-name=$PACKAGE_SYMBOLS_NAME" >> $GITHUB_OUTPUT
+          echo "version=${{ env.VERSION }}" >> $GITHUB_OUTPUT
+
+      - name: Upload package as artifact
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.package-name }}
+          path: packages/macos/output/${{ steps.build.outputs.package-name }}
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Upload debug symbols as artifact
+        if: steps.build.outputs.package-symbols-name != ''
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.package-symbols-name }}
+          path: packages/macos/output/${{ steps.build.outputs.package-symbols-name }}
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Upload checksums as artifacts
+        if: inputs.checksum == true
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.package-name }}-checksums
+          path: |
+            packages/macos/output/${{ steps.build.outputs.package-name }}.sha512
+            packages/macos/output/${{ steps.build.outputs.package-symbols-name }}.sha512
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+  test-macos-arm64:
+    permissions:
+      id-token: write
+      contents: read
+    needs: build-macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 30
+    name: Test PKG package (arm64)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download package artifact
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-arm64.outputs.package-name }}
+          path: packages/macos/output
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Set environment variables
+        run: |
+          echo "PACKAGE_NAME=${{ needs.build-macos-arm64.outputs.package-name }}" >> $GITHUB_ENV
+          echo "VERSION=${{ needs.build-macos-arm64.outputs.version }}" >> $GITHUB_ENV
+          echo "ARCH=arm64" >> $GITHUB_ENV
+
+      - name: Test install macOS package
+        run: |
+          sudo installer -pkg packages/macos/output/${{ env.PACKAGE_NAME }} -target / | sudo tee installer.log
+          if grep -q "The install was successful" "installer.log"; then
+            echo "Installation successfully."
+          else
+            echo "The installation could not be completed."
+            exit 1
+          fi
+
+      - name: Checking files after installation
+        run: |
+          python3 -m venv venv
+          source venv/bin/activate
+          python3 -m pip install -r .github/actions/check_files/requirements.txt
+          sudo /Library/Ossec/bin/wazuh-control stop
+          echo "Running check_files.py (base comparison)"
+          sudo python3 .github/actions/check_files/check_files.py -f ".github/actions/check_files/macos_agent_$(uname -m).csv" --wazuh_gid -1 --wazuh_uid -1 --directory '/Library/Ossec'
+          echo "Running check_files.py (actual state dump)"
+          sudo python3 .github/actions/check_files/check_files.py -b 'macos_actual_state.csv' --wazuh_gid -1 --wazuh_uid -1 --directory '/Library/Ossec'
+
+      - name: Uninstall package
+        run: |
+          sudo /bin/rm -r /Library/Ossec
+          sudo /bin/rm -f /Library/LaunchDaemons/com.wazuh.agent.plist
+          sudo /bin/rm -rf /Library/StartupItems/WAZUH
+          sudo /usr/bin/dscl . -delete "/Users/wazuh"
+          sudo /usr/bin/dscl . -delete "/Groups/wazuh"
+          sudo /usr/sbin/pkgutil --forget com.wazuh.pkg.wazuh-agent
+
+      - name: Get last stable version
+        id: last-stable-version
+        uses: ./.github/actions/5_builderpackage_get-last-stable-version
+        with:
+          repo_owner: wazuh
+          repo_name: wazuh
+          testing_version: ${{ env.VERSION }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get package url of the last stable version
+        id: upgrade-package-url
+        uses: ./.github/actions/5_builderpackage_get-upgrade-test-package-url
+        with:
+          component: agent
+          os: macos
+          version: ${{ steps.last-stable-version.outputs.latest_stable_version }}
+          architecture: ${{ env.ARCH }}
+
+      - name: Test uninstall and upgrade from ${{ steps.last-stable-version.outputs.latest_stable_version }} to ${{ env.VERSION }}
+        uses: ./.github/actions/5_builderpackage_macos-smoke-upgrade-test
+        with:
+          old_package_url: ${{ steps.upgrade-package-url.outputs.testing_package_url }}
+          expected_upgrade_version: ${{ env.VERSION }}
+
+  upload-macos-arm64-to-s3:
+    permissions:
+      id-token: write
+      contents: read
+    needs: [build-macos-arm64, test-macos-arm64]
+    if: success()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    name: Upload PKG to S3 (arm64)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download package artifacts
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-arm64.outputs.package-name }}
+          path: /tmp
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Download debug symbols artifacts
+        if: needs.build-macos-arm64.outputs.package-symbols-name != ''
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-arm64.outputs.package-symbols-name }}
+          path: /tmp
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Download checksums
+        if: inputs.checksum == true
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: ${{ needs.build-macos-arm64.outputs.package-name }}-checksums
+          path: /tmp
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Set up AWS CLI
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.CI_INTERNAL_DEVELOPMENT_BUCKET_USER_ACCESS_KEY }}
+          aws-secret-access-key: ${{ secrets.CI_INTERNAL_DEVELOPMENT_BUCKET_USER_SECRET_KEY }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Upload package to S3
+        run: |
+          PACKAGE_NAME="${{ needs.build-macos-arm64.outputs.package-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$PACKAGE_NAME" ]; then
+            aws s3 cp /tmp/$PACKAGE_NAME $S3_URI/
+            echo "S3 URI: $S3_URI/$PACKAGE_NAME"
+          else
+            echo "Package file is empty or does not exist."
+            exit 1
+          fi
+
+      - name: Upload checksum to S3
+        if: inputs.checksum == true
+        run: |
+          PACKAGE_NAME="${{ needs.build-macos-arm64.outputs.package-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$PACKAGE_NAME.sha512" ]; then
+            aws s3 cp /tmp/$PACKAGE_NAME.sha512 $S3_URI/
+          else
+            echo "Warning: Checksum file not found, skipping"
+          fi
+
+      - name: Upload debug symbols to S3
+        if: needs.build-macos-arm64.outputs.package-symbols-name != ''
+        run: |
+          SYMBOLS_NAME="${{ needs.build-macos-arm64.outputs.package-symbols-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$SYMBOLS_NAME" ]; then
+            aws s3 cp /tmp/$SYMBOLS_NAME $S3_URI/
+          else
+            echo "Warning: Debug symbols file not found, skipping"
+          fi
+
+      - name: Upload debug symbols checksum to S3
+        if: inputs.checksum == true && needs.build-macos-arm64.outputs.package-symbols-name != ''
+        run: |
+          SYMBOLS_NAME="${{ needs.build-macos-arm64.outputs.package-symbols-name }}"
+          S3_URI="s3://xdrsiem-packages-dev-internal/development/wazuh/5.x/main/packages"
+          if [ -s "/tmp/$SYMBOLS_NAME.sha512" ]; then
+            aws s3 cp /tmp/$SYMBOLS_NAME.sha512 $S3_URI/
+          else
+            echo "Warning: Debug symbols checksum file not found, skipping"
+          fi
+
+  smoke-test-macos:
+    needs: [upload-macos-arm64-to-s3, detect-changes]
+    if: success()
+    uses: ./.github/workflows/5_testintegration_agent-start.yml
+    with:
+      base_branch: ''
+      platform: 'macos'
+    secrets: inherit
+
+  detect-changes:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    name: Detect changed macOS test modules
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+      any_matched: ${{ steps.detect.outputs.any_matched }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed modules
+        id: detect
+        uses: ./.github/actions/5_testintegration_detect-changes
+        with:
+          modules-config: .github/test_modules_macos.json
+          none-matrix: '{"include":[{"name":"none","shard_name":"none","pytest_target":"","pytest_extra_args":"","pytest_tier_args":"","pre_install":"","timeout_minutes":1}]}'
+          field-defaults: '{"pytest_extra_args":"","pre_install":"","timeout_minutes":120}'
+
+  run-integration-tests:
+    needs: [upload-macos-arm64-to-s3, detect-changes]
+    if: >
+      needs.upload-macos-arm64-to-s3.result == 'success' &&
+      needs.detect-changes.result == 'success'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.detect-changes.outputs.matrix) }}
+    name: ${{ matrix.name == 'none' && 'Skipped IT MacOS - no relevant changes' || format('IT MacOS - {0} ({1})', matrix.name, matrix.shard_name) }}
+    uses: ./.github/workflows/5_testintegration_macos-integration-tests.yml
+    with:
+      base_branch: ${{ github.event.pull_request.base.ref }}
+      build_run_id: ${{ github.run_id }}
+      module_name: ${{ matrix.name }}
+      shard_name: ${{ matrix.shard_name }}
+      pytest_target: ${{ matrix.pytest_target }}
+      pytest_extra_args: ${{ matrix.pytest_extra_args }}
+      pytest_tier_args: ${{ matrix.pytest_tier_args }}
+      pre_install: ${{ matrix.pre_install }}
+      timeout_minutes: ${{ matrix.timeout_minutes }}
+    secrets: inherit

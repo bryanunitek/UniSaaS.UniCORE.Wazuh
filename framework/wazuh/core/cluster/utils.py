@@ -1,14 +1,17 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import contextlib
 import fcntl
 import json
 import logging
 import os
 import re
+import select
 import signal
 import socket
+import threading
 import time
 import typing
 from contextvars import ContextVar
@@ -17,229 +20,112 @@ from glob import glob
 from operator import setitem
 
 from wazuh.core import common, pyDaemonModule
-from wazuh.core.configuration import get_ossec_conf
-from wazuh.core.exception import WazuhError, WazuhException, WazuhInternalError, WazuhHAPHelperError
+from wazuh.core.configuration import get_manager_conf
+from wazuh.core.exception import WazuhError, WazuhException, WazuhInternalError
 from wazuh.core.results import WazuhResult
 from wazuh.core.utils import temporary_cache
-from wazuh.core.wazuh_socket import create_wazuh_socket_message
 from wazuh.core.wlogging import WazuhLogger
 
-NO = 'no'
-YES = 'yes'
-DISABLED = 'disabled'
-HAPROXY_HELPER = 'haproxy_helper'
-HAPROXY_DISABLED = 'haproxy_disabled'
-HAPROXY_ADDRESS = 'haproxy_address'
-HAPROXY_PORT = 'haproxy_port'
-HAPROXY_PROTOCOL = 'haproxy_protocol'
-HAPROXY_USER = 'haproxy_user'
-HAPROXY_PASSWORD = 'haproxy_password'
-HAPROXY_BACKEND = 'haproxy_backend'
-HAPROXY_RESOLVER = 'haproxy_resolver'
-HAPROXY_CERT = 'haproxy_cert'
-CLIENT_CERT = 'client_cert'
-CLIENT_CERT_KEY = 'client_cert_key'
-CLIENT_CERT_PASSWORD = 'client_cert_password'
-FREQUENCY = 'frequency'
-EXCLUDED_NODES = 'excluded_nodes'
-AGENT_CHUNK_SIZE = 'agent_chunk_size'
-AGENT_RECONNECTION_TIME = 'agent_reconnection_time'
-AGENT_RECONNECTION_STABILITY_TIME = 'agent_reconnection_stability_time'
-IMBALANCE_TOLERANCE = 'imbalance_tolerance'
-REMOVE_DISCONNECTED_NODE_AFTER = 'remove_disconnected_node_after'
-
 logger = logging.getLogger('wazuh')
-execq_lockfile = os.path.join(common.WAZUH_PATH, "var", "run", ".api_execq_lock")
-
-HELPER_DEFAULTS = {
-    HAPROXY_PORT: 5555,
-    HAPROXY_PROTOCOL: 'http',
-    HAPROXY_BACKEND: 'wazuh_reporting',
-    HAPROXY_RESOLVER: None,
-    HAPROXY_CERT: True,
-    CLIENT_CERT: None,
-    CLIENT_CERT_KEY: None,
-    CLIENT_CERT_PASSWORD: None,
-    EXCLUDED_NODES: [],
-    FREQUENCY: 60,
-    AGENT_CHUNK_SIZE: 300,
-    AGENT_RECONNECTION_TIME: 5,
-    AGENT_RECONNECTION_STABILITY_TIME: 60,
-    IMBALANCE_TOLERANCE: 0.1,
-    REMOVE_DISCONNECTED_NODE_AFTER: 240,
-}
+# Lockfile for preventing concurrent API restart/reload operations
+api_operation_lockfile = os.path.join(common.WAZUH_PATH, "var", "run", ".api_operation_lock")
+# Privileged helper the control module runs; the same protocol is used when the control socket is unavailable.
+SERVICE_CONTROL_NAME = 'wazuh-manager-service-control'
+SERVICE_CONTROL_STATUS_FD = 3
+SERVICE_CONTROL_TIMEOUT = 5
+# Seconds an accepted request waits for the helper's own check, and how often it looks; together with the acceptance
+# timeout this stays within the API's default request timeout (10 seconds).
+SERVICE_CONTROL_CHECK_TIMEOUT = 4
+SERVICE_CONTROL_POLL_INTERVAL = 0.05
+SERVICE_CONTROL_MAX_OUTPUT = 4096
+# Written by wazuh-manager-control (src/init/wazuh-server.sh), relative to WAZUH_PATH: the marker of a restart or
+# reload in progress, and the pid of the run that holds the start-script lock (LOCK_PID there).
+RESTART_MARKER = os.path.join('var', 'run', '.restart')
+START_LOCK_PID = os.path.join('var', 'start-script-lock', 'pid')
 
 
-def _parse_haproxy_helper_integer_values(helper_config: dict) -> dict:
-    """Parse HAProxy helper integer values.
+def read_cluster_config(config_file=None) -> typing.Dict:
+    """Read the cluster configuration from etc/wazuh-manager.conf.
 
-    Parameters
-    ----------
-    helper_config : dict
-        Configuration to parse.
-
-    Returns
-    -------
-    dict
-        Parsed configuration with integer values.
-
-    Raises
-    ------
-    WazuhError (3004)
-        If some value has an invalid type.
-    """
-    for field in [
-        HAPROXY_PORT,
-        FREQUENCY,
-        AGENT_RECONNECTION_STABILITY_TIME,
-        AGENT_RECONNECTION_TIME,
-        AGENT_CHUNK_SIZE,
-        REMOVE_DISCONNECTED_NODE_AFTER
-    ]:
-        if helper_config.get(field):
-            try:
-                helper_config[field] = int(helper_config[field])
-            except ValueError:
-                raise WazuhError(3004, extra_message=f"HAProxy Helper {field} must be an integer.")
-    return helper_config
-
-
-def _parse_haproxy_helper_float_values(helper_config: dict) -> dict:
-    """Parse HAProxy helper float values.
-
-    Parameters
-    ----------
-    helper_config : dict
-        Configuration to parse.
-
-    Returns
-    -------
-    dict
-        Parsed configuration with float values.
-
-    Raises
-    ------
-    WazuhError (3004)
-        If some value has an invalid type.
-    """
-    for field in [IMBALANCE_TOLERANCE]:
-        if helper_config.get(field):
-            try:
-                helper_config[field] = float(helper_config[field])
-            except ValueError:
-                raise WazuhError(3004, extra_message=f"HAProxy Helper {field} must be a float.")
-    return helper_config
-
-
-def parse_haproxy_helper_config(helper_config: dict) -> dict:
-    """Parse HAProxy helper configuration section.
-
-    Parameters
-    ----------
-    helper_config : dict
-        Configuration to parse.
-
-    Returns
-    -------
-    dict
-        Parsed configuration for HAProxy Helper.
-
-    Raises
-    ------
-    WazuhError (3004)
-        If some value has an invalid type.
-    WazuhHAPHelperError (3042)
-        If the used protocol is HTTPS and the HAProxy certificate is not defined.
-    """
-    # If any value is missing from user's cluster configuration, add the default one.
-    for value_name in set(HELPER_DEFAULTS.keys()) - set(helper_config.keys()):
-        helper_config[value_name] = HELPER_DEFAULTS[value_name]
-
-    if helper_config[HAPROXY_DISABLED] == NO:
-        helper_config[HAPROXY_DISABLED] = False
-    elif helper_config[HAPROXY_DISABLED] == YES:
-        helper_config[HAPROXY_DISABLED] = True
-
-    helper_config = _parse_haproxy_helper_integer_values(helper_config)
-    helper_config = _parse_haproxy_helper_float_values(helper_config)
-
-    # When the used protocol is HTTPS and the HAProxy certificate is not defined, an error is raised.
-    # If the client certificate info is not declared and the tls_ca parameter in the Dataplane API configuration is set,
-    # the communication fails
-    if helper_config[HAPROXY_PROTOCOL].lower() == 'https' and type(helper_config[HAPROXY_CERT]) == bool:
-        raise WazuhHAPHelperError(3042, extra_message='HAProxy certificate file required in the haproxy_cert parameter')
-
-    return helper_config
-
-
-def read_cluster_config(config_file=common.OSSEC_CONF, from_import=False) -> typing.Dict:
-    """Read cluster configuration from ossec.conf.
-
-    If some fields are missing in the ossec.conf cluster configuration, they are replaced
-    with default values.
-    If there is no cluster configuration at all, the default configuration is marked as disabled.
+    The section comes from the effective document: every option the file omits takes the default of the schema
+    (the same one the C daemons and the engine use), so there is no separate default table here.
 
     Parameters
     ----------
     config_file : str
-        Path to configuration file.
-    from_import : bool
-        This flag indicates whether this function has been called from a module load (True) or from a function (False).
+        Path to configuration file. Default: common.MANAGER_CONF.
+
+    Raises
+    ------
+    WazuhError(3006)
+        The configuration could not be read or is invalid.
 
     Returns
     -------
     config_cluster : dict
         Dictionary with cluster configuration.
     """
-    cluster_default_configuration = {
-        'disabled': False,
-        'node_type': 'master',
-        'name': 'wazuh',
-        'node_name': 'node01',
-        'key': '',
-        'port': 1516,
-        'bind_addr': '0.0.0.0',
-        'nodes': ['NODE_IP'],
-        'hidden': 'no'
-    }
-
     try:
-        config_cluster = get_ossec_conf(section='cluster', conf_file=config_file, from_import=from_import)['cluster']
+        config_cluster = get_manager_conf(section='cluster', conf_file=config_file or common.MANAGER_CONF)['cluster']
     except WazuhException as e:
-        if e.code == 1106:
-            # If no cluster configuration is present in ossec.conf, return default configuration but disabling it.
-            cluster_default_configuration['disabled'] = True
-            return cluster_default_configuration
-        else:
-            raise WazuhError(3006, extra_message=e.message)
+        raise WazuhError(3006, extra_message=e.message)
     except Exception as e:
         raise WazuhError(3006, extra_message=str(e))
 
-    # If any value is missing from user's cluster configuration, add the default one.
-    for value_name in set(cluster_default_configuration.keys()) - set(config_cluster.keys()):
-        config_cluster[value_name] = cluster_default_configuration[value_name]
-
-    if isinstance(config_cluster['port'], str) and not config_cluster['port'].isdigit():
-        raise WazuhError(3004, extra_message="Cluster port must be an integer.")
-
-    config_cluster['port'] = int(config_cluster['port'])
-    if config_cluster[DISABLED] == NO:
-        config_cluster[DISABLED] = False
-    elif config_cluster[DISABLED] == YES:
-        config_cluster[DISABLED] = True
-    elif not isinstance(config_cluster[DISABLED], bool):
-        raise WazuhError(3004,
-                         extra_message=f"Allowed values for 'disabled' field are 'yes' and 'no'. "
-                                       f"Found: '{config_cluster['disabled']}'")
-
-    if config_cluster['node_type'] == 'client':
-        logger.info("Deprecated node type 'client'. Using 'worker' instead.")
-        config_cluster['node_type'] = 'worker'
-
-    if config_cluster.get(HAPROXY_HELPER):
-        config_cluster[HAPROXY_HELPER] = parse_haproxy_helper_config(config_cluster[HAPROXY_HELPER])
-
+    # Types and ranges (port, node_type, key...) are guaranteed by the schema; check_cluster_config() keeps only
+    # what the schema cannot express (reserved addresses).
     return config_cluster
+
+
+def restart_in_progress() -> bool:
+    """Tell whether wazuh-manager-control is restarting or reloading the manager.
+
+    The control script writes var/run/.restart only while it holds var/start-script-lock, and removes it before
+    releasing the lock. A marker whose lock holder is gone was left by a run that was killed, for example a reload
+    that systemd timed out, so it does not count.
+
+    Returns
+    -------
+    bool
+        True if the marker exists and the process holding the start-script lock is alive.
+    """
+    if not os.path.exists(os.path.join(common.WAZUH_PATH, RESTART_MARKER)):
+        return False
+
+    try:
+        with open(os.path.join(common.WAZUH_PATH, START_LOCK_PID)) as pid_file:
+            pid = int(pid_file.read().strip())
+    except (OSError, ValueError):
+        # ValueError: not a number, or bytes that aren't text.
+        return False
+
+    return pid > 0 and process_exists(pid)
+
+
+def process_exists(pid: int) -> bool:
+    """Tell whether a process exists, whoever runs it.
+
+    Signal 0 checks without signalling. Unlike looking for /proc/<pid>, it also sees a process of another user
+    when /proc is mounted with hidepid, as the control script runs as root and the API does not.
+
+    Parameters
+    ----------
+    pid : int
+        Process ID.
+
+    Returns
+    -------
+    bool
+        True if the process exists.
+    """
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OverflowError):
+        return False
+
+    return True
 
 
 @temporary_cache()
@@ -254,7 +140,7 @@ def get_manager_status(cache=False) -> typing.Dict:
     Returns
     -------
     data : dict
-        Dict whose keys are daemons and the values are the status.
+        Dict whose keys are daemons and the values are the status. The API daemon is only included on master nodes.
     """
     # Check /proc directory availability
     proc_path = "/proc"
@@ -263,16 +149,21 @@ def get_manager_status(cache=False) -> typing.Dict:
     except (PermissionError, FileNotFoundError) as e:
         raise WazuhInternalError(1913, extra_message=str(e))
 
-    processes = ['wazuh-agentlessd', 'wazuh-analysisd', 'wazuh-authd', 'wazuh-csyslogd', 'wazuh-monitord',
-                 'wazuh-execd', 'wazuh-integratord', 'wazuh-logcollector', 'wazuh-maild', 'wazuh-remoted',
-                 'wazuh-reportd', 'wazuh-syscheckd', 'wazuh-clusterd', 'wazuh-modulesd', 'wazuh-db', 'wazuh-apid']
+    processes = ['wazuh-manager-analysisd', 'wazuh-manager-authd',
+                 'wazuh-manager-remoted', 'wazuh-manager-clusterd',
+                 'wazuh-manager-modulesd', 'wazuh-manager-db']
+
+    # The API daemon is only started on the master node (src/init/wazuh-server.sh).
+    if read_config()['node_type'] == 'master':
+        processes.append('wazuh-manager-apid')
 
     data, pidfile_regex, run_dir = {}, re.compile(r'.+\-(\d+)\.pid$'), os.path.join(common.WAZUH_PATH, "var", "run")
+    restarting = restart_in_progress()
     for process in processes:
         pidfile = glob(os.path.join(run_dir, f"{process}-*.pid"))
         if os.path.exists(os.path.join(run_dir, f"{process}.failed")):
             data[process] = 'failed'
-        elif os.path.exists(os.path.join(run_dir, ".restart")):
+        elif restarting:
             data[process] = 'restarting'
         elif os.path.exists(os.path.join(run_dir, f"{process}.start")):
             data[process] = 'starting'
@@ -300,26 +191,287 @@ def get_cluster_status() -> typing.Dict:
     dict
         Cluster status.
     """
-    cluster_status = {"enabled": "no" if read_cluster_config()['disabled'] else "yes"}
     try:
-        cluster_status |= {"running": "yes" if get_manager_status()['wazuh-clusterd'] == 'running' else "no"}
+        cluster_status = {"running": "yes" if get_manager_status()['wazuh-manager-clusterd'] == 'running' else "no"}
     except WazuhInternalError:
-        cluster_status |= {"running": "no"}
+        cluster_status = {"running": "no"}
 
     return cluster_status
+
+
+def _reap_service_control(pid: int, stderr_fd: int, action: str, output: bytes = b'') -> None:
+    """Wait for an accepted service-control helper and log how it ended.
+
+    The helper's standard error is drained until every holder closes it, so the helper (and what it runs) never
+    blocks or fails on a full or broken pipe while this process lives.
+
+    Parameters
+    ----------
+    pid : int
+        PID of the helper.
+    stderr_fd : int
+        Read end of the helper's standard error.
+    action : str
+        Action the helper runs ('restart' or 'reload').
+    output : bytes
+        What the helper wrote to its standard error before this was called.
+    """
+    try:
+        while chunk := os.read(stderr_fd, 4096):
+            output = (output + chunk)[-SERVICE_CONTROL_MAX_OUTPUT:]
+    except OSError:
+        pass
+    finally:
+        os.close(stderr_fd)
+
+    try:
+        _, status = os.waitpid(pid, 0)
+    except ChildProcessError:
+        return
+
+    exit_code = os.waitstatus_to_exitcode(status)
+    if exit_code != 0:
+        reason = output.decode(errors='replace').strip()
+        logger.error(f"The manager {action} run by {SERVICE_CONTROL_NAME} failed (exit code {exit_code})"
+                     f"{f': {reason}' if reason else ''}")
+
+
+def _run_service_control(action: str) -> None:
+    """Ask the privileged service-control helper to restart or reload the manager.
+
+    This is the path the control module takes, used directly when the control socket is unavailable (modulesd is
+    not running). The helper reports acceptance by writing '1' on descriptor 3 before it runs the action; it runs in
+    its own process group so that stopping this daemon, which the action does, does not stop it. A refusal of the
+    check it runs after accepting is reported too, when it comes within `SERVICE_CONTROL_CHECK_TIMEOUT` seconds.
+
+    The helper is spawned with `os.posix_spawn`, the only primitive that both places the status pipe on descriptor 3
+    and runs no Python code in the child. It gets a new process group (`setpgroup`), not a new session: `setsid`
+    needs POSIX_SPAWN_SETSID, which the bundled interpreter is built without (it raises NotImplementedError). This
+    daemon has no controlling terminal and nothing signals its session, so the process group detaches it equally.
+
+    Parameters
+    ----------
+    action : str
+        Action to run ('restart' or 'reload').
+
+    Raises
+    ------
+    WazuhInternalError(1903)
+        If the helper cannot be run.
+    WazuhError(1904)
+        If the helper refused the action (its check included) or did not accept it in time.
+    """
+    helper = os.path.join(common.WAZUH_PATH, 'bin', SERVICE_CONTROL_NAME)
+    status_r = status_w = stderr_r = stderr_w = devnull = None
+    try:
+        status_r, status_w = os.pipe()
+        stderr_r, stderr_w = os.pipe()
+        # Keep the child's descriptors away from 0-3, so that no DUP2 below targets its own source (a DUP2 onto
+        # itself would leave the close-on-exec flag set).
+        status_w = _move_fd_high(status_w)
+        stderr_w = _move_fd_high(stderr_w)
+        devnull = _move_fd_high(os.open(os.devnull, os.O_RDWR))
+        pid = os.posix_spawn(helper, [helper, action], {},
+                             file_actions=[(os.POSIX_SPAWN_DUP2, devnull, 0),
+                                           (os.POSIX_SPAWN_DUP2, devnull, 1),
+                                           (os.POSIX_SPAWN_DUP2, stderr_w, 2),
+                                           (os.POSIX_SPAWN_DUP2, status_w, SERVICE_CONTROL_STATUS_FD)],
+                             setpgroup=0)
+    except (OSError, NotImplementedError) as e:
+        # NotImplementedError: a spawn attribute the interpreter was built without.
+        for fd in (status_r, stderr_r):
+            if fd is not None:
+                os.close(fd)
+        raise WazuhInternalError(1903, extra_message=f"{helper}: {getattr(e, 'strerror', None) or e}")
+    finally:
+        for fd in (status_w, stderr_w, devnull):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    try:
+        ready, _, _ = select.select([status_r], [], [], SERVICE_CONTROL_TIMEOUT)
+        accepted = os.read(status_r, 1) if ready else None
+    finally:
+        os.close(status_r)
+
+    output = b''
+    exit_code = None
+    if accepted == b'1':
+        # On a systemd host the helper checks the configuration and credentials after accepting and before it
+        # hands the action to systemctl, which it then becomes (exec). Wait a bounded time for that verdict: a
+        # refusal (the helper exits non-zero) is answered as such; once the helper has become something else, or
+        # the wait is over, the action is under way and its outcome is only logged.
+        deadline = time.monotonic() + SERVICE_CONTROL_CHECK_TIMEOUT
+        while exit_code is None and _is_service_control(pid) and time.monotonic() < deadline:
+            output = _read_available(stderr_r, output, timeout=SERVICE_CONTROL_POLL_INTERVAL)
+            waited, status = os.waitpid(pid, os.WNOHANG)
+            if waited == pid:
+                exit_code = os.waitstatus_to_exitcode(status)
+
+        if exit_code is None:
+            logger.info(f"Manager {action} accepted by {SERVICE_CONTROL_NAME}")
+            threading.Thread(target=_reap_service_control, args=(pid, stderr_r, action, output), daemon=True).start()
+            return
+        if exit_code == 0:
+            os.close(stderr_r)
+            logger.info(f"Manager {action} run by {SERVICE_CONTROL_NAME}")
+            return
+    else:
+        if accepted is None:
+            os.kill(pid, signal.SIGKILL)
+        _, status = os.waitpid(pid, 0)
+        exit_code = os.waitstatus_to_exitcode(status)
+
+    output = _read_available(stderr_r, output, timeout=0)
+    os.close(stderr_r)
+    reason = output.decode(errors='replace').strip()
+
+    if accepted is None:
+        detail = f"no answer within {SERVICE_CONTROL_TIMEOUT} seconds"
+    else:
+        detail = f"exit code {exit_code}"
+    raise WazuhError(1904, extra_message={'action': action,
+                                          'detail': f"{detail}{f': {reason}' if reason else ''}"})
+
+
+def _is_service_control(pid: int) -> bool:
+    """Whether the process is still the service-control helper, i.e. has not replaced itself with what it runs.
+
+    Parameters
+    ----------
+    pid : int
+        PID of the helper.
+
+    Returns
+    -------
+    bool
+        True while the process runs the helper's own image (the kernel keeps 15 characters of its name).
+    """
+    try:
+        with open(f'/proc/{pid}/comm') as comm:
+            return comm.read().strip() == SERVICE_CONTROL_NAME[:15]
+    except OSError:
+        return False
+
+
+def _read_available(fd: int, output: bytes, timeout: float) -> bytes:
+    """Append to `output` what `fd` has to read within `timeout` seconds, keeping the last bytes only.
+
+    Parameters
+    ----------
+    fd : int
+        Descriptor to read.
+    output : bytes
+        What was read so far.
+    timeout : float
+        Seconds to wait for the descriptor to be readable.
+
+    Returns
+    -------
+    bytes
+        `output` followed by what was read, at most `SERVICE_CONTROL_MAX_OUTPUT` bytes.
+    """
+    try:
+        while select.select([fd], [], [], timeout)[0]:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            output = (output + chunk)[-SERVICE_CONTROL_MAX_OUTPUT:]
+            timeout = 0
+    except OSError:
+        pass
+
+    return output
+
+
+def _move_fd_high(fd: int) -> int:
+    """Move a descriptor above the standard and status descriptors.
+
+    Parameters
+    ----------
+    fd : int
+        Descriptor to move; it is closed.
+
+    Returns
+    -------
+    int
+        Close-on-exec duplicate of `fd`, numbered 10 or higher.
+    """
+    try:
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+    finally:
+        os.close(fd)
+
+
+def _send_control_command(msg: str) -> None:
+    """Send a command to the Wazuh manager control socket.
+
+    When the socket does not exist or refuses the connection (modulesd is not running), the command is run through
+    the privileged service-control helper instead, as the control module itself would.
+
+    Parameters
+    ----------
+    msg : str
+        Command to send ('restart' or 'reload').
+
+    Raises
+    ------
+    WazuhInternalError(1903)
+        If the control socket is unavailable and the service-control helper cannot be run.
+    WazuhError(1904)
+        If the control socket is unavailable and the service-control helper refused the command.
+    WazuhInternalError(1014)
+        If there is a socket communication error.
+    """
+    lock_file = open(api_operation_lockfile, 'a+')
+    fcntl.lockf(lock_file, fcntl.LOCK_EX)
+    try:
+        socket_path = common.CONTROL_SOCKET
+        conn = None
+        if os.path.exists(socket_path):
+            conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                conn.connect(socket_path)
+            except socket.error as e:
+                conn.close()
+                conn = None
+                logger.warning(f"{WazuhInternalError(1902, extra_message=str(e)).message}. "
+                               f"Using {SERVICE_CONTROL_NAME}")
+        else:
+            logger.warning(f"{WazuhInternalError(1901).message}. Using {SERVICE_CONTROL_NAME}")
+
+        if conn is None:
+            _run_service_control(msg)
+            return
+
+        try:
+            conn.send(msg.encode())
+            response = conn.recv(1024).decode().strip()
+            conn.close()
+
+            if not response.startswith('ok'):
+                raise WazuhInternalError(1014, extra_message=response)
+        except socket.error as e:
+            raise WazuhInternalError(1014, extra_message=str(e))
+    finally:
+        fcntl.lockf(lock_file, fcntl.LOCK_UN)
+        lock_file.close()
+        read_config.cache_clear()
 
 
 def manager_restart() -> WazuhResult:
     """Restart Wazuh manager.
 
-    Send JSON message with the 'restart-wazuh' command to common.EXECQ_SOCKET socket.
+    Send 'restart' command to common.CONTROL_SOCKET socket, or run it through the service-control helper when the
+    socket is unavailable.
 
     Raises
     ------
-    WazuhInternalError(1901)
-        If the socket path doesn't exist.
-    WazuhInternalError(1902)
-        If there is a socket connection error.
+    WazuhInternalError(1903)
+        If the control socket is unavailable and the service-control helper cannot be run.
+    WazuhError(1904)
+        If the control socket is unavailable and the service-control helper refused the command.
     WazuhInternalError(1014)
         If there is a socket communication error.
 
@@ -328,36 +480,32 @@ def manager_restart() -> WazuhResult:
     WazuhResult
         Confirmation message.
     """
-    lock_file = open(execq_lockfile, 'a+')
-    fcntl.lockf(lock_file, fcntl.LOCK_EX)
-    try:
-        # execq socket path
-        socket_path = common.EXECQ_SOCKET
-        # json msg for restarting Wazuh manager
-        msg = json.dumps(create_wazuh_socket_message(origin={'module': common.origin_module.get()},
-                                                     command=common.RESTART_WAZUH_COMMAND,
-                                                     parameters={'extra_args': [], 'alert': {}}))
-        # initialize socket
-        if os.path.exists(socket_path):
-            try:
-                conn = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-                conn.connect(socket_path)
-            except socket.error:
-                raise WazuhInternalError(1902)
-        else:
-            raise WazuhInternalError(1901)
-
-        try:
-            conn.send(msg.encode())
-            conn.close()
-        except socket.error as e:
-            raise WazuhInternalError(1014, extra_message=str(e))
-    finally:
-        fcntl.lockf(lock_file, fcntl.LOCK_UN)
-        lock_file.close()
-        read_config.cache_clear()
-
+    _send_control_command('restart')
     return WazuhResult({'message': 'Restart request sent'})
+
+
+def manager_reload() -> WazuhResult:
+    """Reload Wazuh manager.
+
+    Send 'reload' command to common.CONTROL_SOCKET socket, or run it through the service-control helper when the
+    socket is unavailable.
+
+    Raises
+    ------
+    WazuhInternalError(1903)
+        If the control socket is unavailable and the service-control helper cannot be run.
+    WazuhError(1904)
+        If the control socket is unavailable and the service-control helper refused the command.
+    WazuhInternalError(1014)
+        If there is a socket communication error.
+
+    Returns
+    -------
+    WazuhResult
+        Confirmation message.
+    """
+    _send_control_command('reload')
+    return WazuhResult({'message': 'Reload request sent'})
 
 
 @lru_cache()
@@ -410,8 +558,79 @@ def safe_join(base_path: str, *paths: str) -> str:
     return final_path
 
 
+
+# Prefix of the cluster wire paths (cluster.json keys and file names exchanged between nodes) that name a file of the
+# configuration directory. The wire keeps the historical '<home>/etc' layout byte-identical across versions, while the
+# directory itself is common.CONF_PATH (a fixed absolute path outside the home on an installed manager).
+_WIRE_CONF_PREFIX = 'etc'
+
+
+def local_path(rel: str) -> str:
+    """Translate a cluster wire path into the local absolute path.
+
+    Wire paths under 'etc' are rooted at common.CONF_PATH; every other one at common.WAZUH_PATH. Both are joined with
+    safe_join(), so a path escaping its root (e.g. 'etc/../x') is refused instead of being re-rooted elsewhere.
+
+    Parameters
+    ----------
+    rel : str
+        Wire path, relative to the manager home (a leading separator is ignored, as safe_join() does).
+
+    Raises
+    ------
+    WazuhInternalError(3003)
+        If the resulting path is outside its root.
+
+    Returns
+    -------
+    str
+        Normalized absolute local path.
+    """
+    stripped = rel.lstrip(os.sep).lstrip('/')
+    if stripped == _WIRE_CONF_PREFIX or stripped.startswith(_WIRE_CONF_PREFIX + '/'):
+        return safe_join(common.CONF_PATH, stripped[len(_WIRE_CONF_PREFIX):])
+    return safe_join(common.WAZUH_PATH, rel)
+
+
+def wire_path(abs_path: str) -> str:
+    """Translate a local absolute path into its cluster wire path (the inverse of local_path()).
+
+    A trailing separator in `abs_path` is kept in the result, so directory keys keep the 'etc/' and 'etc/shared/'
+    shape of cluster.json.
+
+    Parameters
+    ----------
+    abs_path : str
+        Absolute path under common.CONF_PATH or common.WAZUH_PATH.
+
+    Raises
+    ------
+    WazuhInternalError(3003)
+        If the path is under neither root.
+
+    Returns
+    -------
+    str
+        Wire path: 'etc[/<path relative to CONF_PATH>]' or the path relative to WAZUH_PATH.
+    """
+    trailing = '/' if abs_path.endswith(os.sep) else ''
+    target = os.path.normpath(abs_path)
+    conf_base = os.path.normpath(common.CONF_PATH)
+    home_base = os.path.normpath(common.WAZUH_PATH)
+
+    # The configuration directory is checked first: in a repository checkout it lies inside WAZUH_PATH.
+    if os.path.commonpath([conf_base, target]) == conf_base:
+        rel = os.path.relpath(target, conf_base)
+        wire = _WIRE_CONF_PREFIX if rel == '.' else f'{_WIRE_CONF_PREFIX}/{rel}'
+    elif os.path.commonpath([home_base, target]) == home_base and target != home_base:
+        wire = os.path.relpath(target, home_base)
+    else:
+        raise WazuhInternalError(3003, extra_message=f"unsafe path '{target}'")
+
+    return wire + trailing
+
 @lru_cache()
-def read_config(config_file=common.OSSEC_CONF):
+def read_config(config_file=None):
     """Get the cluster configuration.
 
     Parameters
@@ -458,23 +677,17 @@ class ClusterFilter(logging.Filter):
         record.subtag = self.subtag
         return True
 
-    def update_tag(self, new_tag: str):
-        self.tag = new_tag
-
-    def update_subtag(self, new_subtag: str):
-        self.subtag = new_subtag
-
 
 class ClusterLogger(WazuhLogger):
     """
-    Define the logger used by wazuh-clusterd.
+    Define the logger used by wazuh-manager-clusterd.
     """
 
     def setup_logger(self):
         """
         Set ups cluster logger. In addition to super().setup_logger() this method adds:
             * A filter to add tag and subtags to cluster logs
-            * Sets log level based on the "debug_level" parameter received from wazuh-clusterd binary.
+            * Sets log level based on the "debug_level" parameter received from wazuh-manager-clusterd binary.
         """
         super().setup_logger()
         self.logger.addFilter(ClusterFilter(tag='Cluster', subtag='Main'))
@@ -516,7 +729,7 @@ def process_spawn_sleep(child):
         Process child number.
     """
     pid = os.getpid()
-    pyDaemonModule.create_pid(f'wazuh-clusterd_child_{child}', pid)
+    pyDaemonModule.create_pid(f'wazuh-manager-clusterd_child_{child}', pid)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -558,19 +771,6 @@ async def forward_function(func: callable, f_kwargs: dict = None, request_type: 
                           broadcasting=broadcasting)
     pool = concurrent.futures.ThreadPoolExecutor()
     return pool.submit(run, dapi.distribute_function()).result()
-
-
-def running_in_master_node() -> bool:
-    """Determine if cluster is disabled or API is running in a master node.
-
-    Returns
-    -------
-    bool
-        True if API is running in master node or if cluster is disabled else False.
-    """
-    cluster_config = read_cluster_config()
-
-    return cluster_config['disabled'] or cluster_config['node_type'] == 'master'
 
 
 def raise_if_exc(result: object) -> None:

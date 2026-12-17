@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 19, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -89,6 +88,12 @@ void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)>callback) con
     callback(PROCESSES_EXPECTED);
 }
 
+#ifdef __linux__
+void SysInfo::processNames(std::function<void(const ProcessNames&)> /*callback*/)
+{
+}
+#endif
+
 class CallbackMock
 {
     public:
@@ -143,12 +148,12 @@ TEST_F(SysInfoTest, packages_cb)
 
     auto expectedValue1
     {
-        R"({"architecture":"x86_64","hostname":"TINACHO","os_build":"7601","os_major":"6","os_minor":"1","os_name":"Microsoft Windows 95","os_release":"sp1","os_version":"6.1.7601"})"_json
+        R"({"architecture":"x86_64","hostname":"TINACHO","os_build":"7601","os_major":"6","os_minor":"1","os_name":"Microsoft Windows 95","os_display_version":"sp1","os_version":"6.1.7601"})"_json
     };
 
     auto expectedValue2
     {
-        R"({"architecture":"x86_64","hostname":"OCTACORE","os_build":"7601","os_major":"6","os_minor":"1","os_name":"Microsoft Windows 3.1","os_release":"sp1","os_version":"6.1.7601"})"_json
+        R"({"architecture":"x86_64","hostname":"OCTACORE","os_build":"7601","os_major":"6","os_minor":"1","os_name":"Microsoft Windows 3.1","os_display_version":"sp1","os_version":"6.1.7601"})"_json
     };
 
     const auto packagesCallback
@@ -181,12 +186,12 @@ TEST_F(SysInfoTest, processes_cb)
 
     auto expectedValue1
     {
-        R"({"argvs":"180","cmd":"sleep","egroup":"root","euser":"root","fgroup":"root","name":"sleep","nice":0,"nlwp":1,"pgrp":2478,"pid":"193797","ppid":2480,"priority":20,"processor":2,"resident":148,"rgroup":"root","ruser":"root","session":2478,"sgroup":"root","share":132,"size":2019,"start_time":6244007,"state":"S","stime":0,"suser":"root","tgid":193797,"tty":0,"utime":0,"vm_size":8076})"_json
+        R"({"args":"180","args_count":1,"command_line":"sleep","name":"sleep","pid":"193797","parent_pid":2480,"start":6244007,"state":"S","stime":0,"utime":0})"_json
     };
 
     auto expectedValue2
     {
-        R"({"argvs":"181","cmd":"ls","egroup":"dword","euser":"dword","fgroup":"dword","name":"sleep","nice":0,"nlwp":1,"pgrp":2478,"pid":"193797","ppid":2480,"priority":20,"processor":2,"resident":148,"rgroup":"root","ruser":"root","session":2478,"sgroup":"root","share":132,"size":2019,"start_time":6244007,"state":"S","stime":0,"suser":"root","tgid":193797,"tty":0,"utime":0,"vm_size":8076})"_json
+        R"({"args":"181","args_count":1,"command_line":"ls","name":"sleep","pid":"193797","parent_pid":2480,"start":6244007,"state":"S","stime":0,"utime":0})"_json
     };
 
     const auto processesCallback
@@ -231,9 +236,31 @@ TEST_F(SysInfoTest, ports)
 TEST_F(SysInfoTest, os)
 {
     SysInfoWrapper info;
-    EXPECT_CALL(info, getOsInfo()).WillOnce(Return("osinfo"));
-    const auto result {info.os()};
-    EXPECT_FALSE(result.empty());
+    EXPECT_CALL(info, getOsInfo()).WillOnce(Return(nlohmann::json
+    {
+        {"os_name", "Ubuntu"},
+        {"os_platform", "ubuntu"},
+        {"os_version", "22.04.3 LTS (Jammy Jellyfish)"}
+    }));
+    const auto result = info.os();
+    // The provider's object, not wrapped in an array, with os_full added to it.
+    ASSERT_TRUE(result.is_object());
+    EXPECT_EQ("ubuntu", result.at("os_platform"));
+    EXPECT_EQ("Ubuntu 22.04.3 LTS (Jammy Jellyfish)", result.at("os_full"));
+}
+
+TEST_F(SysInfoTest, osKeepsTheProviderFull)
+{
+    SysInfoWrapper info;
+    EXPECT_CALL(info, getOsInfo()).WillOnce(Return(nlohmann::json
+    {
+        {"os_name", "Microsoft Windows 11 Pro"},
+        {"os_version", "10.0.22631.4317"},
+        {"os_full", "Microsoft Windows 11 Pro 23H2"}
+    }));
+    const auto result = info.os();
+    ASSERT_TRUE(result.is_object());
+    EXPECT_EQ("Microsoft Windows 11 Pro 23H2", result.at("os_full"));
 }
 
 TEST_F(SysInfoTest, hotfixes)

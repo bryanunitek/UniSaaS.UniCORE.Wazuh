@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -20,21 +20,14 @@ from jsonschema import ValidationError, validate, validators
 from wazuh import WazuhError, WazuhException, WazuhInternalError
 from wazuh.core import common
 from wazuh.core.cluster.utils import (
-    AGENT_CHUNK_SIZE,
-    AGENT_RECONNECTION_STABILITY_TIME,
-    AGENT_RECONNECTION_TIME,
-    FREQUENCY,
-    HAPROXY_HELPER,
-    HAPROXY_PORT,
-    HAPROXY_PROTOCOL,
-    IMBALANCE_TOLERANCE,
-    REMOVE_DISCONNECTED_NODE_AFTER,
     get_cluster_items,
+    local_path,
     read_config,
     safe_join,
+    wire_path,
 )
 from wazuh.core.InputValidator import InputValidator
-from wazuh.core.utils import blake2b, get_date_from_timestamp, get_utc_now, mkdir_with_mode, to_relative_path
+from wazuh.core.utils import blake2b, get_date_from_timestamp, get_utc_now, mkdir_with_mode
 
 logger = logging.getLogger('wazuh')
 
@@ -44,45 +37,9 @@ PATH_SEP = '|//@@//|'
 MIN_PORT = 1024
 MAX_PORT = 65535
 
-HAPROXY_HELPER_SCHEMA = {
-    'type': 'object',
-    'properties': {
-        HAPROXY_PORT: {'type': 'integer', 'minimum': MIN_PORT, 'maximum': MAX_PORT},
-        HAPROXY_PROTOCOL: {'type': 'string', 'enum': ['http', 'https']},
-        FREQUENCY: {'type': 'integer', 'minimum': 10},
-        AGENT_RECONNECTION_STABILITY_TIME: {'type': 'integer', 'minimum': 10},
-        AGENT_CHUNK_SIZE: {'type': 'integer', 'minimum': 100},
-        AGENT_RECONNECTION_TIME: {'type': 'integer', 'minimum': 0},
-        IMBALANCE_TOLERANCE: {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1},
-        REMOVE_DISCONNECTED_NODE_AFTER: {'type': 'integer', 'minimum': 0},
-    },
-}
-
 #
 # Cluster
 #
-
-def validate_haproxy_helper_config(config: dict):
-    """Validate the values of the give HAProxy helper configuration.
-
-    Parameters
-    ----------
-    config : dict
-        Configuration to validate.
-
-    Raises
-    ------
-    WazuhError(3004)
-        If there any invalid value.
-    """
-    try:
-        validate(config, HAPROXY_HELPER_SCHEMA, cls=validators.Draft202012Validator)
-    except ValidationError as error:
-        raise WazuhError(
-            3004,
-            f'Invalid value for {error.path.pop()}. {error.message}'
-        )
-
 
 def check_cluster_config(config):
     """Verify that cluster configuration is correct.
@@ -107,7 +64,7 @@ def check_cluster_config(config):
         If any of above conditions is not met.
     """
     iv = InputValidator()
-    reservated_ips = {'localhost', 'NODE_IP', '0.0.0.0', '127.0.1.1'}
+    reservated_ips = {'localhost', '0.0.0.0', '127.0.1.1'}
 
     if len(config['key']) == 0:
         raise WazuhError(3004, 'Unspecified key')
@@ -134,8 +91,6 @@ def check_cluster_config(config):
     if len(invalid_elements) != 0:
         raise WazuhError(3004, f"Invalid elements in node fields: {', '.join(invalid_elements)}.")
 
-    validate_haproxy_helper_config(config.get(HAPROXY_HELPER, {}))
-
 
 def get_node():
     """Get dict with current active node information.
@@ -153,18 +108,6 @@ def get_node():
     data["type"] = config_cluster["node_type"]
 
     return data
-
-
-def check_cluster_status():
-    """Get whether cluster is enabled in current active configuration.
-
-    Returns
-    -------
-    bool
-        Whether cluster is enabled.
-    """
-    return not read_config()['disabled']
-
 
 #
 # Files
@@ -226,7 +169,7 @@ def walk_dir(dirname, recursive, files, excluded_files, excluded_extensions, get
         previous_status = {}
     walk_files = {}
     result_logs = {'debug': defaultdict(list), 'error': defaultdict(list)}
-    full_dirname = path.join(common.WAZUH_PATH, dirname)
+    full_dirname = local_path(dirname)
     # Get list of all files and directories inside 'full_dirname'.
     try:
         for root_, _, files_ in walk(full_dirname, topdown=True):
@@ -239,7 +182,7 @@ def walk_dir(dirname, recursive, files, excluded_files, excluded_extensions, get
                     try:
                         #  If 'all' files have been requested or entry is in the specified files list.
                         if files == ['all'] or file_ in files:
-                            relative_file_path = path.join(path.relpath(root_, common.WAZUH_PATH), file_)
+                            relative_file_path = path.join(wire_path(root_), file_)
                             abs_file_path = path.join(root_, file_)
                             file_mod_time = path.getmtime(abs_file_path)
                             try:
@@ -314,38 +257,6 @@ def get_files_status(previous_status=None, get_hash=True):
             result_logs['warning'][file_path].append(f"Error getting file status: {e}.")
 
     return final_items, result_logs
-
-
-def get_ruleset_status(previous_status):
-    """Get hash of custom ruleset files.
-
-    Parameters
-    ----------
-    previous_status : dict
-        Integrity information of local files.
-
-    Returns
-    -------
-    Dict
-        Relative path and hash of local ruleset files.
-    """
-    final_items = {}
-    cluster_items = get_cluster_items()
-    user_ruleset = [os.path.join(to_relative_path(user_path), '') for user_path in [common.USER_DECODERS_PATH,
-                                                                                    common.USER_RULES_PATH,
-                                                                                    common.USER_LISTS_PATH]]
-
-    for file_path, item in cluster_items['files'].items():
-        if file_path == "excluded_files" or file_path == "excluded_extensions" or file_path not in user_ruleset:
-            continue
-        try:
-            items, _ = walk_dir(file_path, item['recursive'], item['files'], cluster_items['files']['excluded_files'],
-                                cluster_items['files']['excluded_extensions'], file_path, previous_status, True)
-            final_items.update(items)
-        except Exception as e:
-            logger.warning(f"Error getting file status: {e}.")
-
-    return {file_path: file_data['hash'] for file_path, file_data in final_items.items()}
 
 
 def update_cluster_control(failed_file, ko_files, exists=True):
@@ -423,11 +334,11 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
                 continue
 
             try:
-                with open(path.join(common.WAZUH_PATH, file), 'rb') as rf:
+                with open(local_path(file), 'rb') as rf:
                     new_file = rf.read()
                     if len(new_file) > max_zip_size:
                         result_logs['warning'][file].append(f'File too large to be synced: '
-                                                            f'{path.join(common.WAZUH_PATH, file)}')
+                                                            f'{local_path(file)}')
                         update_cluster_control(file, cluster_control_json)
                         continue
                     # Compress the content of each file and surrounds it with separators.
@@ -684,11 +595,47 @@ def clean_up(node_name=""):
 
     Optionally, it cleans all temporary files of node node_name.
 
+    queue/ and queue/cluster/ are writable by the wazuh-manager account, so any directory on the way may have been
+    replaced by a link. safe_join() only checks the name lexically, so the directory is reached one component at a
+    time below the installation directory without following a link (a link there is refused, not emptied), and its
+    entries are removed through its descriptor: a link inside it is unlinked, never followed.
+
     Parameters
     ----------
     node_name : str
         Name of the node to clean up.
     """
+
+    def open_directory_nofollow(rm_path):
+        """Open rm_path, below the installation directory, without following a link at any component under it.
+
+        Parameters
+        ----------
+        rm_path : str
+            Directory to open, inside common.WAZUH_PATH.
+
+        Returns
+        -------
+        int or None
+            Descriptor of the directory, or None when it does not exist.
+        """
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        components = [c for c in path.relpath(rm_path, common.WAZUH_PATH).split(os.sep) if c not in ('', '.')]
+        dir_fd = os.open(common.WAZUH_PATH, flags)
+        try:
+            for component in components:
+                next_fd = os.open(component, flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        except FileNotFoundError:
+            os.close(dir_fd)
+            return None
+        except OSError as e:
+            os.close(dir_fd)
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise WazuhInternalError(3003, extra_message=f"'{rm_path}' is not a directory (a link is not followed)")
+            raise
+        return dir_fd
 
     def remove_directory_contents(local_rm_path):
         """Remove files and directories found in local_rm_path.
@@ -698,22 +645,27 @@ def clean_up(node_name=""):
         local_rm_path : str
             Directory whose content to delete.
         """
-        if not path.exists(local_rm_path):
+        dir_fd = open_directory_nofollow(local_rm_path)
+        if dir_fd is None:
             logger.debug(f"Nothing to remove in '{local_rm_path}'.")
             return
 
-        for f in listdir(local_rm_path):
-            if f == "c-internal.sock":
-                continue
-            f_path = path.join(local_rm_path, f)
-            try:
-                if path.isdir(f_path):
-                    shutil.rmtree(f_path)
-                else:
-                    remove(f_path)
-            except Exception as err:
-                logger.error(f"Error removing '{f_path}': '{err}'.")
-                continue
+        try:
+            with os.scandir(dir_fd) as entries:
+                names = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+            for name, is_dir in names:
+                if name == os.path.basename(common.AR_BOOKMARK_FILEPATH):
+                    continue
+                try:
+                    if is_dir:
+                        shutil.rmtree(name, dir_fd=dir_fd)
+                    else:
+                        os.unlink(name, dir_fd=dir_fd)
+                except Exception as err:
+                    logger.error(f"Error removing '{path.join(local_rm_path, name)}': '{err}'.")
+                    continue
+        finally:
+            os.close(dir_fd)
 
     try:
         cluster_base = path.join(common.WAZUH_PATH, 'queue', 'cluster')

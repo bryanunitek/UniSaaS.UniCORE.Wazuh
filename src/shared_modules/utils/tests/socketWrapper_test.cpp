@@ -1,17 +1,20 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * May 1, 2023.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #include "socketWrapper_test.hpp"
 #include "osPrimitives.hpp"
 #include "socketWrapper.hpp"
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <gmock/gmock.h>
@@ -166,112 +169,6 @@ TEST_F(SocketWrapperTest, DISABLED_ReadSuccess)
     EXPECT_NO_THROW({ socketWrapper.read(callbackBody); });
 }
 
-TEST_F(SocketWrapperTest, ReadRejectsLengthThatWouldWrapToZero)
-{
-    // Create a mock object.
-    Socket<OSWrapper> socketWrapper;
-
-    // Set up the test data: a declared length of UINT32_MAX, which would make
-    // m_totalReadSize + 1 wrap to 0 and resize the buffer down instead of up.
-    const int sock = 123;
-    const ssize_t metaDataSize = PACKET_FIELD_SIZE;
-    const PacketFieldType packetSize = UINT32_MAX;
-
-    // Only the header read is expected: a correct fix must reject the length
-    // before ever attempting a second (body) recv() call.
-    EXPECT_CALL(socketWrapper, recv(sock, _, _, _))
-        .WillOnce(DoAll(Invoke(
-                            [&packetSize](int, void* buffer, size_t size, int)
-                            {
-                                std::copy((char*)&packetSize, (char*)&packetSize + size, (char*)buffer);
-                                return size;
-                            }),
-                        Return(metaDataSize)));
-
-    std::function<void(const int, const char*, uint32_t, const char*, uint32_t)> callbackBody =
-        [&](const int, const char*, uint32_t, const char*, uint32_t) { FAIL() << "callback should not run"; };
-
-    // Connect expect calls
-    EXPECT_CALL(socketWrapper, socket(_, _, _)).WillOnce(Return(123));
-    EXPECT_CALL(socketWrapper, connect(123, _, _)).WillOnce(Return(0));
-    EXPECT_CALL(socketWrapper, setsockopt(123, _, _, _, _)).Times(2);
-
-    EXPECT_CALL(socketWrapper, close(123)).WillOnce(Return(0));
-    EXPECT_CALL(socketWrapper, shutdown(123, _)).WillOnce(Return(0));
-
-    // Connect call.
-    auto unixAddress {UnixAddress::builder().address("test_socket").build()};
-    EXPECT_NO_THROW({ socketWrapper.connect(unixAddress.data()); });
-
-    // Read header: declared length is UINT32_MAX, must throw instead of
-    // proceeding to read a body into an undersized buffer.
-    EXPECT_THROW({ socketWrapper.read(callbackBody); }, std::runtime_error);
-
-    // The buffer was never resized down to 0 nor grown to UINT32_MAX+1.
-    EXPECT_EQ(socketWrapper.recvBufferSize(), BUFFER_MAX_SIZE);
-}
-
-TEST_F(SocketWrapperTest, ReadRejectsHeaderSizeThatMovesOffsetPastMessage)
-{
-    // 0xFFFFFFFC and above make 4 + headerSize reach 2^32 or more: they must be rejected too, not
-    // wrapped around by a 32-bit comparison.
-    for (const PacketFieldType maliciousHeaderSize : {0xFFFFFFF0u, 0xFFFFFFFCu, 0xFFFFFFFFu})
-    {
-        // Create a mock object.
-        Socket<OSWrapper> socketWrapper;
-
-        // Set up the test data: a small, well-formed total length (no 4 GiB send needed), whose
-        // body embeds a header-size field claiming to be huge. dataOffset (4 + headerSize) then
-        // moves past the declared total length.
-        const int sock = 123;
-        const ssize_t metaDataSize = PACKET_FIELD_SIZE;
-        const PacketFieldType packetSize = 8;
-
-        std::vector<char> body(8, 0);
-        std::copy(
-            (char*)&maliciousHeaderSize, (char*)&maliciousHeaderSize + sizeof(maliciousHeaderSize), body.data());
-
-        // Both the header and body reads are expected: a correct fix only rejects the message
-        // once the embedded header size is known, after the body has arrived.
-        EXPECT_CALL(socketWrapper, recv(sock, _, _, _))
-            .WillOnce(DoAll(Invoke(
-                                [&packetSize](int, void* buffer, size_t size, int)
-                                {
-                                    std::copy((char*)&packetSize, (char*)&packetSize + size, (char*)buffer);
-                                    return size;
-                                }),
-                            Return(metaDataSize)))
-            .WillOnce(DoAll(Invoke(
-                                [&body](int, void* buffer, size_t size, int)
-                                {
-                                    std::copy(body.begin(), body.end(), (char*)buffer);
-                                    return size;
-                                }),
-                            Return((ssize_t)body.size())));
-
-        std::function<void(const int, const char*, uint32_t, const char*, uint32_t)> callbackBody =
-            [&](const int, const char*, uint32_t, const char*, uint32_t) { FAIL() << "callback should not run"; };
-
-        // Connect expect calls
-        EXPECT_CALL(socketWrapper, socket(_, _, _)).WillOnce(Return(123));
-        EXPECT_CALL(socketWrapper, connect(123, _, _)).WillOnce(Return(0));
-        EXPECT_CALL(socketWrapper, setsockopt(123, _, _, _, _)).Times(2);
-
-        EXPECT_CALL(socketWrapper, close(123)).WillOnce(Return(0));
-        EXPECT_CALL(socketWrapper, shutdown(123, _)).WillOnce(Return(0));
-
-        // Connect call.
-        auto unixAddress {UnixAddress::builder().address("test_socket").build()};
-        EXPECT_NO_THROW({ socketWrapper.connect(unixAddress.data()); });
-
-        // read() drains both the header and the body in this one call (it only stops looping on
-        // EAGAIN/EWOULDBLOCK or an error), so the throw is expected here, not on a second call.
-        // The embedded header size pushes dataOffset past m_totalReadSize: must throw instead of
-        // calling back with an out-of-bounds pointer and an underflowed size.
-        EXPECT_THROW({ socketWrapper.read(callbackBody); }, std::runtime_error);
-    }
-}
-
 TEST_F(SocketWrapperTest, DISABLED_ReadPartialHeader)
 {
     // Create a mock object.
@@ -368,7 +265,8 @@ TEST_F(SocketWrapperTest, DISABLED_ReadPartialBody)
                             }),
                         Return(packetSize)))
         .WillOnce(DoAll(Invoke(
-                            [&data, &header](int, void* buffer, size_t, int) {
+                            [&data, &header](int, void* buffer, size_t, int)
+                            {
                                 std::copy(data.begin() + data.size() / 2,
                                           data.end(),
                                           (char*)buffer + HEADER_FIELD_SIZE + data.size() / 2);
@@ -479,6 +377,221 @@ TEST_F(SocketWrapperTest, DISABLED_ReadSuccessBufferIncrement)
 
 namespace
 {
+    // Answers one recv() with the given bytes, as the peer would deliver them.
+    auto recvBytes(const std::vector<char>& bytes)
+    {
+        return [bytes](int, void* buffer, size_t size, int) -> ssize_t
+        {
+            EXPECT_GE(size, bytes.size());
+            std::copy(bytes.begin(), bytes.end(), static_cast<char*>(buffer));
+            return static_cast<ssize_t>(bytes.size());
+        };
+    }
+
+    // Answers recv() with "nothing more to read", which ends a read() call.
+    ssize_t recvWouldBlock(int, void*, size_t, int)
+    {
+        errno = EAGAIN;
+        return SOCKET_ERROR;
+    }
+
+    std::vector<char> lengthPrefix(const uint32_t size)
+    {
+        std::vector<char> bytes(PACKET_FIELD_SIZE);
+        std::memcpy(bytes.data(), &size, sizeof(size));
+        return bytes;
+    }
+
+    const std::function<void(const int, const char*, uint32_t, const char*, uint32_t)> UNEXPECTED_CALLBACK =
+        [](const int, const char*, uint32_t, const char*, uint32_t)
+    {
+        FAIL() << "Callback must not be called for a malformed packet";
+    };
+} // namespace
+
+TEST_F(SocketWrapperTest, ReadRejectsLengthPrefixThatWrapsTheResize)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, SizeHeaderProtocol> socketWrapper {SOCK};
+
+    // 0xFFFFFFFF + 1 wrapped to 0: the buffer was emptied and recv() was then asked for 4 GiB.
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, PACKET_FIELD_SIZE, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(UINT32_MAX))));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_THROW(socketWrapper.read(UNEXPECTED_CALLBACK), std::runtime_error);
+    EXPECT_EQ(socketWrapper.recvBufferSize(), static_cast<size_t>(BUFFER_MAX_SIZE));
+}
+
+TEST_F(SocketWrapperTest, ReadRejectsLengthPrefixAboveTheMaximum)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, SizeHeaderProtocol> socketWrapper {SOCK};
+
+    // 0x7FFFFFFF used to allocate a 2 GiB buffer.
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, PACKET_FIELD_SIZE, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(RECEIVE_PACKET_MAX_SIZE + 1))))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(INT32_MAX))));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_THROW(socketWrapper.read(UNEXPECTED_CALLBACK), std::runtime_error);
+    EXPECT_EQ(socketWrapper.recvBufferSize(), static_cast<size_t>(BUFFER_MAX_SIZE));
+
+    // The rejection resets the framing: the next read starts again at a length prefix.
+    EXPECT_THROW(socketWrapper.read(UNEXPECTED_CALLBACK), std::runtime_error);
+    EXPECT_EQ(socketWrapper.recvBufferSize(), static_cast<size_t>(BUFFER_MAX_SIZE));
+}
+
+TEST_F(SocketWrapperTest, ReadAcceptsLengthPrefixAtTheMaximum)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, SizeHeaderProtocol> socketWrapper {SOCK};
+
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, _, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(RECEIVE_PACKET_MAX_SIZE))))
+        .WillOnce(Invoke(recvWouldBlock));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_NO_THROW(socketWrapper.read(UNEXPECTED_CALLBACK));
+    EXPECT_EQ(socketWrapper.recvBufferSize(), static_cast<size_t>(RECEIVE_PACKET_MAX_SIZE) + 1);
+}
+
+TEST_F(SocketWrapperTest, ReadDeliversPacketAndShrinksTheBuffer)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, SizeHeaderProtocol> socketWrapper {SOCK};
+
+    const std::vector<char> body(BUFFER_MAX_SIZE * 2, 'x');
+    bool called {false};
+
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, _, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(static_cast<uint32_t>(body.size())))))
+        .WillOnce(Invoke(recvBytes(body)))
+        .WillOnce(Invoke(recvWouldBlock));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_NO_THROW(socketWrapper.read(
+        [&](const int sock, const char* data, uint32_t dataSize, const char*, uint32_t headerSize)
+        {
+            called = true;
+            EXPECT_EQ(sock, SOCK);
+            EXPECT_EQ(headerSize, 0u);
+            ASSERT_EQ(dataSize, body.size());
+            EXPECT_TRUE(std::equal(body.begin(), body.end(), data));
+        }));
+    EXPECT_TRUE(called);
+    EXPECT_EQ(socketWrapper.recvBufferSize(), static_cast<size_t>(BUFFER_MAX_SIZE));
+}
+
+TEST_F(SocketWrapperTest, ReadDeliversEmptyPacketWithoutWaitingForABody)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, SizeHeaderProtocol> socketWrapper {SOCK};
+    int calls {0};
+
+    // A zero length prefix used to leave the socket waiting on a recv() of zero bytes that never completes.
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, 0, _)).Times(0);
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, PACKET_FIELD_SIZE, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(0))))
+        .WillOnce(Invoke(recvWouldBlock));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_NO_THROW(socketWrapper.read(
+        [&](const int sock, const char*, uint32_t dataSize, const char*, uint32_t headerSize)
+        {
+            ++calls;
+            EXPECT_EQ(sock, SOCK);
+            EXPECT_EQ(dataSize, 0u);
+            EXPECT_EQ(headerSize, 0u);
+        }));
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(SocketWrapperTest, ReadRejectsEmptyPacketForAnInnerHeaderProtocol)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, AppendHeaderProtocol> socketWrapper {SOCK};
+
+    // An empty packet cannot carry the inner header-size field: it is rejected, never left pending.
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, _, _)).WillOnce(Invoke(recvBytes(lengthPrefix(0))));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_THROW(socketWrapper.read(UNEXPECTED_CALLBACK), std::runtime_error);
+}
+
+TEST_F(SocketWrapperTest, ReadRejectsInnerHeaderLargerThanThePacket)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, AppendHeaderProtocol> socketWrapper {SOCK};
+
+    // 8-byte packet whose header-size field claims 0xFFFFFFFF bytes of header.
+    std::vector<char> packet(8, 'x');
+    const uint32_t headerSize {UINT32_MAX};
+    std::memcpy(packet.data(), &headerSize, sizeof(headerSize));
+
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, _, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(static_cast<uint32_t>(packet.size())))))
+        .WillOnce(Invoke(recvBytes(packet)));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_THROW(socketWrapper.read(UNEXPECTED_CALLBACK), std::runtime_error);
+}
+
+TEST_F(SocketWrapperTest, ReadRejectsPacketShorterThanTheHeaderSizeField)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, AppendHeaderProtocol> socketWrapper {SOCK};
+
+    // AppendHeaderProtocol needs at least the 4-byte header-size field inside the packet.
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, _, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(2))))
+        .WillOnce(Invoke(recvBytes({0, 0})));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_THROW(socketWrapper.read(UNEXPECTED_CALLBACK), std::runtime_error);
+}
+
+TEST_F(SocketWrapperTest, ReadDeliversInnerHeaderAndBody)
+{
+    constexpr int SOCK {123};
+    Socket<OSWrapper, AppendHeaderProtocol> socketWrapper {SOCK};
+
+    const std::string header {"hdr"};
+    const std::string body {"body"};
+    std::vector<char> packet(HEADER_FIELD_SIZE);
+    const auto headerSize {static_cast<uint32_t>(header.size())};
+    std::memcpy(packet.data(), &headerSize, sizeof(headerSize));
+    packet.insert(packet.end(), header.begin(), header.end());
+    packet.insert(packet.end(), body.begin(), body.end());
+    bool called {false};
+
+    EXPECT_CALL(socketWrapper, recv(SOCK, _, _, _))
+        .WillOnce(Invoke(recvBytes(lengthPrefix(static_cast<uint32_t>(packet.size())))))
+        .WillOnce(Invoke(recvBytes(packet)))
+        .WillOnce(Invoke(recvWouldBlock));
+    EXPECT_CALL(socketWrapper, shutdown(SOCK, _)).WillOnce(Return(0));
+    EXPECT_CALL(socketWrapper, close(SOCK)).WillOnce(Return(0));
+
+    EXPECT_NO_THROW(socketWrapper.read(
+        [&](const int, const char* data, uint32_t dataSize, const char* hdr, uint32_t hdrSize)
+        {
+            called = true;
+            EXPECT_EQ(std::string(hdr, hdrSize), header);
+            EXPECT_EQ(std::string(data, dataSize), body);
+        }));
+    EXPECT_TRUE(called);
+}
+
+namespace
+{
     std::filesystem::path gSocketPath;
     std::filesystem::path gOtherPath;
 } // namespace
@@ -514,7 +627,7 @@ TEST_F(SocketWrapperTest, ListenUnixSetsModeOnlyOnCreatedSocket)
 
     EXPECT_EQ(fs::status(gOtherPath).permissions(), fs::perms::owner_read | fs::perms::owner_write);
     EXPECT_TRUE(fs::is_socket(fs::symlink_status(gSocketPath)));
-    EXPECT_EQ(fs::status(gSocketPath).permissions() & fs::perms::all, static_cast<fs::perms>(0666));
+    EXPECT_EQ(fs::status(gSocketPath).permissions() & fs::perms::all, static_cast<fs::perms>(0660));
     EXPECT_EQ(std::distance(fs::directory_iterator(dir), fs::directory_iterator {}), 2);
 
     fs::remove_all(dir);

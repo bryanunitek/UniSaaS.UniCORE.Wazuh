@@ -15,9 +15,9 @@
 #include <cmocka.h>
 #include <errno.h>
 
-#include "../../headers/shared.h"
-#include "../../os_net/os_net.h"
-#include "../../logcollector/logcollector.h"
+#include "shared.h"
+#include "os_net.h"
+#include "logcollector.h"
 
 #define TEST_SOCKET 100
 #define TEST_PEER   101

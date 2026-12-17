@@ -1,7 +1,6 @@
 /*
  * Wazuh content manager
- * Copyright (C) 2015, Wazuh Inc.
- * March 25, 2023.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,6 +12,7 @@
 #define _CONTENT_MODULE_HPP
 
 #include "singleton.hpp"
+#include <cstdarg>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -25,8 +25,6 @@
 #else
 #define EXPORTED
 #endif
-
-constexpr auto ONDEMAND_SOCK {"queue/sockets/updater-ondemand"};
 
 /**
  * @brief ContentModule class.

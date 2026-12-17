@@ -1,15 +1,14 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import json
 import os
-import uuid
 from contextvars import ContextVar
 from copy import deepcopy
 from functools import lru_cache, wraps
 from grp import getgrnam
-from multiprocessing import Event
+from multiprocessing import Value
 from pwd import getpwnam
 from typing import Any, Dict
 
@@ -114,39 +113,7 @@ def reset_context_cache() -> None:
         context_var.set(None)
 
 
-def get_context_cache() -> dict:
-    """Get the context cache.
-
-    Returns
-    -------
-    dict
-        Dictionary with the context variables representing the cache.
-    """
-
-    return _context_cache
-
-
-def get_installation_uid() -> str:
-    """Get the installation UID, creating it if it does not exist.
-    Returns
-    -------
-    str
-        A string containing the installation UID.
-    """
-    if os.path.exists(INSTALLATION_UID_PATH):
-        with open(INSTALLATION_UID_PATH, 'r') as f:
-            installation_uid = f.read().strip()
-    else:
-        installation_uid = str(uuid.uuid4())
-        with open(INSTALLATION_UID_PATH, 'w') as f:
-            f.write(installation_uid)
-            os.chown(f.name, wazuh_uid(), wazuh_gid())
-            os.chmod(f.name, 0o660)
-
-    return installation_uid
-
-
-# ================================================= Context variables ==================================================
+# ================================================= Context variables ==================================================================================================
 rbac: ContextVar[Dict] = ContextVar('rbac', default={'rbac_mode': 'black'})
 current_user: ContextVar[str] = ContextVar('current_user', default='')
 broadcast: ContextVar[bool] = ContextVar('broadcast', default=False)
@@ -157,30 +124,27 @@ _context_cache = dict()
 
 
 # =========================================== Wazuh constants and variables ============================================
-# Token cache clear event.
-token_cache_event = Event()
+# Monotonic generation counter bumped on every RBAC cache invalidation. Each process compares it
+# against the generation it last applied and flushes its own POLICIES_CACHE independently, so a
+# single revocation reaches every worker instead of only the first reader (the one-shot Event it
+# replaces was consumed by whichever process observed it first).
+#
+# The counter is inherited by the API process pools, which are forked from the process that created
+# it, and reaches no further: see `wazuh.rbac.utils.clear_tokens_cache`. It is a freshness
+# optimisation, not a security boundary: the authentication decision itself is no longer cached
+# (see `api.authentication.check_token`), so a process that failed to observe a bump can serve a
+# stale policy set for at most POLICIES_CACHE_TTL seconds, never a stale identity.
+token_cache_generation = Value('L', 0)
 _WAZUH_UID = None
 _WAZUH_GID = None
-GROUP_NAME = 'wazuh'
-USER_NAME = 'wazuh'
+GROUP_NAME = 'wazuh-manager'
+USER_NAME = 'wazuh-manager'
 WAZUH_PATH = find_wazuh_path()
-
-
-# ============================================= Wazuh constants - Commands =============================================
-CHECK_CONFIG_COMMAND = 'check-manager-configuration'
-RESTART_WAZUH_COMMAND = 'restart-wazuh'
 
 
 # =========================================== Wazuh constants - Date format ============================================
 DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 DECIMALS_DATE_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
-
-
-# ============================================ Wazuh constants - Extensions ============================================
-RULES_EXTENSION = '.xml'
-DECODERS_EXTENSION = '.xml'
-LISTS_EXTENSION = ''
-COMPILED_LISTS_EXTENSION = '.cdb'
 
 
 # ========================================= Wazuh constants - Size and limits ==========================================
@@ -195,66 +159,101 @@ MAX_GROUPS_PER_MULTIGROUP = 128
 # ============================================= Wazuh constants - Version ==============================================
 # Agent upgrading variables.
 WPK_REPO_URL_4_X = "packages.wazuh.com/4.x/wpk/"
-# Agent component stats required version.
-AGENT_COMPONENT_STATS_REQUIRED_VERSION = {'logcollector': 'v4.2.0', 'agent': 'v4.2.0'}
-# Version variables (legacy, required, etc).
-AR_LEGACY_VERSION = 'Wazuh v4.2.0'
-ACTIVE_CONFIG_VERSION = 'Wazuh v3.7.0'
 
 
 # ================================================ Wazuh path - Config =================================================
-OSSEC_CONF = os.path.join(WAZUH_PATH, 'etc', 'ossec.conf')
-INTERNAL_OPTIONS_CONF = os.path.join(WAZUH_PATH, 'etc', 'internal_options.conf')
-LOCAL_INTERNAL_OPTIONS_CONF = os.path.join(WAZUH_PATH, 'etc', 'local_internal_options.conf')
-AR_CONF = os.path.join(WAZUH_PATH, 'etc', 'shared', 'ar.conf')
-CLIENT_KEYS = os.path.join(WAZUH_PATH, 'etc', 'client.keys')
-SHARED_PATH = os.path.join(WAZUH_PATH, 'etc', 'shared')
+# The manager configuration directory is a fixed absolute path, outside the installation home. It is defined once per
+# language and the copies are kept identical: defs.h WAZUH_MANAGER_CONF_DIR, shared_modules/utils/managerConfDir.hpp,
+# the engine's base/managerConfig.hpp and src/init/shared.sh CONF_DIR.
+MANAGER_CONF_DIR = '/etc/wazuh-manager'
+
+
+def find_conf_path(wazuh_path: str) -> str:
+    """Get the manager configuration directory.
+
+    In a repository checkout (`wazuh_path` is then the repository root, see find_wazuh_path(); detected by the schema
+    source, as manager_conf.schema_path() does) the framework keeps using <repo>/etc, so tests never read the
+    configuration of a manager installed on the host. Everywhere else it is the fixed MANAGER_CONF_DIR.
+
+    Parameters
+    ----------
+    wazuh_path : str
+        The manager home (WAZUH_PATH).
+
+    Returns
+    -------
+    str
+        Absolute path of the configuration directory.
+    """
+    source_schema = os.path.join(wazuh_path, 'src', 'shared_modules', 'manager_config', 'schema',
+                                 'wazuh-manager.schema.json')
+    return os.path.join(wazuh_path, 'etc') if os.path.isfile(source_schema) else MANAGER_CONF_DIR
+
+
+CONF_PATH = find_conf_path(WAZUH_PATH)
+
+MANAGER_CONF = os.path.join(CONF_PATH, 'wazuh-manager.conf')
+MANAGER_CONF_SCHEMA = os.path.join(CONF_PATH, 'wazuh-manager.schema.json')
+INTERNAL_OPTIONS_CONF = os.path.join(CONF_PATH, 'wazuh-manager-internal-options.conf')
+CLIENT_KEYS = os.path.join(CONF_PATH, 'client.keys')
+SHARED_PATH = os.path.join(CONF_PATH, 'shared')
+AUTHD_PASS = os.path.join(CONF_PATH, 'authd.pass')
+CERTS_PATH = os.path.join(CONF_PATH, 'certs')
 
 
 # ================================================= Wazuh path - Misc ==================================================
 WAZUH_LOGS = os.path.join(WAZUH_PATH, 'logs')
-WAZUH_LOG = os.path.join(WAZUH_LOGS, 'ossec.log')
-WAZUH_LOG_JSON = os.path.join(WAZUH_LOGS, 'ossec.json')
-DATABASE_PATH = os.path.join(WAZUH_PATH, 'var', 'db')
-DATABASE_PATH_GLOBAL = os.path.join(DATABASE_PATH, 'global.db')
-ANALYSISD_STATS = os.path.join(WAZUH_PATH, 'var', 'run', 'wazuh-analysisd.state')
-REMOTED_STATS = os.path.join(WAZUH_PATH, 'var', 'run', 'wazuh-remoted.state')
+WAZUH_LOG = os.path.join(WAZUH_LOGS, 'wazuh-manager.log')
+WAZUH_LOG_JSON = os.path.join(WAZUH_LOGS, 'wazuh-manager.json')
 OSSEC_TMP_PATH = os.path.join(WAZUH_PATH, 'tmp')
 OSSEC_PIDFILE_PATH = os.path.join(WAZUH_PATH, 'var', 'run')
 OS_PIDFILE_PATH = os.path.join('var', 'run')
 WDB_PATH = os.path.join(WAZUH_PATH, 'queue', 'db')
-STATS_PATH = os.path.join(WAZUH_PATH, 'stats')
-BACKUP_PATH = os.path.join(WAZUH_PATH, 'backup')
-MULTI_GROUPS_PATH = os.path.join(WAZUH_PATH, 'var', 'multigroups')
 DEFAULT_RBAC_RESOURCES = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'rbac', 'default')
-WAZUH_LOCALTIME_PATH = os.path.join(WAZUH_PATH, 'etc', 'localtime')
+CLUSTERD_WORKINGDIR = os.path.join(WAZUH_PATH, 'queue', 'cluster')
+INDEXER_PLUGINS_PATH = os.path.join(CONF_PATH, 'indexer-plugins')
 
 
 # ================================================ Wazuh path - Sockets ================================================
-ANALYSISD_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'analysis')
-AR_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'alerts', 'ar')
-EXECQ_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'alerts', 'execq')
-AUTHD_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'auth')
-WCOM_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'com')
-LOGTEST_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'logtest')
-UPGRADE_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'tasks', 'upgrade')
-REMOTED_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'remote')
-TASKS_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'tasks', 'task')
-WDB_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'db', 'wdb')
-WDB_HTTP_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'wdb-http')
-WMODULES_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'wmodules')
-QUEUE_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'queue')
+ANALYSISD_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'engine-api-http.sock')
+VD_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'vd-http.sock')
+AUTHD_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'auth.sock')
+CONTROL_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'control.sock')
+REMOTED_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'remote.sock')
+REMOTED_ADMIN_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'remote-admin-http.sock')
+TASKS_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'task-http.sock')
+WDB_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'wdb.sock')
+WDB_HTTP_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'wdb-http.sock')
+KEY_STORE_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'keystore.sock')
+CLUSTERD_SOCKET = os.path.join(WAZUH_PATH, 'queue', 'sockets', 'cluster-internal.sock')
 
+# ================================================ Wazuh misc files ====================================================
 
-# ================================================ Wazuh path - Ruleset ================================================
-RULESET_PATH = os.path.join(WAZUH_PATH, 'ruleset')
-RULES_PATH = os.path.join(RULESET_PATH, 'rules')
-DECODERS_PATH = os.path.join(RULESET_PATH, 'decoders')
-LISTS_PATH = os.path.join(RULESET_PATH, 'lists')
-USER_LISTS_PATH = os.path.join(WAZUH_PATH, 'etc', 'lists')
-USER_RULES_PATH = os.path.join(WAZUH_PATH, 'etc', 'rules')
-USER_DECODERS_PATH = os.path.join(WAZUH_PATH, 'etc', 'decoders')
+AR_BOOKMARK_FILEPATH = os.path.join(CLUSTERD_WORKINGDIR, "ar_bookmark.json")
 
 # ========================================== INSTALLATION UID PATH ====================================================
 SECURITY_PATH = os.path.join(WAZUH_PATH, 'api', 'configuration', 'security')
-INSTALLATION_UID_PATH = os.path.join(SECURITY_PATH, 'installation_uid')
+
+# ============================================== CLUSTER PLACEHOLDERS =================================================
+
+# 1774 -> "this node's database holds no information about the agent". Not a verdict about the
+# agent but the absence of one: the node was asked about an agent that has never connected to it,
+# which is routine for 5.x agents, since they connect over stateless, load-balanced HTTPS and have
+# no fixed owning node.
+#
+# Lives here because two layers need it and neither owns it: wazuh/agent.py emits it, and the
+# cluster merge in core/cluster/dapi drops it for any agent another node did report on -- a
+# placeholder only stands while nothing better exists.
+AGENT_NOT_IN_LOCAL_DB_ERROR_CODE = 1774
+
+# 1816 -> the upgrade twin of 1774: the Task Manager's "Agent information not found in database"
+# (socket error 6), emitted by wazuh/agent.py upgrade_agents() and dropped by the same merge. Unlike
+# 1774 it is not always a placeholder -- the Task Manager also answers it for an agent whose OS
+# information is incomplete, on every node -- which is exactly why it must reach the merge rather
+# than be skipped by the node: when no node reports anything better, it is the outcome.
+UPGRADE_AGENT_NOT_IN_LOCAL_DB_ERROR_CODE = 1816
+
+# 1701 -> "Agent does not exist", by this node's replicated client.keys. A verdict when every node
+# gives it, but a copy that has not reached a worker yet makes that worker give it for an agent
+# another node knows, so the same merge drops it for any agent another node reported on.
+AGENT_DOES_NOT_EXIST_ERROR_CODE = 1701

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -251,7 +251,7 @@ int fim_manipulated_audit_rules() {
 void clean_rules(void) {
     OSListNode *node;
 
-    /* Also reached on shutdown when whodata never built the list */
+    /* Also reached before audit_init() built the list, e.g. when Auditd is not running. */
     if (whodata_directories == NULL) {
         return;
     }

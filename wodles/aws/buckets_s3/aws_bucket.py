@@ -1,10 +1,9 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import copy
 import sys
-import botocore
 import json
 import csv
 import zipfile
@@ -17,6 +16,9 @@ from datetime import date, datetime, timedelta
 sys.path.insert(0, path.dirname(path.dirname(path.abspath(__file__))))
 import wazuh_integration
 import aws_tools
+
+# After the boto3 check in wazuh_integration (exit code 4).
+import botocore
 
 MAX_RECORD_RETENTION = 500
 DB_DATE_FORMAT = "%Y%m%d"
@@ -1161,7 +1163,7 @@ class AWSCustomBucket(AWSBucket):
     def already_processed(self, downloaded_file, aws_account_id, aws_region, **kwargs):
         cursor = self.db_cursor.execute(self.sql_already_processed.format(table_name=self.db_table_name), {
             'bucket_path': self.bucket_path,
-            'aws_account_id': aws_account_id if aws_account_id else self.aws_account_id,
+            'aws_account_id': aws_account_id or self.aws_account_id,
             'log_key': downloaded_file})
         return cursor.fetchone()[0] > 0
 

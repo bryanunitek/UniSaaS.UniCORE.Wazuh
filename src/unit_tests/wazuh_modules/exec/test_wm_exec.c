@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2023, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "shared.h"
-#include "../../../wazuh_modules/wmodules.h"
+#include "wmodules.h"
 
 #include "../../wrappers/wazuh/shared/list_op_wrappers.h"
 #include "../../wrappers/posix/signal_wrappers.h"
@@ -310,63 +310,6 @@ static void test_wm_kill_children_fork_failed(void ** state) {
     wm_children_list = NULL;
 }
 
-static void test_wm_kill_children_timeout_kill_child(void ** state) {
-    pid_t sid = 1234;
-    pid_t * p_sid = NULL;
-    OSListNode * node = NULL;
-
-    wm_children_list = OSList_Create();
-    OSList_SetFreeDataPointer(wm_children_list, free);
-
-    wm_kill_timeout = 1;
-
-    os_calloc(1, sizeof(pid_t), p_sid);
-    *p_sid = sid;
-    node = (OSListNode *) calloc(1, sizeof(OSListNode));
-    node->data = p_sid;
-
-    will_return(__wrap_OSList_GetFirstNode, node);
-
-    pid_t pidOk = 0;
-    will_return(__wrap_fork, pidOk);
-
-    expect_value(__wrap_kill,pid,sid*(-1));
-    expect_value(__wrap_kill,sig,SIGTERM);
-    will_return(__wrap_kill,0);
-
-    will_return(__wrap_sleep, OS_SUCCESS);
-
-    expect_value(__wrap_kill,pid,sid*(-1));
-    expect_value(__wrap_kill,sig,0);
-    will_return(__wrap_kill,-1);
-
-    errno = 3;
-
-    expect_function_call(__wrap_exit);
-
-    expect_string(__wrap__merror, formatted_msg, "wm_kill_children(): Couldn't wait PID 1234: (3) No such process.");
-
-    expect_function_call(__wrap_exit);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Killing process group 1234");
-
-    expect_value(__wrap_kill,pid,sid*(-1));
-    expect_value(__wrap_kill,sig,SIGKILL);
-    will_return(__wrap_kill,0);
-
-    expect_function_call(__wrap_exit);
-
-    test_mode = false;
-
-    wm_kill_children(sid);
-
-    os_free(p_sid);
-    os_free(node);
-
-    OSList_Destroy(wm_children_list);
-    wm_children_list = NULL;
-}
-
 static void test_wm_kill_children_parent(void ** state) {
     pid_t sid = 1234;
     pid_t * p_sid = NULL;
@@ -608,7 +551,6 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_wm_remove_sid_not_found, setup_modules, teardown_modules),
         cmocka_unit_test_setup_teardown(test_wm_remove_sid_success, setup_modules, teardown_modules),
         cmocka_unit_test_setup_teardown(test_wm_kill_children_fork_failed, setup_modules, NULL),
-        cmocka_unit_test_setup_teardown(test_wm_kill_children_timeout_kill_child, setup_modules, NULL),
         cmocka_unit_test_setup_teardown(test_wm_kill_children_parent, setup_modules, NULL),
 #ifndef WIN32
         cmocka_unit_test(test_wm_exec_exit_code_normal_exit),

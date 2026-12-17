@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,14 +11,34 @@
 #include <stddef.h>
 #include <stdarg.h>
 #include <setjmp.h>
+#include <stdint.h>
+#include <stdbool.h>
 #include <cmocka.h>
 #include <string.h>
 #include <stdio.h>
 #include "../common.h"
 
+static int unlink_errno_after_call = 0;
+static bool unlink_should_set_errno = false;
+
 int __wrap_unlink(const char *file) {
     check_expected_ptr(file);
-    return mock();
+    int ret = mock();
+    if (unlink_should_set_errno) {
+        errno = unlink_errno_after_call;
+        unlink_should_set_errno = false;
+    }
+    return ret;
+}
+
+/* Sets errno right as __wrap_unlink returns, for tests whose assertions depend on a
+ * specific errno value after the call (e.g. distinguishing ENOENT from a real removal
+ * failure). Setting errno directly in the test body before the call isn't reliable:
+ * nothing guarantees it survives the cmocka bookkeeping in check_expected()/mock() that
+ * runs first. */
+void expect_unlink_errno(int err) {
+    unlink_errno_after_call = err;
+    unlink_should_set_errno = true;
 }
 
 #ifdef WIN32
@@ -41,8 +61,13 @@ int __wrap_getpid() {
 }
 
 #ifndef WIN32
+__attribute__((weak)) void __wrap_sleep_hook(unsigned int seconds) {
+    (void)seconds;
+}
+
 void __wrap_sleep(unsigned int seconds) {
     check_expected(seconds);
+    __wrap_sleep_hook(seconds);
     return;
 }
 
@@ -84,13 +109,19 @@ ssize_t __wrap_readlink(__attribute__((unused)) const char *path, __attribute__(
     return ret > (ssize_t)bufsiz ? (ssize_t)bufsiz : ret;
 }
 
-int __wrap_symlink(const char *path1, const char *path2) {
-    check_expected(path1);
-    check_expected(path2);
-    return mock();
+ssize_t __wrap_readlinkat(__attribute__((unused)) int dirfd, const char *path, char *buf, size_t bufsiz) {
+    check_expected(path);
+    const char *target = mock_ptr_type(const char *);
+    if (target == NULL) {
+        return -1;
+    }
+    const size_t len = strlen(target);
+    const size_t copied = len > bufsiz ? bufsiz : len;
+    memcpy(buf, target, copied);
+    return (ssize_t)copied;
 }
 
-int __wrap_link(const char *path1, const char *path2) {
+int __wrap_symlink(const char *path1, const char *path2) {
     check_expected(path1);
     check_expected(path2);
     return mock();
@@ -106,11 +137,3 @@ int __wrap_access (const char *__name, int __type) {
     check_expected(__type);
     return mock();
 }
-
-#ifdef WIN32
-int __wrap__access (const char *__name, int __type) {
-    check_expected(__name);
-    check_expected(__type);
-    return mock();
-}
-#endif

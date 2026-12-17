@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,7 +15,7 @@
 #include "../wrappers/wazuh/wazuh_db/wdb_state_wrappers.h"
 #include "../wrappers/wazuh/wazuh_db/wdb_wrappers.h"
 
-#include "../wazuh_db/wdb.h"
+#include "wdb.h"
 
 char* wdbcom_output_builder(int error_code, const char* message, cJSON* data_json);
 cJSON* wdbcom_getconfig(char* section);

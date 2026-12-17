@@ -1,12 +1,13 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _STRING_HELPER_H
@@ -102,7 +103,7 @@ namespace Utils
 
     static bool replaceLast(std::string& data, const std::string& toSearch, const std::string& toReplace)
     {
-        auto pos {data.rfind(toSearch)};  // find last occurrence
+        auto pos {data.rfind(toSearch)}; // find last occurrence
         bool ret {false};
 
         if (pos != std::string::npos)
@@ -151,16 +152,10 @@ namespace Utils
         return leftTrim(rightTrim(str, args), args);
     }
 
-    static void trimSpaces(std::string & s)
+    static void trimSpaces(std::string& s)
     {
-        s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](int ch)
-        {
-            return !std::isspace(ch);
-        }));
-        s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch)
-        {
-            return !std::isspace(ch);
-        }).base(), s.end());
+        s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](int ch) { return !std::isspace(ch); }));
+        s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch) { return !std::isspace(ch); }).base(), s.end());
     }
 
     static std::string trimRepeated(const std::string& str, char c = ' ')
@@ -412,13 +407,13 @@ namespace Utils
      */
     static bool isAlphaNumericWithSpecialCharacters(const std::string& str, const std::string& specialCharacters)
     {
-        return str.compare("") != 0 ? std::all_of(std::begin(str),
-                                                  std::end(str),
-                                                  [&specialCharacters](const auto& character) {
-                                                      return std::isalnum(character) ||
-                                                             specialCharacters.find(character) != std::string::npos;
-                                                  })
-                                    : false;
+        return str.compare("") != 0
+                   ? std::all_of(
+                         std::begin(str),
+                         std::end(str),
+                         [&specialCharacters](const auto& character)
+                         { return std::isalnum(character) || specialCharacters.find(character) != std::string::npos; })
+                   : false;
     }
 
     static bool isNumber(const std::string& str)
@@ -605,6 +600,28 @@ namespace Utils
         while (it != str.end() && std::isdigit(*it)) ++it;
 
         return !str.empty() && it == str.end();
+    }
+
+    /**
+     * @brief Checks that a string is a dotted-numeric version: digit groups separated by single dots.
+     *
+     * @param s String to check.
+     * @return true if every dot-separated part is a non-empty run of digits (e.g. "157.0.0"), false otherwise.
+     */
+    static bool isMultipartNumeric(std::string_view s)
+    {
+        if (s.empty() || s.front() == '.' || s.back() == '.' || s.find("..") != std::string_view::npos)
+        {
+            return false;
+        }
+        for (unsigned char c : s)
+        {
+            if (!std::isdigit(c) && c != '.')
+            {
+                return false;
+            }
+        }
+        return true;
     }
 #endif
 

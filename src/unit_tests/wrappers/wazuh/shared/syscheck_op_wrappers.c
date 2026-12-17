@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,11 +14,6 @@
 #include <cmocka.h>
 #include <stdio.h>
 #include "shared.h"
-
-char *__wrap_decode_win_permissions(char *raw_perm) {
-    check_expected(raw_perm);
-    return mock_type(char*);
-}
 
 void __wrap_decode_win_acl_json(cJSON *perms) {
     check_expected(perms);

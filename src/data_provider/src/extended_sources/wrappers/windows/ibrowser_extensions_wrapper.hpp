@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,7 +10,6 @@
 #pragma once
 
 #include <string>
-#include "filesystemHelper.h"
 
 class IBrowserExtensionsWrapper
 {
@@ -20,10 +19,4 @@ class IBrowserExtensionsWrapper
         virtual std::string getHomePath() = 0;
         virtual std::string getApplicationsPath() = 0;
         virtual std::string getUserId(std::string user) = 0;
-        /// @brief Tells whether a home directory entry is an automount point not mounted yet, so it is
-        /// skipped instead of mounted by looking inside it.
-        virtual bool isUnmountedAutomountPoint(const std::string& path)
-        {
-            return Utils::isUnmountedAutomountPoint(path);
-        }
 };

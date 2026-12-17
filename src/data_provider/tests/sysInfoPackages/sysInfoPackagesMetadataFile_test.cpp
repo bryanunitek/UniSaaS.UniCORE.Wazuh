@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 1, 2026.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -130,6 +129,22 @@ TEST_F(PackageMetadataFileTest, OversizedFileIsSkipped)
 
     std::string content;
     EXPECT_FALSE(PackageMetadataFile::read(path, content));
+}
+
+TEST_F(PackageMetadataFileTest, LargeSparseFileWithoutNewlineIsNotBuffered)
+{
+    const auto path {m_dir / "METADATA"};
+    std::ofstream {path};
+    std::filesystem::resize_file(path, 1024ULL * 1024 * 1024);
+
+    bool callbackCalled {false};
+    PackageMetadataFileIO::readLineByLine(path, [&](const std::string&)
+    {
+        callbackCalled = true;
+        return true;
+    });
+
+    EXPECT_FALSE(callbackCalled);
 }
 
 TEST_F(PackageMetadataFileTest, FileAtSizeLimitIsRead)

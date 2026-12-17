@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 28, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,7 +12,9 @@
 #define _SYS_OS_PARSERS_H
 
 #include <istream>
+#include <string>
 #include "json.hpp"
+#include "stringHelper.h"
 
 struct ISysOsParser
 {
@@ -118,22 +119,6 @@ class FedoraOsParser : public ISysOsParser
         bool parseFile(std::istream& in, nlohmann::json& output) override;
 };
 
-class SolarisOsParser : public ISysOsParser
-{
-    public:
-        SolarisOsParser() = default;
-        ~SolarisOsParser() = default;
-        bool parseFile(std::istream& in, nlohmann::json& output) override;
-};
-
-class HpUxOsParser : public ISysOsParser
-{
-    public:
-        HpUxOsParser() = default;
-        ~HpUxOsParser() = default;
-        bool parseUname(const std::string& in, nlohmann::json& output) override;
-};
-
 class AlpineOsParser : public ISysOsParser
 {
     public:
@@ -151,6 +136,34 @@ class MacOsParser
         bool parseSystemProfiler(const std::string& in, nlohmann::json& output);
         bool parseUname(const std::string& in, nlohmann::json& output);
 };
+
+/**
+ * @brief Fills os_full with the OS name followed by its version, unless it is already set.
+ *
+ * Header-only, as SysInfo::os() calls it on every platform and this file's source is not built on
+ * Windows, where the provider sets os_full itself.
+ *
+ * @param output OS information with os_name and os_version.
+ */
+inline void setOsFull(nlohmann::json& output)
+{
+    if (!output.is_object() || output.contains("os_full"))
+    {
+        return;
+    }
+
+    const auto getValue = [&output](const std::string & key) -> std::string
+    {
+        return output.contains(key) && output[key].is_string() ? Utils::trim(output[key].get<std::string>()) : std::string{};
+    };
+    const auto name{getValue("os_name")};
+    const auto version{getValue("os_version")};
+
+    if (!name.empty())
+    {
+        output["os_full"] = version.empty() ? name : name + " " + version;
+    }
+}
 
 class FactorySysOsParser final
 {
@@ -182,11 +195,6 @@ class FactorySysOsParser final
                 return std::make_unique<FedoraOsParser>();
             }
 
-            if (platform == "solaris")
-            {
-                return std::make_unique<SolarisOsParser>();
-            }
-
             if (platform == "debian")
             {
                 return std::make_unique<DebianOsParser>();
@@ -215,11 +223,6 @@ class FactorySysOsParser final
             if (platform == "rhel")
             {
                 return std::make_unique<RedHatOsParser>();
-            }
-
-            if (platform == "hp-ux")
-            {
-                return std::make_unique<HpUxOsParser>();
             }
 
             if (platform == "alpine")

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../headers/shared.h"
+#include "shared.h"
 #include "../wrappers/common.h"
 
 // Tests
@@ -50,8 +50,8 @@ void test_escape_newlines(void **state)
 {
     const char *tests[][2] = {
         {"hello\n", "hello\\n"},
-        {"hello\r", "hello\\n"},
-        {"hello\r\n", "hello\\n\\n"},
+        {"hello\r", "hello\\r"},
+        {"hello\r\n", "hello\\r\\n"},
         {"", ""},
         {NULL, NULL}
     };

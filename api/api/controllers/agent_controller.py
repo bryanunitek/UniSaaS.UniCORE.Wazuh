@@ -1,9 +1,10 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import logging
 import mimetypes
+import time
 from typing import Union
 
 from connexion import request
@@ -13,11 +14,10 @@ from api.controllers.util import JSON_CONTENT_TYPE, json_response
 from api.models.agent_added_model import AgentAddedModel
 from api.models.agent_group_added_model import GroupAddedModel
 from api.models.agent_inserted_model import AgentInsertedModel
+from api.models.enrollment_token_model import EnrollmentTokenCreateModel
 from api.models.base_model_ import Body
-from api.util import deprecate_endpoint, parse_api_param, raise_if_exc, remove_nones_to_dict
-from api.validator import check_component_configuration_pair
-from wazuh import agent, stats
-from wazuh.core.cluster.control import get_system_nodes
+from api.util import parse_api_param, raise_if_exc, remove_nones_to_dict
+from wazuh import agent, vulnerability_scan
 from wazuh.core.cluster.dapi.dapi import DistributedAPI
 from wazuh.core.common import DATABASE_LIMIT
 from wazuh.core.results import AffectedItemsWazuhResult
@@ -27,7 +27,7 @@ logger = logging.getLogger('wazuh-api')
 
 async def delete_agents(pretty: bool = False, wait_for_complete: bool = False, agents_list: str = None,
                         purge: bool = False, status: str = None, q: str = None, older_than: str = None,
-                        manager: str = None, version: str = None, group: str = None, node_name: str = None,
+                        version: str = None, group: str = None,
                         name: str = None, ip: str = None) -> ConnexionResponse:
     """Delete all agents or a list of them based on optional criteria.
 
@@ -48,14 +48,10 @@ async def delete_agents(pretty: bool = False, wait_for_complete: bool = False, a
     older_than : str
         Filter out disconnected agents for longer than specified. Time in seconds, ‘[n_days]d’,
         ‘[n_hours]h’, ‘[n_minutes]m’ or ‘[n_seconds]s’. For never_connected agents, use the register date.
-    manager : str
-        Filter by the name of the manager to which agents are connected.
     version : str
         Filter by agents version.
     group : str
         Filter by group of agents.
-    node_name : str
-        Filter by node name.
     name : str
         Filter by agent name.
     ip : str
@@ -73,10 +69,8 @@ async def delete_agents(pretty: bool = False, wait_for_complete: bool = False, a
                 'filters': {
                     'status': status,
                     'older_than': older_than,
-                    'manager': manager,
                     'version': version,
                     'group': group,
-                    'node_name': node_name,
                     'name': name,
                     'ip': ip,
                     'registerIP': request.query_params.get('registerIP', None)
@@ -85,7 +79,7 @@ async def delete_agents(pretty: bool = False, wait_for_complete: bool = False, a
                 }
 
     # Add nested fields to kwargs filters
-    nested = ['os.version', 'os.name', 'os.platform']
+    nested = ['os.version', 'os.name', 'os.platform', 'os.type', 'os.major', 'os.minor', 'os.arch']
     for field in nested:
         f_kwargs['filters'][field] = request.query_params.get(field, None)
 
@@ -104,9 +98,9 @@ async def delete_agents(pretty: bool = False, wait_for_complete: bool = False, a
 
 async def get_agents(pretty: bool = False, wait_for_complete: bool = False, agents_list: str = None,
                      offset: int = 0, limit: int = DATABASE_LIMIT, select: str = None, sort: str = None,
-                     search: str = None, status: str = None, q: str = None, older_than: str = None, manager: str = None,
-                     version: str = None, group: str = None, node_name: str = None, name: str = None, ip: str = None,
-                     group_config_status: str = None, distinct: bool = False) -> ConnexionResponse:
+                     search: str = None, status: str = None, q: str = None, older_than: str = None,
+                     version: str = None, group: str = None, name: str = None, ip: str = None,
+                     distinct: bool = False) -> ConnexionResponse:
     """Get information about all agents or a list of them.
 
     Parameters
@@ -135,20 +129,14 @@ async def get_agents(pretty: bool = False, wait_for_complete: bool = False, agen
     older_than : str
         Filter out disconnected agents for longer than specified. Time in seconds, ‘[n_days]d’,
         ‘[n_hours]h’, ‘[n_minutes]m’ or ‘[n_seconds]s’. For never_connected agents, use the register date.
-    manager : str
-        Filter by manager hostname to which agents are connected.
     version : str
         Filter by agents version.
     group : str
         Filter by agent group.
-    node_name : str
-        Filter by node name.
     name : str
         Filter by agent name.
     ip : str
         Filter by agent IP.
-    group_config_status : str
-        Filter by agent groups configuration sync status.
     distinct : bool
         Look for distinct values.
 
@@ -166,20 +154,17 @@ async def get_agents(pretty: bool = False, wait_for_complete: bool = False, agen
                 'filters': {
                     'status': status,
                     'older_than': older_than,
-                    'manager': manager,
                     'version': version,
                     'group': group,
-                    'node_name': node_name,
                     'name': name,
                     'ip': ip,
                     'registerIP': request.query_params.get('registerIP', None),
-                    'group_config_status': group_config_status
                 },
                 'q': q,
                 'distinct': distinct
                 }
     # Add nested fields to kwargs filters
-    nested = ['os.version', 'os.name', 'os.platform']
+    nested = ['os.version', 'os.name', 'os.platform', 'os.type', 'os.major', 'os.minor', 'os.arch']
     for field in nested:
         f_kwargs['filters'][field] = request.query_params.get(field, None)
 
@@ -229,40 +214,6 @@ async def add_agent(pretty: bool = False, wait_for_complete: bool = False) -> Co
     return json_response(data, pretty=pretty)
 
 
-async def reconnect_agents(pretty: bool = False, wait_for_complete: bool = False,
-                           agents_list: Union[list, str] = '*') -> ConnexionResponse:
-    """Force reconnect all agents or a list of them.
-
-    Parameters
-    ----------
-    pretty : bool
-        Show results in human-readable format. Default `False`
-    wait_for_complete : bool
-        Disable timeout response. Default `False`
-    agents_list : list or str
-        List of agent IDs. All possible values from 000 onwards. Default `*`
-
-    Returns
-    -------
-    ConnexionResponse
-        API response.
-    """
-    f_kwargs = {'agent_list': agents_list}
-
-    dapi = DistributedAPI(f=agent.reconnect_agents,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          broadcasting=agents_list == '*',
-                          logger=logger
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
 async def restart_agents(pretty: bool = False, wait_for_complete: bool = False,
                          agents_list: str = '*') -> ConnexionResponse:
     """Restart all agents or a list of them.
@@ -281,7 +232,9 @@ async def restart_agents(pretty: bool = False, wait_for_complete: bool = False,
     ConnexionResponse
         API response.
     """
-    f_kwargs = {'agent_list': agents_list}
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    f_kwargs = {'agent_list': agents_list,
+                'request_time': int(time.time())}
 
     dapi = DistributedAPI(f=agent.restart_agents,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
@@ -289,7 +242,7 @@ async def restart_agents(pretty: bool = False, wait_for_complete: bool = False,
                           is_async=True,
                           wait_for_complete=wait_for_complete,
                           rbac_permissions=request.context['token_info']['rbac_policies'],
-                          broadcasting=agents_list == '*',
+                          broadcasting=True,  # Always broadcast for HTTPS stateless architecture
                           logger=logger
                           )
     data = raise_if_exc(await dapi.distribute_function())
@@ -297,48 +250,9 @@ async def restart_agents(pretty: bool = False, wait_for_complete: bool = False,
     return json_response(data, pretty=pretty)
 
 
-async def restart_agents_by_node(node_id: str, pretty: bool = False,
-                                 wait_for_complete: bool = False) -> ConnexionResponse:
-    """Restart all agents belonging to a node.
-
-    Parameters
-    ----------
-    node_id : str
-        Cluster node name.
-    pretty : bool, optional
-        Show results in human-readable format. Default `False`
-    wait_for_complete : bool, optional
-        Disable timeout response. Default `False`
-
-    Returns
-    -------
-    ConnexionResponse
-        API response.
-    """
-    nodes = raise_if_exc(await get_system_nodes())
-
-    f_kwargs = {'node_id': node_id, 'agent_list': '*'}
-
-    dapi = DistributedAPI(f=agent.restart_agents_by_node,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=True,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'],
-                          nodes=nodes
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-async def get_agent_config(pretty: bool = False, wait_for_complete: bool = False, agent_id: str = None,
-                           component: str = None, **kwargs: dict) -> ConnexionResponse:
-    """Get agent active configuration.
-
-    Returns the active configuration the agent is currently using. This can be different from the configuration present
-    in the configuration file, if it has been modified and the agent has not been restarted yet.
+async def scan_agents(pretty: bool = False, wait_for_complete: bool = False,
+                      agents_list: str = '*') -> ConnexionResponse:
+    """Request an on-demand vulnerability scan for all agents or a list of them.
 
     Parameters
     ----------
@@ -346,30 +260,29 @@ async def get_agent_config(pretty: bool = False, wait_for_complete: bool = False
         Show results in human-readable format.
     wait_for_complete : bool
         Disable timeout response.
-    agent_id : str
-        Agent ID. All possible values from 000 onwards.
-    component : str
-        Selected agent's component which configuration is got.
+    agents_list : str
+        List of agents IDs. Default: `*`
 
     Returns
     -------
     ConnexionResponse
-        API response with the agent configuration.
+        API response.
     """
-    f_kwargs = {'agent_list': [agent_id],
-                'component': component,
-                'config': kwargs.get('configuration', None)
-                }
+    f_kwargs = {'agent_list': agents_list}
 
-    raise_if_exc(check_component_configuration_pair(f_kwargs['component'], f_kwargs['config']))
-
-    dapi = DistributedAPI(f=agent.get_agent_config,
+    dapi = DistributedAPI(f=vulnerability_scan.scan_agents,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
+                          request_type='local_master',
+                          # Not is_async: scan_agents() makes one blocking VD HTTP call per
+                          # agent, so it must run off the API server's event loop (in the
+                          # process pool), not inline on it - see CHANGELOG/issue #38553.
                           is_async=False,
                           wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          # No broadcasting: VD reads indexer-synced state, not a live per-node
+                          # agent session, so the scan only needs to run once, on the master.
+                          broadcasting=False,
+                          logger=logger
                           )
     data = raise_if_exc(await dapi.distribute_function())
 
@@ -389,7 +302,7 @@ async def delete_single_agent_multiple_groups(agent_id: str, groups_list: str = 
     wait_for_complete : bool
         Disable timeout response.
     agent_id : str
-        Agent ID. All possible values from 000 onwards.
+        Agent ID.
     groups_list : str
         Array of groups IDs to remove the agent from.
 
@@ -414,42 +327,6 @@ async def delete_single_agent_multiple_groups(agent_id: str, groups_list: str = 
 
     return json_response(data, pretty=pretty)
 
-
-@deprecate_endpoint()
-async def get_sync_agent(agent_id: str, pretty: bool = False, wait_for_complete=False) -> ConnexionResponse:
-    """Get agent configuration sync status.
-
-    Return whether the agent group configuration has been synchronized with the agent or not.
-
-    Parameters
-    ----------
-    agent_id : str
-        Agent ID.
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-
-    Returns
-    -------
-    web.Reponse
-        API response with the agent configuration sync status.
-    """
-    f_kwargs = {'agent_list': [agent_id]}
-
-    dapi = DistributedAPI(f=agent.get_agents_sync_group,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='local_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
 async def delete_single_agent_single_group(agent_id: str, group_id: str, pretty: bool = False,
                                            wait_for_complete: bool = False) -> ConnexionResponse:
     """Remove agent from a single group.
@@ -464,7 +341,7 @@ async def delete_single_agent_single_group(agent_id: str, group_id: str, pretty:
     wait_for_complete : bool
         Disable timeout response.
     agent_id : str
-        Agent ID. All possible values from 000 onwards.
+        Agent ID.
     group_id : str
         ID of the group to remove the agent from.
 
@@ -500,7 +377,7 @@ async def put_agent_single_group(agent_id: str, group_id: str, force_single_grou
     wait_for_complete : bool
         Disable timeout response.
     agent_id : str
-        Agent ID. All possible values from 000 onwards.
+        Agent ID.
     group_id : str
         ID of the group to remove the agent from.
     force_single_group : bool
@@ -538,7 +415,7 @@ async def get_agent_key(agent_id: str, pretty: bool = False, wait_for_complete: 
     wait_for_complete : bool
         Disable timeout response.
     agent_id : str
-        Agent ID. All possible values from 000 onwards.
+        Agent ID.
 
     Returns
     -------
@@ -553,7 +430,8 @@ async def get_agent_key(agent_id: str, pretty: bool = False, wait_for_complete: 
                           is_async=False,
                           wait_for_complete=wait_for_complete,
                           logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          current_user=request.context['token_info'].get('sub', '')
                           )
     data = raise_if_exc(await dapi.distribute_function())
 
@@ -570,14 +448,16 @@ async def restart_agent(agent_id: str, pretty: bool = False, wait_for_complete: 
     wait_for_complete : bool
         Disable timeout response.
     agent_id : str
-        Agent ID. All possible values from 000 onwards.
+        Agent ID.
 
     Returns
     -------
     ConnexionResponse
         API response.
     """
-    f_kwargs = {'agent_list': [agent_id]}
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    f_kwargs = {'agent_list': [agent_id],
+                'request_time': int(time.time())}
 
     dapi = DistributedAPI(f=agent.restart_agents,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
@@ -594,8 +474,8 @@ async def restart_agent(agent_id: str, pretty: bool = False, wait_for_complete: 
 
 async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait_for_complete: bool = False,
                              wpk_repo: str = None, upgrade_version: str = None, use_http: bool = False,
-                             force: bool = False, package_type: str = None, q: str = None, manager: str = None,
-                             version: str = None, group: str = None, node_name: str = None, name: str = None,
+                             force: bool = False, package_type: str = None, q: str = None, version: str = None,
+                             group: str = None, name: str = None,
                              ip: str = None) -> ConnexionResponse:
     """Upgrade agents using a WPK file from an online repository.
 
@@ -606,7 +486,7 @@ async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait
     wait_for_complete : bool
         Disable timeout response.
     agents_list : str
-        List of agent IDs. All possible values from 000 onwards.
+        List of agent IDs.
     wpk_repo : str
         WPK repository.
     upgrade_version : str
@@ -619,14 +499,10 @@ async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait
         Default package type (rpm, deb).
     q : str
         Query to filter agents by.
-    manager : str
-        Filter by manager hostname to which agents are connected.
     version : str
         Filter by agents version.
     group : str
         Filter by group of agents.
-    node_name : str
-        Filter by node name.
     name : str
         Filter by agent name.
     ip : str
@@ -641,6 +517,9 @@ async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait
     if 'all' in agents_list:
         agents_list = '*'
 
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    request_time = int(time.time())
+
     f_kwargs = {'agent_list': agents_list,
                 'wpk_repo': wpk_repo,
                 'version': upgrade_version,
@@ -648,19 +527,18 @@ async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait
                 'force': force,
                 'package_type': package_type,
                 'filters': {
-                    'manager': manager,
                     'version': version,
                     'group': group,
-                    'node_name': node_name,
                     'name': name,
                     'ip': ip,
                     'registerIP': request.query_params.get('registerIP', None)
                 },
-                'q': q
+                'q': q,
+                'request_time': request_time
                 }
 
     # Add nested fields to kwargs filters
-    nested = ['os.version', 'os.name', 'os.platform']
+    nested = ['os.version', 'os.name', 'os.platform', 'os.type', 'os.major', 'os.minor', 'os.arch']
     for field in nested:
         f_kwargs['filters'][field] = request.query_params.get(field, None)
 
@@ -671,7 +549,7 @@ async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait
                           wait_for_complete=wait_for_complete,
                           logger=logger,
                           rbac_permissions=request.context['token_info']['rbac_policies'],
-                          broadcasting=agents_list == '*'
+                          broadcasting=True  # Always broadcast for HTTPS stateless architecture
                           )
     data = raise_if_exc(await dapi.distribute_function())
 
@@ -680,8 +558,8 @@ async def put_upgrade_agents(agents_list: str = None, pretty: bool = False, wait
 
 async def put_upgrade_custom_agents(agents_list: str = None, pretty: bool = False,
                                     wait_for_complete: bool = False, file_path: str = None, installer: str = None,
-                                    q: str = None, manager: str = None, version: str = None, group: str = None,
-                                    node_name: str = None, name: str = None, ip: str = None) -> ConnexionResponse:
+                                    q: str = None, version: str = None, group: str = None,
+                                    name: str = None, ip: str = None) -> ConnexionResponse:
     """Upgrade agents using a local WPK file.
 
     Parameters
@@ -691,21 +569,17 @@ async def put_upgrade_custom_agents(agents_list: str = None, pretty: bool = Fals
     wait_for_complete : bool
         Disable timeout response.
     agents_list : str
-        List of agent IDs. All possible values from 000 onwards.
+        List of agent IDs.
     file_path : str
-        Path to the WPK file. The file must be on a folder on the Wazuh's installation directory (by default, <code>/var/ossec</code>).
+        Path to the WPK file. The file must be on a folder on the Wazuh's installation directory (by default, <code>/var/wazuh-manager</code>).
     installer : str
         Installation file.
     q : str
         Query to filter agents by.
-    manager : str
-        Filter by manager hostname to which agents are connected.
     version : str
         Filter by agents version.
     group : str
         Filter by group of agents.
-    node_name : str
-        Filter by node name.
     name : str
         Filter by agent name.
     ip : str
@@ -720,23 +594,25 @@ async def put_upgrade_custom_agents(agents_list: str = None, pretty: bool = Fals
     if 'all' in agents_list:
         agents_list = '*'
 
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    request_time = int(time.time())
+
     f_kwargs = {'agent_list': agents_list,
                 'file_path': file_path,
                 'installer': installer,
                 'filters': {
-                    'manager': manager,
                     'version': version,
                     'group': group,
-                    'node_name': node_name,
                     'name': name,
                     'ip': ip,
                     'registerIP': request.query_params.get('registerIP', None)
                 },
-                'q': q
+                'q': q,
+                'request_time': request_time
                 }
 
     # Add nested fields to kwargs filters
-    nested = ['os.version', 'os.name', 'os.platform']
+    nested = ['os.version', 'os.name', 'os.platform', 'os.type', 'os.major', 'os.minor', 'os.arch']
     for field in nested:
         f_kwargs['filters'][field] = request.query_params.get(field, None)
 
@@ -747,143 +623,7 @@ async def put_upgrade_custom_agents(agents_list: str = None, pretty: bool = Fals
                           wait_for_complete=wait_for_complete,
                           logger=logger,
                           rbac_permissions=request.context['token_info']['rbac_policies'],
-                          broadcasting=agents_list == '*'
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-async def get_agent_upgrade(agents_list: str = None, pretty: bool = False, wait_for_complete: bool = False,
-                            q: str = None, manager: str = None, version: str = None, group: str = None,
-                            node_name: str = None, name: str = None, ip: str = None) -> ConnexionResponse:
-    """Get upgrade results from agents.
-
-    Parameters
-    ----------
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-    agents_list : str
-        List of agent IDs. All possible values from 000 onwards.
-    q : str
-        Query to filter agents by.
-    manager : str
-        Filter by manager hostname to which agents are connected.
-    version : str
-        Filter by agents version.
-    group : str
-        Filter by group of agents.
-    node_name : str
-        Filter by node name.
-    name : str
-        Filter by agent name.
-    ip : str
-        Filter by agent IP.
-
-    Returns
-    -------
-    ConnexionResponse
-        Upgrade message after having upgraded the agents.
-    """
-    f_kwargs = {'agent_list': agents_list,
-                'filters': {
-                    'manager': manager,
-                    'version': version,
-                    'group': group,
-                    'node_name': node_name,
-                    'name': name,
-                    'ip': ip,
-                    'registerIP': request.query_params.get('registerIP', None)
-                },
-                'q': q
-                }
-
-    # Add nested fields to kwargs filters
-    nested = ['os.version', 'os.name', 'os.platform']
-    for field in nested:
-        f_kwargs['filters'][field] = request.query_params.get(field, None)
-
-    dapi = DistributedAPI(f=agent.get_upgrade_result,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='local_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
-                          )
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-async def get_daemon_stats(agent_id: str, pretty: bool = False, wait_for_complete: bool = False,
-                           daemons_list: list = None) -> ConnexionResponse:
-    """Get Wazuh statistical information from the specified daemons of a specified agent.
-
-    Parameters
-    ----------
-    agent_id : str
-        ID of the agent from which the statistics are obtained.
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-    daemons_list : list
-        List of the daemons to get statistical information from.
-
-    Returns
-    -------
-    ConnexionResponse
-        API response.
-    """
-    daemons_list = daemons_list or []
-    f_kwargs = {'agent_list': [agent_id],
-                'daemons_list': daemons_list}
-
-    dapi = DistributedAPI(f=stats.get_daemons_stats_agents,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies'])
-    data = raise_if_exc(await dapi.distribute_function())
-
-    return json_response(data, pretty=pretty)
-
-
-async def get_component_stats(pretty: bool = False, wait_for_complete: bool = False, agent_id: str = None,
-                              component: str = None) -> ConnexionResponse:
-    """Get a specified agent's component stats.
-
-    Parameters
-    ----------
-    pretty : bool
-        Show results in human-readable format.
-    wait_for_complete : bool
-        Disable timeout response.
-    agent_id : str
-        Agent ID for which the specified component's stats are got. All possible values from 000 onwards.
-    component : str
-        Selected agent's component which stats are got.
-
-    Returns
-    -------
-    ConnexionResponse
-        API response with the module stats.
-    """
-    f_kwargs = {'agent_list': [agent_id],
-                'component': component}
-
-    dapi = DistributedAPI(f=stats.get_agents_component_stats_json,
-                          f_kwargs=remove_nones_to_dict(f_kwargs),
-                          request_type='distributed_master',
-                          is_async=False,
-                          wait_for_complete=wait_for_complete,
-                          logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          broadcasting=True  # Always broadcast for HTTPS stateless architecture
                           )
     data = raise_if_exc(await dapi.distribute_function())
 
@@ -1227,7 +967,8 @@ async def get_group_config(group_id: str, pretty: bool = False, wait_for_complet
                           is_async=False,
                           wait_for_complete=wait_for_complete,
                           logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          current_user=request.context['token_info'].get('sub', '')
                           )
     data = raise_if_exc(await dapi.distribute_function())
 
@@ -1279,7 +1020,7 @@ async def put_group_config(body: bytes, group_id: str, pretty: bool = False,
 
 
 async def get_group_files(group_id: str, pretty: bool = False, wait_for_complete: bool = False,
-                          offset: int = 0, limit: int = None, sort: str = None, search: str = None, 
+                          offset: int = 0, limit: int = None, sort: str = None, search: str = None,
                           q: str = None, select: str = None, distinct: bool = False) -> ConnexionResponse:
     """Get the files placed under the group directory.
 
@@ -1371,7 +1112,8 @@ async def get_group_file(group_id: str, file_name: str, raw: bool = False, prett
                           is_async=False,
                           wait_for_complete=wait_for_complete,
                           logger=logger,
-                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          current_user=request.context['token_info'].get('sub', '')
                           )
     data = raise_if_exc(await dapi.distribute_function())
 
@@ -1383,6 +1125,76 @@ async def get_group_file(group_id: str, file_name: str, raw: bool = False, prett
             mimetype = 'application/xml'
 
         return ConnexionResponse(body=data['data'], content_type=mimetype+'; charset=utf-8')
+
+    return json_response(data, pretty=pretty)
+
+
+async def reload_agents(pretty: bool = False, wait_for_complete: bool = False,
+                        agents_list: str = '*') -> ConnexionResponse:
+    """Reload all agents or a list of them.
+
+    Parameters
+    ----------
+    pretty : bool
+        Show results in human-readable format.
+    wait_for_complete : bool
+        Disable timeout response.
+    agents_list : str
+        List of agents IDs. Default: `*`
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    f_kwargs = {'agent_list': agents_list,
+                'request_time': int(time.time())}
+
+    dapi = DistributedAPI(f=agent.reload_agents,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='distributed_master',
+                          is_async=True,
+                          wait_for_complete=wait_for_complete,
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          broadcasting=True,  # Always broadcast for HTTPS stateless architecture
+                          logger=logger
+                          )
+    data = raise_if_exc(await dapi.distribute_function())
+
+    return json_response(data, pretty=pretty)
+
+
+async def reload_agent(agent_id: str, pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
+    """Reload an agent.
+
+    Parameters
+    ----------
+    pretty : bool
+        Show results in human-readable format.
+    wait_for_complete : bool
+        Disable timeout response.
+    agent_id : str
+        Agent ID.
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    f_kwargs = {'agent_list': [agent_id],
+                'request_time': int(time.time())}
+
+    dapi = DistributedAPI(f=agent.reload_agents,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='distributed_master',
+                          is_async=True,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+    data = raise_if_exc(await dapi.distribute_function())
 
     return json_response(data, pretty=pretty)
 
@@ -1421,8 +1233,61 @@ async def restart_agents_by_group(group_id: str, pretty: bool = False,
         data = AffectedItemsWazuhResult(none_msg='Restart command was not sent to any agent')
         return json_response(data, pretty=pretty)
 
-    f_kwargs = {'agent_list': agent_list}
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    f_kwargs = {'agent_list': agent_list,
+                'request_time': int(time.time())}
     dapi = DistributedAPI(f=agent.restart_agents_by_group,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='distributed_master',
+                          is_async=True,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+
+    data = raise_if_exc(await dapi.distribute_function())
+
+    return json_response(data, pretty=pretty)
+
+
+async def reload_agents_by_group(group_id: str, pretty: bool = False,
+                                 wait_for_complete: bool = False) -> ConnexionResponse:
+    """Reload all agents from a group.
+
+    Parameters
+    ----------
+    group_id : str
+        Group name.
+    pretty : bool, optional
+        Show results in human-readable format. Default `False`
+    wait_for_complete : bool, optional
+        Disable timeout response. Default `False`
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    f_kwargs = {'group_list': [group_id], 'select': ['id'], 'limit': None}
+    dapi = DistributedAPI(f=agent.get_agents_in_group,
+                          f_kwargs=f_kwargs,
+                          request_type='local_master',
+                          is_async=False,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+    agents = raise_if_exc(await dapi.distribute_function())
+
+    agent_list = [a['id'] for a in agents.affected_items]
+    if not agent_list:
+        data = AffectedItemsWazuhResult(none_msg='Reload command was not sent to any agent')
+        return json_response(data, pretty=pretty)
+
+    # Generate request_time once for deterministic task IDs across all cluster nodes
+    f_kwargs = {'agent_list': agent_list,
+                'request_time': int(time.time())}
+    dapi = DistributedAPI(f=agent.reload_agents_by_group,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
                           is_async=True,
@@ -1456,6 +1321,157 @@ async def insert_agent(pretty: bool = False, wait_for_complete: bool = False) ->
     f_kwargs = await AgentInsertedModel.get_kwargs(request)
 
     dapi = DistributedAPI(f=agent.add_agent,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='local_master',
+                          is_async=False,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+    data = raise_if_exc(await dapi.distribute_function())
+
+    return json_response(data, pretty=pretty)
+
+
+async def create_enrollment_token(pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
+    """Mint an enrollment token (issue #38993). The token text is in this answer and nowhere else.
+
+    Parameters
+    ----------
+    pretty : bool
+        Show results in human-readable format.
+    wait_for_complete : bool
+        Disable timeout response.
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    # Get body parameters
+    Body.validate_content_type(request, expected_content_type=JSON_CONTENT_TYPE)
+    f_kwargs = await EnrollmentTokenCreateModel.get_kwargs(request)
+
+    dapi = DistributedAPI(f=agent.create_enrollment_token,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='local_master',
+                          is_async=False,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+    data = raise_if_exc(await dapi.distribute_function())
+
+    return json_response(data, pretty=pretty)
+
+
+async def get_enrollment_tokens(pretty: bool = False, wait_for_complete: bool = False, offset: int = 0,
+                                limit: int = DATABASE_LIMIT, sort: str = None, search: str = None, select: str = None,
+                                q: str = None) -> ConnexionResponse:
+    """List the enrollment tokens (never their credential or text).
+
+    Parameters
+    ----------
+    pretty : bool
+        Show results in human-readable format.
+    wait_for_complete : bool
+        Disable timeout response.
+    offset : int
+        First element to return in the collection.
+    limit : int
+        Maximum number of elements to return. Default: DATABASE_LIMIT
+    sort : str
+        Sort the collection by a field or fields (separated by comma). Use +/- at the beginning to list in
+        ascending or descending order.
+    search : str
+        Look for elements with the specified string.
+    select : str
+        Select which fields to return (separated by comma).
+    q : str
+        Query to filter results by. For example q="address=wazuh-manager".
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    f_kwargs = {'offset': offset,
+                'limit': limit,
+                'sort_by': parse_api_param(sort, 'sort')['fields'] if sort is not None else ['created'],
+                'sort_ascending': True if sort is None or parse_api_param(sort, 'sort')['order'] == 'asc' else False,
+                'search_text': parse_api_param(search, 'search')['value'] if search is not None else None,
+                'complementary_search': parse_api_param(search, 'search')['negation'] if search is not None else None,
+                'select': select,
+                'q': q}
+
+    dapi = DistributedAPI(f=agent.get_enrollment_tokens,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='local_master',
+                          is_async=False,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+    data = raise_if_exc(await dapi.distribute_function())
+
+    return json_response(data, pretty=pretty)
+
+
+async def delete_enrollment_token(token_id: str, pretty: bool = False,
+                                  wait_for_complete: bool = False) -> ConnexionResponse:
+    """Revoke an enrollment token.
+
+    Parameters
+    ----------
+    token_id : str
+        The token's id.
+    pretty : bool
+        Show results in human-readable format.
+    wait_for_complete : bool
+        Disable timeout response.
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    f_kwargs = {'token_id': token_id}
+
+    dapi = DistributedAPI(f=agent.delete_enrollment_token,
+                          f_kwargs=remove_nones_to_dict(f_kwargs),
+                          request_type='local_master',
+                          is_async=False,
+                          wait_for_complete=wait_for_complete,
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
+                          )
+    data = raise_if_exc(await dapi.distribute_function())
+
+    return json_response(data, pretty=pretty)
+
+
+async def delete_enrollment_tokens(pretty: bool = False, wait_for_complete: bool = False,
+                                   status: str = 'dead') -> ConnexionResponse:
+    """Purge enrollment tokens.
+
+    Parameters
+    ----------
+    pretty : bool
+        Show results in human-readable format.
+    wait_for_complete : bool
+        Disable timeout response.
+    status : str
+        `dead` (default) removes the tokens that can no longer authorise an enrollment; `all` empties
+        the store.
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    f_kwargs = {'scope': status}
+
+    dapi = DistributedAPI(f=agent.delete_enrollment_tokens,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='local_master',
                           is_async=False,
@@ -1502,7 +1518,7 @@ async def get_agent_no_group(pretty: bool = False, wait_for_complete: bool = Fal
                 'select': select,
                 'sort': parse_api_param(sort, 'sort'),
                 'search': parse_api_param(search, 'search'),
-                'q': 'id!=000;group=null' + (';' + q if q else '')}
+                'q': 'group=null' + (f';({q})' if q else '')}
 
     dapi = DistributedAPI(f=agent.get_agents,
                           f_kwargs=remove_nones_to_dict(f_kwargs),

@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -7,10 +7,9 @@ copyright: Copyright (C) 2015-2024, Wazuh Inc.
 
 type: integration
 
-brief: These tests will check if the 'wazuh-authd' daemon correctly handles the enrollment requests
-       from agents with pre-existing IP addresses or names. The 'wazuh-authd' daemon can automatically
-       add a Wazuh agent to a Wazuh manager and provide the key to the agent. It is used along with
-       the 'agent-auth' application.
+brief: These tests will check if the 'wazuh-manager-authd' daemon correctly handles the enrollment requests
+       from agents with pre-existing IP addresses or names. The 'wazuh-manager-authd' daemon can automatically
+       add a Wazuh agent to a Wazuh manager and provide the key to the agent.
 
 components:
     - authd
@@ -19,9 +18,9 @@ targets:
     - manager
 
 daemons:
-    - wazuh-authd
-    - wazuh-db
-    - wazuh-modulesd
+    - wazuh-manager-authd
+    - wazuh-manager-db
+    - wazuh-manager-modulesd
 
 os_platform:
     - linux
@@ -38,7 +37,7 @@ os_version:
     - Ubuntu Bionic
 
 references:
-    - https://documentation.wazuh.com/current/user-manual/reference/daemons/wazuh-authd.html
+    - https://documentation.wazuh.com/current/user-manual/reference/daemons/wazuh-manager-authd.html
     - https://documentation.wazuh.com/current/user-manual/reference/tools/agent_groups.html
 
 tags:
@@ -56,6 +55,7 @@ from wazuh_testing.utils.client_keys import check_client_keys
 
 from . import CONFIGURATIONS_FOLDER_PATH, TEST_CASES_FOLDER_PATH, utils
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
+from wazuh_testing.modules.authd.configuration import AUTHD_DEBUG_CONFIG
 
 # Marks
 pytestmark = [pytest.mark.server, pytest.mark.tier(level=0)]
@@ -70,8 +70,9 @@ test_configuration = load_configuration_template(test_configuration_path, test_c
 
 # Variables
 daemons_handler_configuration = {'all_daemons': True}
+local_internal_options = {AUTHD_DEBUG_CONFIG: '2'}
 
-receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'SSL_TLSv1_2'), (AUTHD_SOCKET_PATH, 'AF_UNIX', 'TCP')]
+receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'ssl_tls'), (AUTHD_SOCKET_PATH, 'AF_UNIX', 'TCP')]
 
 receiver_sockets = None  # Set in the fixtures
 test_group = "TestGroup"
@@ -124,16 +125,17 @@ def register_agent_local_server(receiver_sockets, Name, Group=None, IP=None):
 # Tests
 @pytest.mark.parametrize('test_configuration,test_metadata', zip(test_configuration, test_metadata), ids=test_cases_ids)
 def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_configuration, truncate_monitored_files,
-                                clean_agents_ctx, daemons_handler, wait_for_authd_startup, connect_to_sockets, set_up_groups):
+                                clean_agents_ctx, configure_local_internal_options, daemons_handler,
+                                wait_for_authd_startup, connect_to_sockets, set_up_groups):
     '''
     description:
-        Check if when the 'wazuh-authd' daemon receives an enrollment request from an agent
+        Check if when the 'wazuh-manager-authd' daemon receives an enrollment request from an agent
         that has an IP address or name that is already registered, 'authd' creates a record
         for the new agent and deletes the old one. In this case, the enrollment requests
         are sent to an IP v4 network socket.
 
     wazuh_min_version:
-        4.2.0
+        5.0.0
 
     tier: 0
 
@@ -153,6 +155,9 @@ def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_con
         - clean_agents_ctx
             type: fixture
             brief: Clean agents files.
+        - configure_local_internal_options:
+            type: fixture
+            brief: Handle the monitoring of a specified file.
         - daemons_handler:
             type: fixture
             brief: Handler of Wazuh daemons.
@@ -172,10 +177,10 @@ def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_con
 
     input_description:
         Different test cases are contained in an external YAML file (wazuh_conf.yaml)
-        which includes configuration settings for the 'wazuh-authd' daemon.
+        which includes configuration settings for the 'wazuh-manager-authd' daemon.
 
     expected_output:
-        - r'Accepting connections on port 1515' (When the 'wazuh-authd' daemon is ready to accept enrollments)
+        - r'Accepting connections on port 1515' (When the 'wazuh-manager-authd' daemon is ready to accept enrollments)
         - r'OSSEC K:' (When the agent has enrolled in the manager)
     tags:
         - keys
@@ -194,20 +199,18 @@ def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_con
 
 
     # Register a first agent, then register an agent with duplicate IP.
-    # Check that client.keys, agent-groups, agent-timestamp and agent diff were updated correctly
+    # Check that client.keys, agent-groups and agent-timestamp were updated correctly
 
     # Register first agent
     response = register_agent(receiver_sockets, 'userA', test_group, '192.0.0.0')
 
     utils.create_rids('001')  # Simulate rids was created
-    utils.create_diff('userA')  # Simulate diff folder was created
 
     assert response[:len(SUCCESS_RESPONSE)] == SUCCESS_RESPONSE, 'Wrong response received'
     assert check_client_keys('001', True), 'Agent key was never created'
     assert check_agent_groups('001', test_group), 'Did not recieve the expected group: {test_group} for the agent'
     assert utils.check_agent_timestamp('001', 'userA', '192.0.0.0', True), 'Agent_timestamp was never created'
     assert utils.check_rids('001', True), 'Rids file was never created'
-    assert utils.check_diff('userA', True), 'Agent diff folder was never created'
 
     # Register agent with duplicate IP
     response = register_agent(receiver_sockets, 'userC', test_group, '192.0.0.0')
@@ -219,14 +222,10 @@ def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_con
     assert utils.check_agent_timestamp('002', 'userC', '192.0.0.0', True), 'Agent_timestamp was never created'
     assert utils.check_agent_timestamp('001', 'userA', '192.0.0.0', False), 'Agent_timestamp was not removed'
     assert utils.check_rids('001', False), 'Rids file was was not removed'
-    assert utils.check_diff('userA', False), 'Agent diff folder was not removed'
 
     # Register a first agent, then register an agent with duplicate Name.
-    # Check that client.keys, agent-groups, agent-timestamp and agent diff were updated correctly
+    # Check that client.keys, agent-groups and agent-timestamp were updated correctly
 
-    utils.clean_diff()
-
-    utils.create_diff('userB')  # Simulate diff folder was created
     utils.create_rids('003')  # Simulate rids was created
 
     response = register_agent(receiver_sockets, 'userB', test_group)
@@ -236,7 +235,6 @@ def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_con
     assert check_agent_groups('003', test_group), 'Did not recieve the expected group: {test_group} for the agent'
     assert utils.check_agent_timestamp('003', 'userB', 'any', True), 'Agent_timestamp was never created'
     assert utils.check_rids('003', True), 'Rids file was never created'
-    assert utils.check_diff('userB', True), 'Agent diff folder was never created'
 
     # Register agent with duplicate Name
     response = register_agent(receiver_sockets, 'userB', test_group)
@@ -248,6 +246,5 @@ def test_ossec_authd_agents_ctx(test_configuration, test_metadata, set_wazuh_con
     assert utils.check_agent_timestamp('004', 'userB', 'any', True), 'Agent_timestamp was never created'
     assert utils.check_agent_timestamp('003', 'userB', 'any', False), 'Agent_timestamp was not removed'
     assert utils.check_rids('003', False), 'Rids file was was not removed'
-    assert utils.check_diff('userB', False), 'Agent diff folder was not removed'
 
     delete_agent()

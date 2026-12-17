@@ -1,4 +1,4 @@
-# Copyright (C) 2015-2023, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -11,6 +11,7 @@ import os
 import time
 import pytest
 import boto3
+from datetime import datetime, timedelta, timezone
 from botocore.exceptions import ClientError
 
 # qa-integration-framework imports
@@ -50,11 +51,27 @@ _MIRRORED_SEED_KEYS = frozenset({_SEED_CLOUDTRAIL})
 # VPC permanent seed is identified by this flow-log-ID substring in its S3 key.
 _PERMANENT_SEED_FLOW_LOG_IDS = frozenset({'fl-0754d951c16f517fa'})
 
+# An unexpected object at a test prefix is either a live sibling run's in-flight upload (still
+# within its own job's execution window) or an orphan a prior run's cleanup never reached (a hard
+# cancel skips pytest teardown; see _record_uploaded_key). The two look identical except for age.
+# Longer than the largest timeout_minutes across .github/test_modules_linux.json's aws* entries
+# (120 min) so a legitimate concurrent run is never mistaken for an orphan and deleted out from
+# under it; comfortably shorter than "the mess just sits there until someone notices manually".
+_ORPHAN_STALENESS_THRESHOLD = timedelta(hours=3)
+
 # Per-run S3 namespace to isolate concurrent AWS IT runs on the shared bucket (issue #38194).
 # Every key a run uploads - and the module's configured path - is placed under "<GITHUB_RUN_ID>/",
 # so two runs executing at the same time never share keys/prefixes. Empty locally (no GITHUB_RUN_ID),
 # which keeps the current bucket layout for local runs.
 _RUN_ID = os.environ.get('GITHUB_RUN_ID', '')
+
+_GUARDDUTY_SHARED_BUCKET_INCOMPATIBLE = {
+    'guardduty_discard_regex',
+    'guardduty_without_only_logs_after',
+    'guardduty_with_only_logs_after',
+    'guardduty_only_logs_after_multiple_calls',
+    'guardduty_remove_from_bucket',
+}
 
 
 def _namespaced(path):
@@ -180,28 +197,44 @@ def _assert_prefix_clean(bucket_name, key, s3_client):
     """
     prefix = key.rsplit('/', 1)[0] + '/' if '/' in key else ''
     unexpected = [
-        obj.key for obj in s3_client.Bucket(bucket_name).objects.filter(Prefix=prefix, Delimiter='/')
+        obj for obj in s3_client.Bucket(bucket_name).objects.filter(Prefix=prefix, Delimiter='/')
         if not _is_permanent_seed(obj.key)  # root seeds and their per-run namespaced copies
         and not obj.key.endswith('/')  # skip S3 folder-marker objects (empty keys ending with /)
     ]
-    if unexpected:
-        colliding = "\n".join(f"  {k}" for k in unexpected)
-        raise RuntimeError(
-            f"SETUP COLLISION: unexpected object(s) already exist at prefix '{prefix}' "
-            f"in bucket '{bucket_name}' before uploading '{key}'.\n"
-            f"Colliding key(s):\n{colliding}\n"
-            "Action: add the key to _PERMANENT_SEED_KEYS in conftest.py, or change "
-            "'only_logs_after' in the relevant YAML to a date past these objects."
-        )
+    if not unexpected:
+        return
 
+    now = datetime.now(timezone.utc)
+    stale = [obj for obj in unexpected if now - obj.last_modified > _ORPHAN_STALENESS_THRESHOLD]
+    fresh = [obj for obj in unexpected if obj not in stale]
 
-_GUARDDUTY_SHARED_BUCKET_INCOMPATIBLE = {
-    'guardduty_discard_regex',
-    'guardduty_without_only_logs_after',
-    'guardduty_with_only_logs_after',
-    'guardduty_only_logs_after_multiple_calls',
-    'guardduty_remove_from_bucket',
-}
+    if not fresh:
+        # Every colliding object is older than any run (including a hard-cancelled one) could
+        # still be alive for -- an orphan a prior cleanup never reached, not a live sibling.
+        # Self-heal instead of failing the whole run over garbage nobody's still using.
+        for obj in stale:
+            logger.warning(
+                "SETUP: deleting stale orphan '%s' in bucket '%s' (last modified %s, older than "
+                "the %s staleness threshold) before uploading '%s'.",
+                obj.key, bucket_name, obj.last_modified, _ORPHAN_STALENESS_THRESHOLD, key
+            )
+            _safe_delete_key(obj.key, bucket_name, s3_client)
+        return
+
+    colliding = "\n".join(
+        f"  {obj.key} (last modified {obj.last_modified}, "
+        f"{'stale orphan' if obj in stale else 'too recent to assume orphaned'})"
+        for obj in unexpected
+    )
+    raise RuntimeError(
+        f"SETUP COLLISION: unexpected object(s) already exist at prefix '{prefix}' "
+        f"in bucket '{bucket_name}' before uploading '{key}'.\n"
+        f"Colliding key(s):\n{colliding}\n"
+        f"At least one is within the {_ORPHAN_STALENESS_THRESHOLD} staleness threshold, so this "
+        "wasn't auto-cleaned as a likely orphan -- it may belong to a concurrently running job. "
+        "If it's confirmed stale, action: add the key to _PERMANENT_SEED_KEYS in conftest.py, or "
+        "change 'only_logs_after' in the relevant YAML to a date past these objects."
+    )
 
 
 @pytest.fixture
@@ -216,21 +249,6 @@ def mark_cases_as_skipped(metadata):
                 'contains permanent AWSLogs/ seeds. These cases do not exist in the 5.x branch.'
             )
         )
-
-
-@pytest.fixture
-def restart_wazuh_function_without_exception(daemon=None):
-    """Restart all Wazuh daemons."""
-    try:
-        # 'restart' and not 'start': starting an already running manager is a no-op, so the
-        # configuration the test just wrote would never be read.
-        control_service("restart", daemon=daemon)
-    except ValueError:
-        pass
-
-    yield
-
-    control_service('stop', daemon=daemon)
 
 
 """Boto3 client fixtures"""

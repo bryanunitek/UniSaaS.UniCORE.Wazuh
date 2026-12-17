@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it
 # and/or modify it under the terms of the GNU General Public
@@ -19,7 +19,7 @@ foreach(counter RANGE ${count})
     list(GET md5_tests_names ${counter} test_name)
     list(GET md5_tests_flags ${counter} test_flags)
     add_executable(${test_name} ${test_name}.c)
-    if(${TARGET} STREQUAL "server")
+    if(${TARGET} STREQUAL "manager")
         target_link_libraries(
             ${test_name}
             ${TEST_DEPS}

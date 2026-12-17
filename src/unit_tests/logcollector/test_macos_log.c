@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,9 +15,9 @@
 #include <time.h>
 #include <sys/utsname.h>
 
-#include "../../logcollector/logcollector.h"
+#include "logcollector.h"
 #include "../wrappers/posix/pthread_wrappers.h"
-#include "../../headers/shared.h"
+#include "shared.h"
 #include "../wrappers/common.h"
 #include "../wrappers/wazuh/shared/file_op_wrappers.h"
 #include "../wrappers/libc/stdio_wrappers.h"

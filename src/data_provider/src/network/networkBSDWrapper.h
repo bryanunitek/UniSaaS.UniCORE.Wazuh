@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * October 26, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -41,6 +40,7 @@
 static const std::map<std::pair<int, int>, std::string> NETWORK_INTERFACE_TYPE =
 {
     { std::make_pair(IFT_ETHER, IFT_ETHER),                     "ethernet"       },
+    { std::make_pair(IFT_LOOP, IFT_LOOP),                       "loopback"       },
     { std::make_pair(IFT_ISO88023, IFT_ISO88023),               "CSMA/CD"        },
     { std::make_pair(IFT_ISO88024, IFT_ISO88025),               "token ring"     },
     { std::make_pair(IFT_FDDI, IFT_FDDI),                       "FDDI"           },
@@ -51,7 +51,6 @@ static const std::map<std::pair<int, int>, std::string> NETWORK_INTERFACE_TYPE =
 class NetworkBSDInterface final : public INetworkInterfaceWrapper
 {
         ifaddrs* m_interfaceAddress;
-        const std::string m_scanTime;
         std::shared_ptr<const std::set<std::string>> m_dhcpLeaseInterfaces;
 
         // Routing messages trim trailing zero bytes of a sockaddr, so a short one is padded with zeros
@@ -371,14 +370,14 @@ class NetworkBSDInterface final : public INetworkInterfaceWrapper
             return "";
         }
 
-        std::string dhcp() const override
+        uint32_t dhcp() const override
         {
             if (AF_INET == this->family() && m_dhcpLeaseInterfaces && m_dhcpLeaseInterfaces->count(this->name()))
             {
-                return "enabled";
+                return 1;
             }
 
-            return "unknown";
+            return 0;
         }
 
         uint32_t mtu() const override

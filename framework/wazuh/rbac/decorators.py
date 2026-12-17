@@ -1,19 +1,19 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-import asyncio
+import logging
 import re
 from collections import defaultdict
 from functools import wraps
+from typing import Awaitable, Any
 
 from wazuh.core.agent import get_agents_info, get_groups, expand_group
-from wazuh.core.cluster.utils import read_config
-from wazuh.core.common import rbac, broadcast, cluster_nodes
-from wazuh.core.exception import WazuhPermissionError
+from wazuh.core.common import rbac, broadcast, cluster_nodes, current_user
+from wazuh.core.exception import WazuhInternalError, WazuhPermissionError
 from wazuh.core.results import AbstractWazuhResult, AffectedItemsWazuhResult
-from wazuh.rbac.utils import expand_rules, expand_lists, expand_decoders
 from wazuh.rbac.orm import RolesManager, PoliciesManager, AuthenticationManager, RulesManager
+from wazuh.rbac.utils import INTEGER_RESOURCES, canonical_id
 
 SENSITIVE_FIELD_PATHS = ("authd.pass", "cluster.key")
 # Credential fields masked at any depth, since each module nests them differently
@@ -23,7 +23,19 @@ SENSITIVE_FIELD_NAMES = ("access_key", "secret_key", "application_key", "account
 
 MASK_DEFAULT = "*****"
 
-integer_resources = ['user:id', 'role:id', 'rule:id', 'policy:id']
+# The API's logger, as wazuh.rbac.orm already does: an audit line about something served over the API
+# belongs in the API log, next to the request line that carries the endpoint and the caller's address.
+logger = logging.getLogger("wazuh-api")
+
+# ... except that this module also runs inside wazuh-manager-clusterd, which configures 'wazuh' and
+# not 'wazuh-api': see _audit_logger().
+framework_logger = logging.getLogger("wazuh")
+
+# Node this process answers for, resolved once on first use. Deliberately lazy: wazuh.core.cluster
+# reads the configuration, and the RBAC decorators are imported long before that is wanted.
+_node_id = None
+
+integer_resources = list(INTEGER_RESOURCES)
 
 
 def _expand_resource(resource: str) -> set:
@@ -67,12 +79,6 @@ def _expand_resource(resource: str) -> set:
             with RulesManager() as rum:
                 rules = rum.get_rules()
             return {str(rule_id.id) for rule_id in rules}
-        elif resource_type == 'rule:file':
-            return expand_rules()
-        elif resource_type == 'decoder:file':
-            return expand_decoders()
-        elif resource_type == 'list:file':
-            return expand_lists()
         elif resource_type == 'node:id':
             return set(cluster_nodes.get())
         elif resource_type == '*:*':  # Resourceless
@@ -288,6 +294,35 @@ def _match_permissions(req_permissions: dict = None, rbac_mode: str = 'white') -
     return allow_match
 
 
+def _canonicalize_dynamic_ids(resources: list, kwargs: dict):
+    """Rewrite in place every dynamic resource id in kwargs to its canonical spelling.
+
+    RBAC compares ids as strings and the framework functions cast them to integers, so both must see
+    the same value: otherwise another spelling `int()` reads as the same id (`01`, `0005`, `5\\n`, a
+    non-ASCII digit) is allowed by a wildcard, missed by a deny
+    written for the canonical id, and then reaches the denied object anyway. Duplicates a list gains
+    this way are dropped, keeping the first occurrence.
+
+    Parameters
+    ----------
+    resources : list
+        List of exposed resources.
+    kwargs : dict
+        Function kwargs holding the dynamic resources.
+    """
+    for resource in resources:
+        for r in resource.split('&'):
+            m = re.search(r'^([a-z*]+:[a-z*]+):{(\w+)}$', r)
+            if m is None or m.group(2) not in kwargs:
+                continue
+            resource_type, param = m.group(1), m.group(2)
+            value = kwargs[param]
+            if isinstance(value, list):
+                kwargs[param] = list(dict.fromkeys(canonical_id(resource_type, v) for v in value))
+            else:
+                kwargs[param] = canonical_id(resource_type, value)
+
+
 def _get_required_permissions(actions: list = None, resources: list = None, **kwargs: dict) -> tuple:
     """Resource pairs exposed by the framework function
 
@@ -323,16 +358,20 @@ def _get_required_permissions(actions: list = None, resources: list = None, **kw
                 if m.group(3) in kwargs:
                     # Dynamic resources ids are found within the {}
                     params = kwargs[m.group(3)]
+                    # Ids the caller named are explicit whether or not the request is broadcast:
+                    # each one is answered -- denied (4000) or failed with exclude_codes such as
+                    # 1701 -- instead of vanishing. Broadcasting turned that off, so an explicit
+                    # agents_list on the broadcast agent endpoints (restart, reload, upgrade) lost
+                    # its non-existent and denied ids. A broadcast '*' never reaches here: DAPI
+                    # deletes a wildcard agent_list, which takes the KeyError branch below.
                     if isinstance(params, list):
                         for param in params:
                             res_list.append("{0}:{1}".format(res_base, param))
-                        add_denied = not broadcast.get()
+                        add_denied = True
                     else:
                         if params is None or params == '*':
-                            add_denied = True
                             params = '*'
-                        else:
-                            add_denied = not broadcast.get()
+                        add_denied = True
                         res_list.append("{0}:{1}".format(res_base, params))
                 # KeyError occurs if required dynamic resources can't be found within request parameters
                 else:
@@ -384,7 +423,7 @@ def _get_denied(original: dict, allowed: list, target_param: str, res_id: int, r
         return {res.split(':')[2] for res in resources} if resources is not None else {}
 
 
-async def async_list_handler(result, **kwargs):
+async def async_list_handler(result: Awaitable[Any], **kwargs):
     """This function makes list_handler async."""
     result = await result
     return list_handler(result, **kwargs)
@@ -459,6 +498,7 @@ def expose_resources(actions: list = None, resources: list = None, post_proc_fun
     def decorator(func):
         @wraps(func)
         def wrapper(*args, **kwargs):
+            _canonicalize_dynamic_ids(resources, kwargs)
             original_kwargs = dict(kwargs)
             target_params, req_permissions, add_denied = \
                 _get_required_permissions(actions=actions, resources=resources, **kwargs)
@@ -514,49 +554,339 @@ def expose_resources(actions: list = None, resources: list = None, post_proc_fun
     return decorator
 
 
-def _has_update_permissions(update_actions: list = None, update_resources: list = None, **kwargs) -> bool:
-    """Check if current user holds update-config permissions.
+def _local_node_id():
+    """Name of the node this process answers for.
+
+    The same value `wazuh.manager` and `wazuh.cluster` put in their `@expose_resources`, read the
+    same way: the configuration of the node running the code, never the `node_id` of the request,
+    which the master strips before forwarding.
+
+    Returns
+    -------
+    str or None
+        Node name, or None when the cluster configuration cannot be read -- in which case there is
+        no node to check a permission against and the caller masks.
+    """
+    global _node_id
+
+    if _node_id is None:
+        try:
+            from wazuh.core.cluster.cluster import get_node
+            _node_id = get_node().get('node')
+        except Exception as exception:  # pragma: no cover - defensive
+            # Not cached: the next read may well succeed, and until it does the values stay masked
+            # rather than turning a configuration read into an error.
+            _audit_logger().warning(f"Could not resolve the node name to check the read-secrets "
+                                    f"permission against: {exception}")
+            return None
+
+    return _node_id
+
+
+def _audit_logger() -> logging.Logger:
+    """Logger that actually writes in the process the caller landed in.
+
+    `GET /cluster/local/config` is served by the API, but the two node-configuration endpoints are
+    `distributed_master`: they run inside the target node's `wazuh-manager-clusterd`, where
+    'wazuh-api' has no handlers and an INFO record is dropped before reaching a file. An audit line
+    nobody writes is not an audit line, so the disclosure is recorded in `api.log` when the read is
+    local and in `cluster.log` when it was forwarded.
+
+    Returns
+    -------
+    logging.Logger
+        'wazuh-api' in the API, 'wazuh' anywhere else.
+    """
+    return logger if logger.hasHandlers() else framework_logger
+
+
+def require_role_update(role_ids) -> None:
+    """Refuse the request unless the caller holds 'security:update' over every one of the given roles.
+
+    This is the permission `set_user_role` asks for to link a role to a user. An operation that gives
+    an account, or the person operating it, a role by any other road -- turning on its run_as flag,
+    resetting its password -- must ask for the same one, or it is a way around role scoping.
+
+    Resolved with the same matcher `expose_resources` uses, so the RBAC mode and denies are respected.
+    All or nothing: unlike a decorated list, the result is never narrowed to the allowed roles.
 
     Parameters
     ----------
-    update_actions : list, optional
-        Actions required instead of 'manager:update_config' or 'cluster:update_config'.
-    update_resources : list, optional
-        Dynamic resources those actions must be allowed on, in `expose_resources` syntax (e.g.
-        "group:id:{group_list}"). Static resources are not resolved, so they never lift the mask.
-    kwargs : dict
-        Function kwargs to look for dynamic resources.
+    role_ids : iterable of int
+        IDs of the roles the operation makes reachable.
+
+    Raises
+    ------
+    WazuhPermissionError(4000)
+        If the caller lacks 'security:update' over at least one of the roles, listing the missing ones.
+    """
+    require_role_action('security:update', role_ids)
+
+
+def require_role_action(action: str, role_ids) -> None:
+    """Refuse the request unless the caller holds `action` over every one of the given roles.
+
+    The general form of `require_role_update`, for an operation that changes what a role grants without
+    naming the role: it asks for what the matching role-scoped endpoint asks for. Deleting a policy or a
+    rule, for instance, unlinks it from every role it is on, which `remove_role_policy` and
+    `remove_role_rule` guard with 'security:delete' over the role.
+
+    Resolved with the same matcher `expose_resources` uses, so the RBAC mode and denies are respected.
+    All or nothing: unlike a decorated list, the result is never narrowed to the allowed roles.
+
+    Parameters
+    ----------
+    action : str
+        RBAC action required over each role, e.g. 'security:update'.
+    role_ids : iterable of int
+        IDs of the roles the operation changes.
+
+    Raises
+    ------
+    WazuhPermissionError(4000)
+        If the caller lacks `action` over at least one of the roles, listing the missing ones.
+    """
+    required = {str(role_id) for role_id in role_ids}
+    if not required:
+        return
+
+    permissions = {action: [f'role:id:{role_id}' for role_id in sorted(required)]}
+    allowed = _match_permissions(req_permissions=permissions, rbac_mode=rbac.get()['rbac_mode'])['role:id']
+    denied = required - allowed
+
+    if denied:
+        # The ids of a raised exception are not rendered in the API response, so the message names them.
+        missing = ', '.join(f'role:id:{role_id}' for role_id in sorted(denied, key=int))
+        raise WazuhPermissionError(4000, extra_message=f'Resource type: role:id, resources: {missing}',
+                                   ids={int(role_id) for role_id in denied}, title="Permission Denied")
+
+
+def require_every_role_update() -> None:
+    """Refuse the request unless the caller holds 'security:update' over every role, future ones included.
+
+    A run_as login resolves to whatever role a custom rule is linked to when it logs in, not when its
+    flag was enabled, and any role can gain such a rule later (`set_role_rule`). An operation that opens
+    that road can therefore be bounded only by every role, including those not created yet: in white
+    mode that takes an explicit allow on `role:id:*`, and in both modes no deny on an existing role.
+
+    Raises
+    ------
+    WazuhPermissionError(4000)
+        If the caller lacks 'security:update' over an existing role, listing the missing ones, or, in
+        white mode, holds no allow over `role:id:*`.
+    """
+    with RolesManager() as rm:
+        roles = rm.get_roles()
+    require_role_update({role.id for role in roles} if isinstance(roles, list) else set())
+
+    if rbac.get()['rbac_mode'] == 'white' and \
+            rbac.get().get('security:update', dict()).get('role:id:*') != 'allow':
+        raise WazuhPermissionError(4000, extra_message='Resource type: role:id, resource: role:id:*',
+                                   title="Permission Denied")
+
+
+def permitted_agent_ids(action: str = 'agent:read') -> set:
+    """IDs of the agents the caller holds `action` over, resolved as `@expose_resources` resolves an agent list.
+
+    For a function exposed under another action that still reports something about agents (a group's agent
+    count), so it can leave out the agents the caller could not read. `agent:id` and `agent:group` grants, denies
+    and the RBAC mode are applied exactly as for `agent:id:*`.
+
+    Parameters
+    ----------
+    action : str
+        Action over the agents.
+
+    Returns
+    -------
+    set
+        Agent IDs, zero-padded to three digits.
+    """
+    _, required, _ = _get_required_permissions(actions=[action], resources=['agent:id:{agent_list}'])
+    return set(_match_permissions(required, rbac.get()['rbac_mode'])['agent:id'])
+
+
+def permitted_security_ids(resource: str, ids, action: str = 'security:read') -> set:
+    """IDs, among the given ones, the caller holds `action` over, resolved as `@expose_resources` resolves them.
+
+    For a function that needs no action itself but reports security objects (the caller's own roles, with their
+    rules and policies), so it can leave out the ones the caller would be refused by id on the gated endpoint.
+    Grants, denies and the RBAC mode are applied exactly as for an explicit `{resource}:<id>` list.
+
+    Parameters
+    ----------
+    resource : str
+        Resource type: 'role:id', 'rule:id', 'policy:id' or 'user:id'.
+    ids : iterable of int
+        IDs to check.
+    action : str
+        Action over the resources.
+
+    Returns
+    -------
+    set
+        The permitted IDs, as integers.
+    """
+    required = {str(id_) for id_ in ids}
+    if not required:
+        return set()
+
+    permissions = {action: [f'{resource}:{id_}' for id_ in sorted(required)]}
+    allowed = _match_permissions(req_permissions=permissions, rbac_mode=rbac.get()['rbac_mode'])[resource]
+
+    return {int(id_) for id_ in required & allowed}
+
+
+def can_read_secrets() -> bool:
+    """Check whether the current user may read the sensitive configuration values of THIS node in clear.
+
+    A separate action from the update ones on purpose: being allowed to WRITE the configuration used
+    to be enough to read the enrollment password and the cluster key out of it, which made the
+    disclosure a side effect of an unrelated permission.
+
+    Resolved with the same matcher the decorator itself uses, against the node being served, so the
+    answer respects what the rest of RBAC respects: the resource the action was granted on, a later
+    deny over it, and the RBAC mode. Anything else would let a grant on one node uncover the secrets
+    of every other node the caller can reach -- and these endpoints run on the node they answer for.
 
     Returns
     -------
     bool
-        True if user has the permission `update_ossec_conf` checks on this node ('cluster:update_config' over the
-        local node when the cluster is enabled, 'manager:update_config' otherwise), or `update_actions` on every
-        requested resource when given, False otherwise.
+        True when the caller holds 'cluster:read_secrets' over this node, False otherwise.
     """
-    perms = rbac.get() or {}
-    if update_actions:
-        try:
-            target_params, req_permissions, _ = _get_required_permissions(actions=update_actions,
-                                                                          resources=update_resources, **kwargs)
-            allow = _match_permissions(req_permissions=req_permissions, rbac_mode=perms['rbac_mode'])
-        except Exception:
-            return False
-        for res_id, target_param in target_params.items():
-            requested = kwargs.get(target_param)
-            requested = requested if isinstance(requested, list) else [requested]
-            if not requested or None in requested or not set(requested) <= allow[res_id]:
-                return False
-        return bool(target_params)
-    # Same permission update_ossec_conf checks
-    try:
-        cluster_config = read_config()
-        required = {'manager:update_config': ['*:*:*']} if cluster_config['disabled'] else \
-            {'cluster:update_config': [f"node:id:{cluster_config['node_name']}"]}
-        allow = _match_permissions(req_permissions=required, rbac_mode=perms['rbac_mode'])
-    except Exception:
+    permissions = rbac.get()
+
+    # A context that is not a permission map, or an action that is not a resource->effect one, is a
+    # malformed token: fail closed here rather than raise from inside the matcher.
+    if not isinstance(permissions, dict) or not isinstance(permissions.get('cluster:read_secrets', {}), dict):
         return False
-    return any(allow.values())
+
+    node = _local_node_id()
+
+    if node is None:
+        return False
+
+    required = {'cluster:read_secrets': [f'node:id:{node}']}
+
+    return node in _match_permissions(required, permissions.get('rbac_mode', 'black'))['node:id']
+
+
+def _sensitive_paths_in(payload, dotted_path: str) -> bool:
+    """Whether ``dotted_path`` resolves to something inside ``payload``. Read-only twin of
+    `_mask_paths_in_object`, kept next to it so the two cannot drift apart.
+    """
+    if isinstance(payload, str):
+        block_pattern, leaf_pattern = _build_xml_mask_pattern(dotted_path)
+        # A leaf with no closing tag is one `_mask_xml_by_path` leaves as is, so it discloses nothing.
+        blocks = [payload] if block_pattern is None else (m.group(0) for m in block_pattern.finditer(payload))
+        return any(leaf.group(3) is not None for block in blocks for leaf in leaf_pattern.finditer(block))
+    if isinstance(payload, AffectedItemsWazuhResult):
+        return any(_sensitive_paths_in(item, dotted_path) for item in payload.affected_items)
+    if isinstance(payload, AbstractWazuhResult):
+        # As `_mask_payload` does, only the configuration under 'data' counts, never the envelope.
+        return _sensitive_paths_in(payload.get('data'), dotted_path)
+    if isinstance(payload, list):
+        return any(_sensitive_paths_in(element, dotted_path) for element in payload)
+    if not isinstance(payload, dict):
+        return False
+    if dotted_path in payload:
+        return True
+
+    head, *tail = dotted_path.split('.', 1)
+
+    return head in payload and bool(tail) and _sensitive_paths_in(payload[head], tail[0])
+
+
+def _sensitive_names_in(payload) -> list:
+    """The ``SENSITIVE_FIELD_NAMES`` that ``payload`` serves. Read-only twin of `_mask_names_in_object` (keys at any
+    depth, and tags inside embedded XML strings), kept next to `_sensitive_paths_in` for the same reason.
+
+    Returns
+    -------
+    list
+        Names found, in the order of ``SENSITIVE_FIELD_NAMES``.
+    """
+    found = set()
+
+    def visit(obj):
+        if isinstance(obj, str):
+            if '<' in obj:
+                found.update(name for name in SENSITIVE_FIELD_NAMES if _sensitive_paths_in(obj, name))
+        elif isinstance(obj, AffectedItemsWazuhResult):
+            for item in obj.affected_items:
+                visit(item)
+        elif isinstance(obj, AbstractWazuhResult):
+            visit(obj.get('data'))
+        elif isinstance(obj, dict):
+            for name, value in obj.items():
+                if name in SENSITIVE_FIELD_NAMES:
+                    found.add(name)
+                else:
+                    visit(value)
+        elif isinstance(obj, list):
+            for element in obj:
+                visit(element)
+
+    visit(payload)
+
+    return [name for name in SENSITIVE_FIELD_NAMES if name in found]
+
+
+def _bare_key_in(payload) -> bool:
+    """Whether the payload carries the literal ``key`` member `_mask_payload` masks on its own.
+
+    Not a dotted path and easy to miss: `GET /cluster/local/config` answers the cluster section as a
+    flat object whose `key` IS the cluster key, so this is the only rule that catches the disclosure
+    the audit line has to record.
+    """
+    if isinstance(payload, AffectedItemsWazuhResult):
+        return any(_bare_key_in(item) for item in payload.affected_items)
+    if isinstance(payload, list):
+        return any(_bare_key_in(element) for element in payload)
+
+    return isinstance(payload, dict) and "key" in payload
+
+
+def _audit_secret_read(payload):
+    """Record that sensitive values were served in clear, naming the fields and never their value.
+
+    Best effort by design: the caller is entitled to the answer, so a failure here must not turn a
+    permitted read into an error. It does have to be visible, hence the warning.
+    """
+    try:
+        disclosed = [path for path in SENSITIVE_FIELD_PATHS if _sensitive_paths_in(payload, path)]
+
+        if _bare_key_in(payload) and "cluster.key" not in disclosed:
+            disclosed.append("cluster.key")
+
+        disclosed.extend(name for name in _sensitive_names_in(payload) if name not in disclosed)
+
+        if disclosed:
+            _audit_logger().info(
+                f"secret_read: user='{current_user.get()}' served in clear: {', '.join(disclosed)}")
+    except Exception as exception:  # pragma: no cover - defensive
+        _audit_logger().warning(f"Could not audit a read of sensitive configuration values: {exception}")
+
+
+def audit_agent_keys_read(agent_ids: list):
+    """Record that agents' pre-shared keys were served in clear, naming the agents and never a key.
+
+    The configuration endpoints get this from `mask_sensitive_config`, which never sees this
+    disclosure: the key endpoint answers with the secret itself instead of a payload to mask. Best
+    effort for the same reason as `_audit_secret_read`: the caller is entitled to the answer, so a
+    failure here must not turn a permitted read into an error.
+
+    Parameters
+    ----------
+    agent_ids : list
+        Agents whose key was served. Nothing is recorded when empty.
+    """
+    try:
+        if agent_ids:
+            _audit_logger().info(f"secret_read: user='{current_user.get()}' served in clear: "
+                                 f"agent.key ({', '.join(agent_ids)})")
+    except Exception as exception:  # pragma: no cover - defensive
+        _audit_logger().warning(f"Could not audit a read of agent keys: {exception}")
 
 
 def _build_xml_mask_pattern(path: str) -> tuple:
@@ -705,6 +1035,44 @@ def _mask_all_sensitive_fields(text: str, mask_text: str = "***") -> str:
     return text
 
 
+def unmask_xml_by_path(text: str, path: str, value: str, mask_text: str = MASK_DEFAULT) -> str:
+    """Put ``value`` back where `_mask_xml_by_path` left ``mask_text``. Write-side twin of it, kept next to it so the
+    two locate the field with the same pattern.
+
+    A configuration read without the read-secrets action comes back masked; sending it back unchanged must keep the
+    current secret rather than try to store the mask. Only a value that is exactly the mask (surrounding whitespace
+    aside) is replaced, so any other value reaches the caller's checks as written.
+
+    Parameters
+    ----------
+    text : str
+        Input XML string to process.
+    path : str
+        Dotted path representing nested XML tags, e.g. ``"cluster.key"``.
+    value : str
+        Value to restore in place of the mask.
+    mask_text : str, optional
+        Mask to look for. Defaults to `MASK_DEFAULT`.
+
+    Returns
+    -------
+    str
+        A new string with the masked value replaced by ``value``, or the original string when it holds no mask there.
+    """
+    block_pattern, leaf_pattern = _build_xml_mask_pattern(path)
+
+    def restore(match: re.Match) -> str:
+        # An unclosed leaf is left as is, as `_mask_xml_by_path` does.
+        if match.group(3) is None or match.group(2).strip() != mask_text:
+            return match.group(0)
+        return f'{match.group(1)}{value}{match.group(3)}'
+
+    if block_pattern is None:
+        return leaf_pattern.sub(restore, text)
+
+    return block_pattern.sub(lambda m: leaf_pattern.sub(restore, m.group(0)), text)
+
+
 def _mask_paths_in_object(obj, dotted_path: str, mask_text: str):
     """Mask a value at a dotted path inside dict/list.
 
@@ -816,24 +1184,20 @@ def _mask_payload(payload, mask_text: str = MASK_DEFAULT):
             _mask_payload(data, mask_text)
 
 
-def mask_sensitive_config(mask_text: str = MASK_DEFAULT, update_actions: list = None, update_resources: list = None):
+def mask_sensitive_config(mask_text: str = MASK_DEFAULT):
     """
-    Decorator to mask sensitive fields in config responses for users without update permissions.
+    Decorator to mask sensitive fields in config responses for users without the read-secrets action.
 
     The decorator post‑processes the return value of the wrapped function.
-    - If the user lacks update‑config permissions, sensitive fields are masked **in‑place**
-      (or for XML strings, a masked copy is created).
-    - If an exception occurs during masking, it is silently swallowed to avoid breaking the endpoint.
+    - If the user lacks 'cluster:read_secrets' over the node being served, sensitive fields are masked
+      **in‑place** (or for XML strings, a masked copy is created).
+    - If the user holds it, the values are served in clear and the disclosure is audited.
+    - If masking fails, the request fails: a response nobody could mask cannot be claimed to be clean.
 
     Parameters
     ----------
     mask_text : str, optional
         Replacement text for sensitive values. Defaults to `MASK_DEFAULT`.
-    update_actions : list, optional
-        Actions that lift the masking instead of 'manager:update_config' or 'cluster:update_config'.
-    update_resources : list, optional
-        Dynamic resources `update_actions` must be allowed on, in `expose_resources` syntax (e.g.
-        "group:id:{group_list}").
 
     Returns
     -------
@@ -844,18 +1208,26 @@ def mask_sensitive_config(mask_text: str = MASK_DEFAULT, update_actions: list = 
         @wraps(func)
         def wrapper(*args, **kwargs):
             result = func(*args, **kwargs)
+
+            # Only the read-secrets action over THIS node lifts the mask; update-config no longer does.
+            if can_read_secrets():
+                _audit_secret_read(result)
+                return result
+
             try:
-                # Only mask if user LACKS update-config permissions
-                if not _has_update_permissions(update_actions, update_resources, **kwargs):
-                    if isinstance(result, str):
-                        string_wrapper = [result]
-                        _mask_payload(string_wrapper, mask_text=mask_text)
-                        result = string_wrapper[0]
-                    else:
-                        _mask_payload(result, mask_text=mask_text)
-            except Exception:
-                # Never break the endpoint if masking fails for any reason
-                pass
+                if isinstance(result, str):
+                    string_wrapper = [result]
+                    _mask_payload(string_wrapper, mask_text=mask_text)
+                    result = string_wrapper[0]
+                else:
+                    _mask_payload(result, mask_text=mask_text)
+            except Exception as exception:
+                # Fail closed. Swallowing this used to hand the caller the unmasked payload, which is
+                # the one outcome the masking exists to prevent.
+                _audit_logger().error(f"Could not mask the sensitive configuration values: {exception}")
+                raise WazuhInternalError(
+                    1000, extra_message='the sensitive configuration values could not be masked') from exception
+
             return result
 
         return wrapper

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,7 +14,7 @@
 #ifdef WIN32
 #include <winsock2.h>
 #include <windows.h>
-#include "../../../../config/syscheck-config.h"
+#include "syscheck-config.h"
 #endif
 
 

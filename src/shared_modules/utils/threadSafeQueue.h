@@ -1,19 +1,19 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * July 14, 2020.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef THREAD_SAFE_QUEUE_H
 #define THREAD_SAFE_QUEUE_H
 #include <atomic>
 #include <condition_variable>
-#include <iostream>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -53,6 +53,17 @@ namespace Utils
             if (!m_canceled)
             {
                 m_queue.push(value);
+                m_cv.notify_one();
+            }
+        }
+
+        void push(T&& value)
+        {
+            std::lock_guard<std::mutex> lock {m_mutex};
+
+            if (!m_canceled)
+            {
+                m_queue.push(std::move(value));
                 m_cv.notify_one();
             }
         }

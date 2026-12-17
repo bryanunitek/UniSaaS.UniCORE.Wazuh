@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,7 +13,7 @@
 #include <cmocka.h>
 
 #include "../../wrappers/common.h"
-#include "../../../syscheckd/include/syscheck.h"
+#include "syscheck.h"
 
 #include "wrappers/externals/audit/libaudit_wrappers.h"
 #include "wrappers/externals/procpc/readproc_wrappers.h"

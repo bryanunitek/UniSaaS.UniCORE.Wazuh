@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -178,6 +178,13 @@ def test_extract_message_info(sqs_processor, sqs_messages, expected):
         sqs_messages[i]["Body"] = json.dumps(message["Body"])
     result = processor.extract_message_info(sqs_messages)
     assert result == expected
+
+
+def test_aws_queue_message_processor_parse_message_raises_not_implemented():
+    """Test that AWSQueueMessageProcessor.parse_message raises NotImplementedError."""
+    processor = sqs.AWSQueueMessageProcessor()
+    with pytest.raises(NotImplementedError):
+        processor.parse_message({})
 
 
 def s3_notification(key, bucket="name"):

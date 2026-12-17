@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -230,7 +230,11 @@ static char* get_cached_name(id_cache_t<std::string>& cache, uint32_t id, char* 
                                      {
                                          const std::unique_ptr<char, decltype(&free)> resolved(
                                              resolve(static_cast<int>(value)), free);
-                                         return resolved ? std::string(resolved.get()) : std::string();
+                                         if (!resolved)
+                                         {
+                                             return {};
+                                         }
+                                         return resolved.get();
                                      });
     return name.empty() ? nullptr : strdup(name.c_str());
 }

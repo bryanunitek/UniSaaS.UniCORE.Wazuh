@@ -1,15 +1,20 @@
 #!/usr/bin/env python
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import os
 import sqlite3
-import sys
 from copy import copy
+from datetime import datetime
 from unittest.mock import AsyncMock, patch, mock_open, call
 
 import pytest
+
+# Imported here rather than relied on from `wazuh.core.agent import *`. That module used to pull in
+# `dumps` for the upgrade socket; the upgrade path is HTTP now and no longer needs it, so this file
+# has to name its own dependency.
+from json import dumps
 
 with patch('wazuh.core.common.wazuh_uid'):
     with patch('wazuh.core.common.wazuh_gid'):
@@ -21,24 +26,6 @@ with patch('wazuh.core.common.wazuh_uid'):
 # all necessary params
 
 test_data_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'data', 'test_agent')
-
-
-def get_WazuhDBQuery_params(wdb_class):
-    """Get default parameters for the specified WazuhDBQuery class.
-
-    Parameters
-    ----------
-    wdb_class : str
-        Suffix of the WazuhDBQuery class. Example: 'Agents' to get default parameters from `WazuhDBQueryAgents` class.
-
-    Returns
-    -------
-    parameters_dict
-        Dictionary with all the default parameters.
-    """
-    with patch('wazuh.core.agent.WazuhDBQuery.__init__') as wdbquery_mock:
-        getattr(sys.modules[__name__], f'WazuhDBQuery{wdb_class}')()
-        return wdbquery_mock.call_args.kwargs
 
 
 # list with Wazuh packages availables with their hash
@@ -76,11 +63,11 @@ class InitAgent:
         with open(os.path.join(data_path, db_name)) as f:
             self.cur.executescript(f.read())
 
-        self.never_connected_fields = {'status', 'name', 'ip', 'registerIP', 'node_name', 'dateAdd', 'id',
-                                       'group_config_status', 'status_code'}
-        self.pending_fields = self.never_connected_fields | {'manager', 'lastKeepAlive'}
+        self.never_connected_fields = {'status', 'name', 'ip', 'registerIP', 'dateAdd', 'id',
+                                       'status_code'}
+        self.pending_fields = self.never_connected_fields | {'lastKeepAlive'}
         self.manager_fields = self.pending_fields | {'version', 'os', 'group'}
-        self.active_fields = self.manager_fields | {'group', 'mergedSum', 'configSum'}
+        self.active_fields = self.manager_fields | {'group'}
         self.disconnected_fields = self.active_fields | {'disconnection_time'}
         self.manager_fields -= {'registerIP'}
 
@@ -90,18 +77,26 @@ test_data = InitAgent()
 
 def send_msg_to_wdb(msg, raw=False):
     query = ' '.join(msg.split(' ')[2:])
+    # Normalize column names from API/query layer to test DB schema
+    # (e.g. camelCase -> snake_case, legacy aliases)
+    import re
+    query = re.sub(r"\bids\b", 'id', query)
+    query = re.sub(r"\bregisterIP\b", 'register_ip', query)
+    query = re.sub(r"\blastKeepAlive\b", 'last_keepalive', query)
+
     result = list(map(remove_nones_to_dict, map(dict, test_data.cur.execute(query).fetchall())))
+
+    # Map DB-style snake_case keys back to expected camelCase aliases used by the API
+    key_map = {
+        'register_ip': 'registerIP',
+        'last_keepalive': 'lastKeepAlive',
+        'date_add': 'dateAdd',
+    }
+    for row in result:
+        for old, new in list(key_map.items()):
+            if old in row and new not in row:
+                row[new] = row.pop(old)
     return ['ok', dumps(result)] if raw else result
-
-
-def get_manager_version():
-    """
-    Get manager version
-    """
-    manager = Agent(id='000')
-    manager.load_info_from_db()
-
-    return manager.version
 
 
 def check_agent(test_data, agent):
@@ -109,9 +104,7 @@ def check_agent(test_data, agent):
     assert all(map(lambda x: x is not None, agent.values()))
     assert 'status' in agent
     assert 'id' in agent
-    if agent['id'] == '000':
-        assert agent.keys() == test_data.manager_fields
-    elif agent['status'] == 'active':
+    if agent['status'] == 'active':
         assert agent.keys() == test_data.active_fields
     elif agent['status'] == 'disconnected':
         assert agent.keys() == test_data.disconnected_fields
@@ -186,20 +179,47 @@ def test_WazuhDBQueryAgents_add_search_to_query(mock_socket_conn):
     query_agent = WazuhDBQueryAgents(search={'value': 'test', 'negation': True})
     query_agent._add_search_to_query()
 
-    assert 'OR id LIKE :search_id)' in query_agent.query, 'Query returned does not match the expected one'
+    assert "OR id LIKE :search_id ESCAPE '\\')" in query_agent.query, 'Query returned does not match the expected one'
+
+
+@pytest.mark.parametrize('value, search, search_id', [
+    ('a_b', '%a\\_b%', 'a\\_b'),
+    ('50%', '%50\\%%', '50\\%'),
+    ('7', '%7%', 7),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_add_search_to_query_escapes_wildcards(mock_socket_conn, value, search, search_id):
+    """search on agents matches '%' and '_' literally, on every field and on the id."""
+    query_agent = WazuhDBQueryAgents(search={'value': value, 'negation': False})
+    query_agent._add_search_to_query()
+
+    assert query_agent.request['search'] == search
+    assert query_agent.request['search_id'] == search_id
+    assert "(name LIKE :search ESCAPE '\\' AND name IS NOT NULL)" in query_agent.query
+
+
+@pytest.mark.parametrize('negation', [True, False])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_add_search_to_query_skips_internal_key(mock_socket_conn, negation):
+    """Tests _add_search_to_query of WazuhDBQueryAgents never matches on the agent key"""
+    query_agent = WazuhDBQueryAgents(search={'value': 'test', 'negation': negation})
+    query_agent._add_search_to_query()
+
+    assert 'internal_key' not in query_agent.query, 'Search must not match on the agent key'
+    assert "(name LIKE :search ESCAPE '\\' AND name IS NOT NULL)" in query_agent.query
 
 
 @pytest.mark.parametrize('data', [
-    [{'id': 0, 'status': 'active', 'group': 'default,group1,group2', 'manager': 'master', 'dateAdd': 1000000000,
+    [{'id': 0, 'status': 'active', 'group': 'default,group1,group2', 'dateAdd': 1000000000,
       'disconnection_time': 0}],
-    [{'id': 3, 'status': 'disconnected', 'group': 'default', 'manager': 'worker1', 'dateAdd': 1000000000,
+    [{'id': 3, 'status': 'disconnected', 'group': 'default', 'dateAdd': 1000000000,
       'disconnection_time': 19345809}]
 ])
 @patch('socket.socket.connect')
 def test_WazuhDBQueryAgents_format_data_into_dictionary(mock_socket_conn, data):
     """Tests _format_data_into_dictionary of WazuhDBQueryAgents returns expected data"""
     query_agent = WazuhDBQueryAgents(offset=0, limit=1, sort=None,
-                                     search=None, select={'id', 'status', 'group', 'dateAdd', 'manager',
+                                     search=None, select={'id', 'status', 'group', 'dateAdd',
                                                           'disconnection_time'},
                                      default_sort_field=None, query=None, count=5,
                                      get_data=None, min_select_fields={'os.version'})
@@ -217,7 +237,6 @@ def test_WazuhDBQueryAgents_format_data_into_dictionary(mock_socket_conn, data):
     assert isinstance(res["group"], list) and len(res["group"]) == len(d["group"].split(",")), \
         "'group' has different type or length than expected"
     assert isinstance(res["dateAdd"], datetime), "Not date type"
-    assert res["manager"] == d["manager"]
     assert "disconnection_time" not in res if d["disconnection_time"] == 0 \
         else isinstance(res["disconnection_time"], datetime)
 
@@ -230,6 +249,195 @@ def test_WazuhDBQueryAgents_parse_legacy_filters(mock_socket_conn):
 
     assert '(lastKeepAlive>test;status!=never_connected,dateAdd>test;status=never_connected)' in query_agent.q, \
         'Query returned does not match the expected one'
+
+
+@pytest.mark.parametrize('value, expected', [
+    ('fd00:e2e::/64', 'FD00:0E2E:0000:0000:0000:0000:0000:0000/64'),
+    ('FD00:0E2E:0000:0000:0000:0000:0000:0000/64', 'FD00:0E2E:0000:0000:0000:0000:0000:0000/64'),
+    ('::1', '0000:0000:0000:0000:0000:0000:0000:0001'),
+    ('fd00::1/0', 'FD00:0000:0000:0000:0000:0000:0000:0001'),
+    ('10.99.0.0/24', '10.99.0.0/24'),
+    ('any', 'any'),
+    ('fd00::zz', 'fd00::zz'),
+    ('fd00::1/129', 'fd00::1/129'),
+    (None, None),
+])
+def test_expand_ipv6(value, expected):
+    """IPv6 values are written as the registry stores them (OS_ExpandIPv6); anything else is left alone."""
+    assert expand_ipv6(value) == expected
+
+
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_expands_ipv6_filters(mock_socket_conn):
+    """The ip and registerIP filters match the stored, expanded form of a compact IPv6 value."""
+    query_agent = WazuhDBQueryAgents(filters={'ip': 'fd00:e2e::/64', 'registerIP': ['::1', '10.0.0.1'],
+                                              'name': 'fd00::1'})
+
+    assert query_agent.legacy_filters['ip'] == 'FD00:0E2E:0000:0000:0000:0000:0000:0000/64'
+    assert query_agent.legacy_filters['registerIP'] == ['0000:0000:0000:0000:0000:0000:0000:0001', '10.0.0.1']
+    assert query_agent.legacy_filters['name'] == 'fd00::1'
+
+
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_parse_legacy_filters_older_than_keeps_q_grouped(mock_socket_conn):
+    """An OR in the user's q must not absorb the older_than condition appended after it."""
+    query_agent = WazuhDBQueryAgents(filters={'older_than': 'test'}, query='name=a,name=b')
+    query_agent._parse_legacy_filters()
+
+    assert query_agent.q == '(name=a,name=b);' \
+        '(lastKeepAlive>test;status!=never_connected,dateAdd>test;status=never_connected)'
+
+
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_parse_legacy_filters_older_than_rejects_unbalanced_q(mock_socket_conn):
+    """'(q);(older_than)' is balanced even when q is not, so q is checked before it is wrapped."""
+    query_agent = WazuhDBQueryAgents(filters={'older_than': 'test'}, query='name=a),(id>0')
+
+    with pytest.raises(WazuhError, match='.* 1407 .*'):
+        query_agent._parse_legacy_filters()
+
+
+@pytest.mark.parametrize('rbac_negate, rbac_operator', [
+    (False, 'IN'),
+    (True, 'NOT IN'),
+])
+@pytest.mark.parametrize('q, expected_where', [
+    ('name=a,id>0',
+     '((name = :name$0 COLLATE NOCASE) OR (id > :id$1 COLLATE NOCASE))'),
+    ('(name=a,name=b);id>0',
+     '(((name = :name$0 COLLATE NOCASE) OR (name = :name$1 COLLATE NOCASE)) AND (id > :id$1 COLLATE NOCASE))'),
+    ('(((name=a,name=b)),id>0)',
+     '(((((name = :name$0 COLLATE NOCASE) OR (name = :name$1 COLLATE NOCASE))) OR (id > :id$1 COLLATE NOCASE)))'),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_rbac_filter_is_anded_with_whole_q(mock_socket_conn, q, expected_where,
+                                                               rbac_negate, rbac_operator):
+    """An OR in q must stay inside the q group, so every branch of it is restricted by the RBAC filter."""
+    query_agent = WazuhDBQueryAgents(filters={'rbac_ids': ['001', '002']}, rbac_negate=rbac_negate, query=q)
+    query_agent._add_filters_to_query()
+
+    where = query_agent.query.split(' WHERE ', 1)[1].rstrip()
+    assert where == f'(id {rbac_operator} (:rbac_id)) AND {expected_where}'
+    assert where.count('(') == where.count(')')
+
+
+@pytest.mark.parametrize('q', [
+    'name=a),(id>0',
+    'name=a;(id>0',
+    '(name=a,id>0))',
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_unbalanced_q_is_rejected(mock_socket_conn, q):
+    """A q that closes a group it never opened could otherwise close the group that holds q."""
+    query_agent = WazuhDBQueryAgents(filters={'rbac_ids': ['001']}, rbac_negate=False, query=q)
+
+    with pytest.raises(WazuhError, match='.* 1407 .*'):
+        query_agent._add_filters_to_query()
+
+
+@pytest.mark.parametrize('operator, value, expected', [
+    ('=', 'e2e-g2', ['001']),
+    ('=', 'E2E-G2', ['002']),
+    ('=', 'e2e_g2', []),
+    ('!=', 'e2e-g2', ['002', '003']),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_group_filter_is_exact(mock_socket_conn, operator, value, expected):
+    """'=' and '!=' on group match the name exactly: case-only variants and LIKE wildcards never match."""
+    query_agent = WazuhDBQueryAgents()
+    query_agent.query = ''
+    query_agent._process_filter('group', 'group0', {'value': value, 'operator': operator})
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE agent (id TEXT, `group` TEXT)')
+    conn.executemany('INSERT INTO agent VALUES (?, ?)',
+                     [('001', 'default,e2e-g2'), ('002', 'E2E-G2'), ('003', 'e2e-x2')])
+    rows = conn.execute(f'SELECT id FROM agent WHERE {query_agent.query} ORDER BY id',
+                        {'group0': query_agent.request['group0']}).fetchall()
+
+    assert [row[0] for row in rows] == expected
+
+
+@pytest.mark.parametrize('q, expected', [
+    ("group=e2e'g2", []),
+    ('group=e2e"g2', []),
+    ("group!=e2e'g2", ['001', '002', '003']),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_group_filter_with_a_quote_is_exact(mock_socket_conn, q, expected):
+    """A quote in a q value is matched literally: '=' stays an exact match and '!=' stays a negation (neither is
+    turned into a LIKE where the quote is a wildcard)."""
+    query_agent = WazuhDBQueryAgents(query=q)
+    query_agent.query = 'SELECT id FROM agent'
+    query_agent._add_filters_to_query()
+
+    assert 'LIKE' not in query_agent.query
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE agent (id TEXT, `group` TEXT)')
+    conn.executemany('INSERT INTO agent VALUES (?, ?)',
+                     [('001', 'default,e2e-g2'), ('002', 'E2E-G2'), ('003', 'e2e-x2')])
+    params = {k: v for k, v in query_agent.request.items() if f':{k}' in query_agent.query}
+    rows = conn.execute(f'{query_agent.query} ORDER BY id', params).fetchall()
+
+    assert [row[0] for row in rows] == expected
+
+
+VERSION_ROWS = [('000', 'Wazuh v5.0.0'), ('001', 'v5.0.0'), ('002', 'Wazuh v4.14.5'), ('003', 'v5.10.1'),
+                ('004', 'Wazuh v4.9.0'), ('005', None), ('006', 'N/A'), ('007', 'v5.0.0-rc2')]
+
+
+@pytest.mark.parametrize('q, expected', [
+    ('version<v5.0.0', ['002', '004']),
+    ('version<5.0.0', ['002', '004']),
+    ('version<Wazuh v5.0.0', ['002', '004']),
+    ('version>v4.14.5', ['000', '001', '003', '007']),
+    ('version>v4.9.0', ['000', '001', '002', '003', '007']),
+    ('version<v4.10.0', ['004']),
+    ('version>v5.9.0', ['003']),
+    ('version<v5', ['002', '004']),
+    ('version>v5.0', ['003']),
+    ('version<v5.0.0,version>v5.0.0', ['002', '003', '004']),
+    ('version>v4.14.5;id!=000', ['001', '003', '007']),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_version_ordering_is_semantic(mock_socket_conn, q, expected):
+    """'<' and '>' on version compare versions, whichever generation stored them: 4.x stores 'Wazuh v4.14.5',
+    5.x 'v5.0.0', and agents without a version never match."""
+    query_agent = WazuhDBQueryAgents(query=q)
+    query_agent.query = 'SELECT id FROM agent'
+    query_agent._add_filters_to_query()
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE agent (id TEXT, version TEXT)')
+    conn.executemany('INSERT INTO agent VALUES (?, ?)', VERSION_ROWS)
+    params = {k: v for k, v in query_agent.request.items() if f':{k}' in query_agent.query}
+    rows = conn.execute(f'{query_agent.query} ORDER BY id', params).fetchall()
+
+    assert [row[0] for row in rows] == expected
+
+
+@pytest.mark.parametrize('value', ['latest', 'v5.x', '5..0', ''])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_version_ordering_rejects_a_non_version(mock_socket_conn, value):
+    """An operand that is not a version is a malformed query, not a text comparison."""
+    query_agent = WazuhDBQueryAgents()
+    query_agent.query = ''
+    with pytest.raises(WazuhError, match='.* 1407 .*'):
+        query_agent._process_filter('version', 'version$0', {'value': value, 'operator': '<'})
+
+
+@pytest.mark.parametrize('version, expected', [
+    ('v5.0.0', 5000000000000),
+    ('5.0.0', 5000000000000),
+    ('Wazuh v4.14.5', 4000014000005),
+    ('wazuh v4.14.5', 4000014000005),
+    ('v4.14', 4000014000000),
+    ('v4', 4000000000000),
+    ('v5.0.0-rc2', 5000000000000),
+])
+def test_version_order_key(version, expected):
+    """version_order_key accepts every form a stored version or a user operand takes."""
+    assert version_order_key(version) == expected
 
 
 @pytest.mark.parametrize('field_name, field_filter, q_filter', [
@@ -252,7 +460,7 @@ def test_WazuhDBQueryAgents_process_filter(mock_socket_conn, field_name, field_f
     q_filter : dict
         Query to filter in database.
     """
-    equal_regex = r"\(',' || [\w`]+ || ','\) LIKE :\w+"
+    equal_regex = r"instr\(',' \|\| `group` \|\| ',', :\w+\) > 0"
     not_equal_regex = f"NOT {equal_regex}"
     like_regex = r"[\w`]+ LIKE :\w+"
 
@@ -266,14 +474,17 @@ def test_WazuhDBQueryAgents_process_filter(mock_socket_conn, field_name, field_f
     if field_name == 'group':
         if q_filter['operator'] == '=':
             assert re.search(equal_regex, query_agent.query)
+            assert not query_agent.query.startswith('NOT')
+            assert query_agent.request[field_filter] == f",{q_filter['value']},"
         elif q_filter['operator'] == '!=':
             assert re.search(not_equal_regex, query_agent.query)
+            assert query_agent.request[field_filter] == f",{q_filter['value']},"
         elif q_filter['operator'] == 'LIKE':
             assert re.search(like_regex, query_agent.query)
         else:
             pytest.fail('Unexpected operator')
     else:
-        assert 'agentos_name LIKE :field COLLATE NOCASE' in query_agent.query, \
+        assert "agentos_name LIKE :field ESCAPE '\\' COLLATE NOCASE" in query_agent.query, \
             'Query returned does not match the expected one'
 
 
@@ -349,11 +560,64 @@ def test_WazuhDBQueryGroupByAgents_format_data_into_dictionary(mock_socket_conn)
     assert all(x['os']['name'] == 'N/A' for x in result['items'])
 
 
+@patch('socket.socket.connect')
+def test_WazuhDBQueryGroupByAgents_keeps_agents_protected_fields(mock_socket_conn):
+    """The GROUP BY constructor must not reset the fields WazuhDBQueryAgents protects or parses as dates."""
+    query_group = WazuhDBQueryGroupByAgents(filter_fields=None, offset=0, limit=None, sort=None, search=None,
+                                            select=None, query='', count=True, get_data=True)
+
+    assert query_group.extra_fields == {'internal_key'}
+    assert query_group.date_fields == {'lastKeepAlive', 'dateAdd'}
+
+
+@pytest.mark.parametrize('kwargs, code', [
+    ({'filter_fields': ['internal_key'], 'select': ['internal_key']}, 1724),
+    ({'filter_fields': ['name', 'internal_key'], 'select': ['name', 'internal_key']}, 1724),
+    ({'sort': {'fields': ['internal_key'], 'order': 'asc'}}, 1403),
+    ({'query': 'internal_key=test'}, 1408),
+])
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_WazuhDBQueryGroupByAgents_rejects_internal_key(mock_socket_conn, send_mock, kwargs, code):
+    """The agent key cannot be selected, sorted or filtered by through the GROUP BY query."""
+    params = {'filter_fields': ['name'], 'offset': 0, 'limit': None, 'sort': None, 'search': None,
+              'select': ['name'], 'query': '', 'count': True, 'get_data': True} | kwargs
+    query_group = WazuhDBQueryGroupByAgents(**params)
+
+    with pytest.raises(WazuhError, match=f'.* {code} .*'):
+        query_group.run()
+
+
+@pytest.mark.parametrize('negation', [True, False])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryGroupByAgents_add_search_to_query_skips_internal_key(mock_socket_conn, negation):
+    """Search through the GROUP BY query never matches on the agent key."""
+    query_group = WazuhDBQueryGroupByAgents(filter_fields=None, offset=0, limit=None, sort=None,
+                                            search={'value': 'test', 'negation': negation}, select=None,
+                                            query='', count=True, get_data=True)
+    query_group._add_search_to_query()
+
+    assert 'internal_key' not in query_group.query, 'Search must not match on the agent key'
+
+
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_WazuhDBQueryGroupByAgents_default_fields_omit_internal_key(mock_socket_conn, send_mock):
+    """Without fields, the GROUP BY query returns every column except the agent key."""
+    query_group = WazuhDBQueryGroupByAgents(filter_fields=None, offset=0, limit=None, sort=None, search=None,
+                                            select=None, query='', count=True, get_data=True)
+    result = query_group.run()
+
+    assert result['items'], 'Expected at least one group'
+    assert all('internal_key' not in item for item in result['items'])
+    assert all('name' in item for item in result['items'])
+
+
 @pytest.mark.parametrize('filter_fields, expected_response', [
-    (['os.codename'], [{'os': {'codename': 'Bionic Beaver'}, 'count': 3}, {'os': {'codename': 'Xenial'}, 'count': 1},
-                       {'os': {'codename': 'N/A'}, 'count': 2}, {'os': {'codename': 'XP'}, 'count': 3}]),
-    (['node_name'], [{'count': 7, 'node_name': 'node01'}, {'count': 2, 'node_name': 'unknown'}]),
-    (['status', 'os.version'], [{'os': {'version': '18.04.1 LTS'}, 'count': 2, 'status': 'active'},
+    (['os.major'], [{'os': {'major': '18'}, 'count': 2}, {'os': {'major': '16'}, 'count': 1},
+                    {'os': {'major': 'N/A'}, 'count': 2}, {'os': {'major': '5'}, 'count': 2},
+                    {'os': {'major': '7'}, 'count': 1}]),
+    (['status', 'os.version'], [{'os': {'version': '18.04.1 LTS'}, 'count': 1, 'status': 'active'},
                                 {'os': {'version': '16.04.1 LTS'}, 'count': 1, 'status': 'active'},
                                 {'os': {'version': 'N/A'}, 'count': 1, 'status': 'never_connected'},
                                 {'os': {'version': 'N/A'}, 'count': 1, 'status': 'pending'},
@@ -379,56 +643,6 @@ def test_WazuhDBQueryGroup__add_sort_to_query(mock_socket_conn, send_mock):
     query_group._add_sort_to_query()
 
     assert 'count' in query_group.fields and query_group.fields['count'] == 'count(id_group)'
-
-
-@patch('socket.socket.connect')
-def test_WazuhDBQueryMultigroups__init__(mock_socket_conn):
-    """Tests if method __init__ of WazuhDBQueryMultigroups works properly."""
-    query_multigroups = WazuhDBQueryMultigroups(group_id='test')
-
-    assert 'group=test' in query_multigroups.q, 'Query returned does not match the expected one'
-
-
-@pytest.mark.parametrize('group_id', [
-    'null',
-    'test'
-])
-@patch('socket.socket.connect')
-def test_WazuhDBQueryMultigroups_default_query(mock_socket_conn, group_id):
-    """Tests if method _default_query of WazuhDBQueryMultigroups works properly.
-
-    Parameters
-    ----------
-    group_id : str
-        Identifier of the group.
-    """
-    query_multigroups = WazuhDBQueryMultigroups(group_id=group_id)
-    result = query_multigroups._default_query()
-
-    if group_id == 'null':
-        assert 'SELECT {0} FROM agent a' in result, 'Query returned does not match the expected one'
-    else:
-        assert 'SELECT {0} FROM agent a LEFT JOIN belongs b ON a.id = b.id_agent' in result, \
-            'Query returned does not match the expected one'
-
-
-@patch('socket.socket.connect')
-def test_WazuhDBQueryMultigroups_default_count_query(mock_socket_conn):
-    """Tests if method _default_count_query of WazuhDBQueryMultigroups works properly."""
-    query_multigroups = WazuhDBQueryMultigroups(group_id='test')
-    result = query_multigroups._default_count_query()
-
-    assert 'COUNT(DISTINCT a.id)' in result, 'Query returned does not match the expected one'
-
-
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_WazuhDBQueryMultigroups_get_total_items(mock_socket_conn, send_mock):
-    """Tests if method _get_total_items of WazuhDBQueryMultigroups works properly."""
-    query_multigroups = WazuhDBQueryMultigroups(group_id='test')
-    query_multigroups._get_total_items()
-
-    assert 'GROUP BY a.id' in query_multigroups.query, 'Query returned does not match the expected one'
 
 
 @pytest.mark.parametrize('id, ip, name, key', [
@@ -469,14 +683,13 @@ def test_agent_to_dict():
     assert isinstance(agent.to_dict(), dict), 'Result is not a dict'
 
 
-@pytest.mark.parametrize('id, expected_ip, expected_name, expected_codename', [
-    ('000', '127.0.0.1', 'master', 'Bionic Beaver'),
-    ('001', '172.17.0.202', 'agent-1', 'Bionic Beaver'),
-    ('002', '172.17.0.201', 'agent-2', 'Xenial'),
+@pytest.mark.parametrize('id, expected_ip, expected_name, expected_major', [
+    ('001', '172.17.0.202', 'agent-1', '18'),
+    ('002', '172.17.0.201', 'agent-2', '16'),
 ])
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
-def test_agent_load_info_from_db(socket_mock, send_mock, id, expected_ip, expected_name, expected_codename):
+def test_agent_load_info_from_db(socket_mock, send_mock, id, expected_ip, expected_name, expected_major):
     """Tests if method load_info_from_db of Agent returns a correct info.
 
     Parameters
@@ -487,15 +700,15 @@ def test_agent_load_info_from_db(socket_mock, send_mock, id, expected_ip, expect
         Ip expected on the returned agent.
     expected_name : str
         Name expected on the returned agent.
-    expected_codename : str
-        OS codename expected on the returned agent.
+    expected_major : str
+        OS major version expected on the returned agent.
     """
     agent = Agent(id=id)
     agent.load_info_from_db()
     result = agent.to_dict()
 
     assert result['id'] == id and result['name'] == expected_name and result['ip'] == expected_ip and \
-           result['os']['codename'] == expected_codename
+           result['os']['major'] == expected_major
 
 
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
@@ -508,12 +721,9 @@ def test_agent_load_info_from_db_ko(socket_mock, send_mock):
 
 
 @pytest.mark.parametrize('id, select', [
-    (0, None),
     (3, None),
-    (0, {'id', 'ip', 'version'}),
     (5, {'id', 'ip', 'version'}),
-    (0, {'status', 'manager', 'node_name', 'dateAdd', 'lastKeepAlive'}),
-    (2, {'status', 'manager', 'node_name', 'dateAdd', 'lastKeepAlive'})
+    (2, {'status', 'dateAdd', 'lastKeepAlive'})
 ])
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
@@ -589,45 +799,12 @@ def test_agent_get_key(socket_mock, send_mock, id, expected_key):
     assert result == expected_key, 'Result does not match with expected key'
 
 
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_key_ko(socket_mock, send_mock):
-    """Tests if method get_key raises exception when ID is 0"""
-    with pytest.raises(WazuhError, match='.* 1703 .*'):
-        agent = Agent('000')
-        agent.get_key()
-
-
-@patch('wazuh.core.agent.WazuhQueue.send_msg_to_agent')
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_reconnect(socket_mock, send_mock, mock_send_msg):
-    """Test if method reconnect calls send_msg method with correct params."""
-    agent_id = '000'
-    agent = Agent(agent_id)
-    agent.reconnect(WazuhQueue(common.AR_SOCKET))
-
-    # Assert send_msg method is called with correct params
-    mock_send_msg.assert_called_with(WazuhQueue.HC_FORCE_RECONNECT, agent_id)
-
-
-@patch('wazuh.core.agent.WazuhQueue')
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_reconnect_ko(socket_mock, send_mock, mock_queue):
-    """Test if method reconnect raises exception."""
-    # Assert exception is raised when status of agent is not 'active'
-    with pytest.raises(WazuhError, match='.* 1707 .*'):
-        agent = Agent('003')
-        agent.reconnect(mock_queue)
-
-
 @patch('wazuh.core.agent.Agent._remove_authd', return_value='Agent was successfully deleted')
 def test_agent_remove(mock_remove_authd):
     """Tests if method remove() works as expected."""
 
-    with patch('wazuh.core.agent.get_manager_status', return_value={'wazuh-authd': 'running'}):
-        agent = Agent('000')
+    with patch('wazuh.core.agent.get_manager_status', return_value={'wazuh-manager-authd': 'running'}):
+        agent = Agent('001')
         result = agent.remove()
         assert result == 'Agent was successfully deleted', 'Not expected message'
 
@@ -638,17 +815,17 @@ def test_agent_remove(mock_remove_authd):
 def test_agent_remove_ko(mock_remove_authd):
     """Tests if method remove() raises expected exception"""
     with pytest.raises(WazuhError, match='.* 1726 .*'):
-        agent = Agent('000')
+        agent = Agent('001')
         agent.remove()
 
 
 @patch('wazuh.core.agent.WazuhSocketJSON')
 def test_agent_remove_authd(mock_wazuh_socket):
     """Tests if method remove_authd() works as expected"""
-    agent = Agent('000')
+    agent = Agent('001')
     agent._remove_authd(purge=True)
     mock_wazuh_socket.return_value.send.assert_called_once_with(
-        {"function": "remove", "arguments": {"id": str(0).zfill(3), "purge": True}})
+        {"function": "remove", "arguments": {"id": str(1).zfill(3), "purge": True}})
     mock_wazuh_socket.return_value.receive.assert_called_once()
     mock_wazuh_socket.return_value.close.assert_called_once()
 
@@ -682,13 +859,13 @@ def test_agent_add(mock_add_authd, authd_status, ip, id, key, force):
     """
     agent = Agent('001')
 
-    with patch('wazuh.core.agent.get_manager_status', return_value={'wazuh-authd': 'running'}):
+    with patch('wazuh.core.agent.get_manager_status', return_value={'wazuh-manager-authd': 'running'}):
         agent._add('test_name', ip, id=id, key=key, force=force)
 
     mock_add_authd.assert_called_once_with('test_name', ip, id, key, force)
 
 
-@patch('wazuh.core.agent.get_manager_status', return_value={'wazuh-authd': 'stopped'})
+@patch('wazuh.core.agent.get_manager_status', return_value={'wazuh-manager-authd': 'stopped'})
 def test_agent_add_ko(mock_maganer_status):
     """Test if _add() method raises expected exception."""
     agent = Agent('001')
@@ -750,6 +927,9 @@ def test_agent_add_authd(mock_wazuh_socket, name, ip, id, key, force):
     (WazuhError(9008, cmd_error=True), ".* 1705 .*"),
     (WazuhError(9007, cmd_error=True), ".* 1706 .*"),
     (WazuhError(9012, cmd_error=True), ".* 1708 .*"),
+    (WazuhError(9018, cmd_error=True), ".* 1763 .*"),
+    (WazuhError(9020, cmd_error=True), ".* 1765 .*"),
+    (WazuhError(9021, cmd_error=True), ".* 1766 .*"),
     (WazuhError(9000, cmd_error=True), ".* None")
 ])
 @patch('wazuh.core.agent.WazuhSocketJSON')
@@ -766,14 +946,30 @@ def test_agent_add_authd_ko(mock_wazuh_socket, mocked_exception, expected_except
             agent._add_authd('test_add', '192.168.0.1')
 
 
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_get_manager_name(mock_connect, mock_send):
-    get_manager_name()
-    calls = [call('global sql select count(*) from agent where (id = 0)'),
-             call('global sql select name from agent where (id = 0) limit 1 offset 0', raw=True)]
+@patch('wazuh.core.agent.WazuhSocketJSON')
+def test_agent_add_authd_keeps_the_registered_ip(mock_wazuh_socket):
+    """The agent reports the address authd registered, not the spelling the caller sent."""
+    agent = Agent()
+    agent.ip = '10.30.0.1/32'
+    mock_wazuh_socket.return_value.receive.return_value = {'id': '005', 'name': 'test_add', 'ip': '10.30.0.1',
+                                                           'key': 'abcd'}
 
-    mock_send.assert_has_calls(calls)
+    with patch.object(Agent, 'compute_key', return_value='key'):
+        agent._add_authd('test_add', '10.30.0.1/32')
+
+    assert agent.ip == '10.30.0.1'
+    assert agent.id == '005'
+
+
+@patch('wazuh.core.agent.WazuhSocketJSON')
+def test_agent_add_authd_unrecorded_transition(mock_wazuh_socket):
+    """authd's 9031 means it refused the enrollment rather than hand out credentials it could not
+    record (issue #39078, H03), so the API says so instead of leaking the socket's own code."""
+    agent = Agent('001')
+    mock_wazuh_socket.return_value.receive.side_effect = WazuhError(9031, cmd_error=True)
+
+    with pytest.raises(WazuhInternalError, match=".* 1772 .*"):
+        agent._add_authd('test_add', '192.168.0.1')
 
 
 @patch('wazuh.core.agent.rmtree')
@@ -782,42 +978,13 @@ def test_get_manager_name(mock_connect, mock_send):
 def test_agent_delete_single_group(mock_exists, mock_rmtree):
     """Tests if method delete_single_group() works as expected"""
 
-    agent = Agent('000')
+    agent = Agent('001')
     group = 'test_group'
 
     result = agent.delete_single_group(group)
     assert isinstance(result, dict), 'Result is not a dict'
     assert result['message'] == f"Group '{group}' deleted.", 'Not expected message'
     mock_rmtree.assert_called_once_with(os.path.join(common.SHARED_PATH, group))
-
-
-@pytest.mark.parametrize("agent_id, expected_result", [
-    (0, 'Ubuntu'),
-    (7, 'Windows'),
-])
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_agent_os_name(socket_mock, send_mock, agent_id, expected_result):
-    """Tests if method get_agent_os_name() returns expected value
-
-    Parameters
-    ----------
-    agent_id : int
-        ID of the agent to return the attribute from.
-    expected_result : str
-        Expected value to be obtained.
-    """
-    agent = Agent(agent_id)
-    result = agent.get_agent_os_name()
-    assert result == expected_result
-
-
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_agent_os_name_ko(socket_mock, send_mock):
-    """Tests if method get_agent_os_name() returns expected value when there is no attribute in the DB"""
-    agent = Agent('004')
-    assert 'null' == agent.get_agent_os_name()
 
 
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
@@ -828,7 +995,7 @@ def test_agent_get_agents_overview_default(socket_mock, send_mock):
     agents = Agent.get_agents_overview()
 
     # check number of agents
-    assert agents['totalItems'] == 9
+    assert agents['totalItems'] == 8
     # check the return dictionary has all necessary fields
 
     for agent in agents['items']:
@@ -872,10 +1039,10 @@ def test_agent_get_agents_overview_select(socket_mock, send_mock, select, status
 
 @pytest.mark.parametrize("search, totalItems", [
     ({'value': 'any', 'negation': 0}, 3),
-    ({'value': 'any', 'negation': 1}, 6),
+    ({'value': 'any', 'negation': 1}, 5),
     ({'value': 'Windows', 'negation': 0}, 3),
-    ({'value': 'Windows', 'negation': 1}, 6),
-    ({'value': 'master', 'negation': 1}, 2),
+    ({'value': 'Windows', 'negation': 1}, 5),
+    ({'value': 'master', 'negation': 1}, 8),
     ({'value': '停', 'negation': 0}, 0)
 ])
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
@@ -944,7 +1111,7 @@ def test_agent_get_agents_overview_status_olderthan(socket_mock, send_mock, stat
 
 
 @pytest.mark.parametrize("sort, first_id", [
-    ({'fields': ['dateAdd'], 'order': 'asc'}, '000'),
+    ({'fields': ['dateAdd'], 'order': 'asc'}, '005'),
     ({'fields': ['dateAdd'], 'order': 'desc'}, '004')
 ])
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
@@ -1001,8 +1168,11 @@ async def test_agent_add_group_to_agent_ko(agent_groups_mock):
             await Agent.add_group_to_agent('test_group', '002')
 
     # Group cannot be replaced because it is not in replace_list (not enough permissions in rbac)
-    with pytest.raises(WazuhError, match='.* 1752 .*'):
+    with pytest.raises(WazuhError, match='.* 1752 .*') as exc_info:
         await Agent.add_group_to_agent('test_group', '002', replace=True, replace_list=['other'])
+    # The message names the permission, never the agent's groups: the caller may not be allowed to read them
+    assert "'group:modify_assignments'" in exc_info.value.message
+    assert 'default' not in exc_info.value.message
 
     # The group already belongs to the agent
     with pytest.raises(WazuhError, match='.* 1751 .*'):
@@ -1013,40 +1183,6 @@ async def test_agent_add_group_to_agent_ko(agent_groups_mock):
         # Multigroup limit exceeded.
         with pytest.raises(WazuhError, match='.* 1737 .*'):
             await Agent.add_group_to_agent('test_group', '002')
-
-
-@pytest.mark.parametrize("agent_id, seconds, expected_result", [
-    ('002', 10, True),
-    ('002', 700, False)
-])
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_check_if_delete_agent(socket_mock, send_mock, agent_id, seconds, expected_result):
-    """Test if check_if_delete_agent() returns True when time from last connection is greater than <seconds>
-
-    Parameters
-    ----------
-    agent_id : str
-        Id of the agent to be searched.
-    seconds : int
-        Number of seconds.
-    expected_result : bool
-        Result that check_if_delete_agent() should return with given params.
-    """
-    result = Agent.check_if_delete_agent(agent_id, seconds)
-    assert result == expected_result, f'Result is {result} but should be {expected_result}'
-
-
-@patch("wazuh.core.agent.Agent.get_basic_information")
-def test_agent_check_if_delete_agent_ko(mock_agent):
-    """Test if check_if_delete_agent() returns True when lastKeepAlive == 0 or not instance of datetime"""
-    mock_agent.return_value = {'lastKeepAlive': 0}
-    result = Agent.check_if_delete_agent(0, 700)
-    assert result, f'Result is {result} but should be True'
-
-    mock_agent.return_value = {'lastKeepAlive': '2000-01-01 00:00:00'}
-    result = Agent.check_if_delete_agent(0, 700)
-    assert result, f'Result is {result} but should be True'
 
 
 @pytest.mark.parametrize("group_exists", [
@@ -1167,11 +1303,6 @@ async def test_agent_unset_single_group_agent(agent_info_mock, group_exists_mock
 @patch('socket.socket.connect')
 async def test_agent_unset_single_group_agent_ko(socket_mock, agent_information_mock):
     """Test if unset_single_group_agent() raises expected exceptions."""
-    # Master cannot be added to a conf group
-    with pytest.raises(WazuhError, match='.* 1703 .*'):
-        await Agent.unset_single_group_agent('000', 'test_group')
-    agent_information_mock.assert_called_once()
-
     # Group does not exists
     with patch('wazuh.core.agent.Agent.group_exists', return_value=False):
         with pytest.raises(WazuhResourceNotFound, match='.* 1710 .*'):
@@ -1190,96 +1321,12 @@ async def test_agent_unset_single_group_agent_ko(socket_mock, agent_information_
             await Agent.unset_single_group_agent('002', 'default', force=True)
 
 
-@patch('wazuh.core.wazuh_socket.WazuhSocket')
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_config(socket_mock, send_mock, mock_wazuh_socket):
-    """Test getconfig method returns expected message."""
-    agent = Agent('001')
-    mock_wazuh_socket.return_value.receive.return_value = b'ok {"test": "conf"}'
-    result = agent.get_config('com', 'active-response', 'Wazuh v4.0.0')
-    assert result == {"test": "conf"}, 'Result message is not as expected.'
-
-
-@patch('wazuh.core.wazuh_socket.WazuhSocket')
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_config_ko(socket_mock, send_mock, mock_wazuh_socket):
-    """Test getconfig method raises expected exceptions."""
-    # Invalid component
-    agent = Agent('003')
-    with pytest.raises(WazuhError, match=".* 1101 .*"):
-        agent.get_config('invalid_component', 'active-response', 'Wazuh v4.0.0')
-
-    # Component or config is none
-    agent = Agent('003')
-    with pytest.raises(WazuhError, match=".* 1307 .*"):
-        agent.get_config('com', None, 'Wazuh v4.0.0')
-        agent.get_config(None, 'active-response', 'Wazuh v4.0.0')
-
-    # Agent Wazuh version is lower than ACTIVE_CONFIG_VERSION
-    agent = Agent('002')
-    with pytest.raises(WazuhInternalError, match=".* 1735 .*"):
-        agent.get_config('com', 'active-response', 'Wazuh v3.6.0')
-
-    # Action not available for manager (000)
-    agent = Agent('000')
-    with pytest.raises(WazuhError, match=".* 1703 .*"):
-        agent.get_config('auth', 'auth', 'Wazuh v4.0.0')
-
-
-@patch('wazuh.core.wazuh_socket.WazuhSocket')
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_stats(socket_mock, send_mock, mock_wazuh_socket):
-    """Test get_stats method returns expected message."""
-    agent = Agent('001')
-    mock_wazuh_socket.return_value.receive.return_value = b'{"error":0, "data":{"global":{}, "interval":{}}}'
-    result = agent.get_stats('logcollector')
-    assert result == {'global': {}, 'interval': {}}, 'Result message is not as expected.'
-
-
-@patch('wazuh.core.wazuh_socket.WazuhSocket')
-@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
-@patch('socket.socket.connect')
-def test_agent_get_stats_ko(socket_mock, send_mock, mock_wazuh_socket):
-    """Test get_stats method raises expected exception when the agent's version is lower than required."""
-    agent = Agent('002')
-    with pytest.raises(WazuhInternalError, match=r'\b1735\b'):
-        agent.get_stats('logcollector')
-
-
-@pytest.mark.parametrize('agents_list, versions_list', [
-    (['001', '002', '003', '004'],
-     [{'version': ver} for ver in ['Wazuh v4.2.0', 'Wazuh v4.0.0', 'Wazuh v4.2.1', 'Wazuh v3.13.2']])
-])
-@patch('wazuh.core.agent.WazuhQueue.send_msg_to_agent')
-@patch('wazuh.core.agent.WazuhQueue.__init__', return_value=None)
-def test_send_restart_command(wq_mock, wq_send_msg, agents_list, versions_list):
-    """Test that restart_command calls send_msg_to_agent with correct params.
-
-    Parameters
-    ----------
-    agents_list : list
-        List of agents' ids to test the send restart command with.
-    versions_list : list
-        List of agents' versions to test whether the message sent was the correct one or not.
-    """
-    with patch('wazuh.core.agent.Agent.get_basic_information', side_effect=versions_list):
-        for agent_id, agent_version in zip(agents_list, versions_list):
-            wq = WazuhQueue(common.AR_SOCKET)
-            send_restart_command(agent_id, agent_version['version'], wq)
-            expected_msg = WazuhQueue.RESTART_AGENTS_JSON if WazuhVersion(
-                agent_version['version']) >= WazuhVersion(common.AR_LEGACY_VERSION) else WazuhQueue.RESTART_AGENTS
-            wq_send_msg.assert_called_with(expected_msg, agent_id)
-
-
 def test_get_agents_info():
     """Test that get_agents_info() returns expected agent IDs"""
     with open(os.path.join(test_data_path, 'client.keys')) as f:
         client_keys = ''.join(f.readlines())
 
-    expected_result = {'000', '001', '002', '003', '004', '005', '006', '007', '008', '009', '010'}
+    expected_result = {'001', '002', '003', '004', '005', '006', '007', '008', '009', '010'}
 
     with patch('wazuh.core.agent.open', mock_open(read_data=client_keys)) as m:
         result = get_agents_info()
@@ -1359,25 +1406,25 @@ def test_get_rbac_filters(system_resources, permitted_resources, filters, expect
     ([1, 2, 3, 4],
      [
          call(command='test', agents_chunk=[1, 2, 3, 4], wpk_repo=None, version=None, force=None, use_http=None,
-              package_type=None, file_path=None, installer=None, get_result=None)
+              package_type=None, file_path=None, installer=None, request_time=123456789)
      ],
      False),
     ([i for i in range(16)],
      [
          call(command='test', agents_chunk=[i for i in range(10)], wpk_repo=None, version=None, force=None,
-              use_http=None, package_type=None, file_path=None, installer=None, get_result=None),
+              use_http=None, package_type=None, file_path=None, installer=None, request_time=123456789),
          call(command='test', agents_chunk=[i for i in range(10, 16)], wpk_repo=None, version=None, force=None,
-              use_http=None, package_type=None, file_path=None, installer=None, get_result=None)
+              use_http=None, package_type=None, file_path=None, installer=None, request_time=123456789)
      ],
      False),
     ([i for i in range(13)],
      [
          call(command='test', agents_chunk=[i for i in range(5)], wpk_repo=None, version=None, force=None,
-              use_http=None, package_type=None, file_path=None, installer=None, get_result=None),
+              use_http=None, package_type=None, file_path=None, installer=None, request_time=123456789),
          call(command='test', agents_chunk=[i for i in range(5, 10)], wpk_repo=None, version=None, force=None,
-              use_http=None, package_type=None, file_path=None, installer=None, get_result=None),
+              use_http=None, package_type=None, file_path=None, installer=None, request_time=123456789),
          call(command='test', agents_chunk=[i for i in range(10, 13)], wpk_repo=None, version=None, force=None,
-              use_http=None, package_type=None, file_path=None, installer=None, get_result=None)
+              use_http=None, package_type=None, file_path=None, installer=None, request_time=123456789)
      ],
      True)
 ])
@@ -1396,5 +1443,19 @@ def test_create_upgrade_tasks(mock_upgrade, eligible_agents, expected_calls, tas
     """
     mock_upgrade.side_effect = [{'data': [{'error': 0 if not task_manager_error else 4}]},
                                 {'data': [{'error': 0}]}, {'data': [{'error': 0}]}, {'data': [{'error': 0}]}]
-    create_upgrade_tasks(eligible_agents=eligible_agents, chunk_size=10, command='test')
+    create_upgrade_tasks(eligible_agents=eligible_agents, chunk_size=10, command='test', request_time=123456789)
     mock_upgrade.assert_has_calls(expected_calls, any_order=False)
+
+
+@pytest.mark.parametrize('given, expected', [
+    ('custom.wpk', os.path.join(common.WAZUH_PATH, 'var', 'upgrade', 'custom.wpk')),
+    ('var/upgrade/custom.wpk', 'var/upgrade/custom.wpk'),
+    ('/var/wazuh-manager/var/upgrade/custom.wpk', '/var/wazuh-manager/var/upgrade/custom.wpk'),
+    ('/tmp/custom.wpk', '/tmp/custom.wpk'),
+])
+def test_upgrade_parameters_resolves_a_bare_wpk_name(given, expected):
+    """A file_path with no directory part names a file in var/upgrade/; any other spelling is sent as given."""
+    from wazuh.core.agent import _upgrade_parameters
+
+    assert _upgrade_parameters([1], file_path=given)['file_path'] == expected
+    assert 'file_path' not in _upgrade_parameters([1])

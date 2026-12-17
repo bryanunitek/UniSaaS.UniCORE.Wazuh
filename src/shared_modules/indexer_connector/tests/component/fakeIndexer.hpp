@@ -1,20 +1,24 @@
 /*
  * Wazuh Indexer Connector - Component tests
- * Copyright (C) 2015, Wazuh Inc.
- * January 09, 2024.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _FAKE_INDEXER_HPP
 #define _FAKE_INDEXER_HPP
 
 #include "json.hpp"
+#include <atomic>
 #include <external/cpp-httplib/httplib.h>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -32,15 +36,77 @@ private:
     std::string m_host;
     std::string m_health;
     std::string m_indexName;
+    std::atomic<int> m_healthRequests {0};
     std::atomic<bool> m_indexerInitialized = false;
     std::function<void(const std::string&)> m_initTemplateCallback = {};
     std::function<void(const std::string&)> m_initIndexCallback = {};
     std::function<void(const std::string&)> m_publishCallback = {};
-    std::function<std::string(const std::string&)> m_publishResponseCallback = {};
-    std::function<std::string(const std::string&)> m_deleteByQueryResponseCallback = {};
-    std::atomic<bool> m_indexMissing = false;
     std::function<std::string(const std::string&)> m_searchCallback = {};
     std::function<void(const std::string&)> m_deleteScrollCallback = {};
+    /// Opt-in "unique _id" mode of `/_bulk` (off by default: the endpoint keeps answering a clean 200).
+    bool m_uniqueIds {false};
+    /// In unique-id mode, how many of the next `/_bulk` requests are applied and then answered 503.
+    int m_applyThenUnavailable {0};
+    std::map<std::string, std::string> m_documents;
+    int m_bulkRequests {0};
+    mutable std::mutex m_documentsMutex;
+
+    /**
+     * @brief Applies an NDJSON bulk body under the unique-id rule and builds the bulk response.
+     *
+     * Each `create`/`index` action carrying an `_id` stores its document by that id; a `create` whose
+     * `_id` is already stored is answered with a per-item 409 `version_conflict_engine_exception` and
+     * leaves the stored document untouched. `errors` is true iff some item failed. A `delete` action
+     * has no document line and removes the id.
+     *
+     * @param body Bulk request body.
+     * @return The bulk response body.
+     */
+    std::string applyUniqueBulk(const std::string& body)
+    {
+        auto items = nlohmann::json::array();
+        bool errors = false;
+        std::istringstream lines(body);
+        std::string actionLine;
+        while (std::getline(lines, actionLine))
+        {
+            if (actionLine.empty())
+            {
+                continue;
+            }
+            const auto action = nlohmann::json::parse(actionLine);
+            const auto& op = action.begin().key();
+            const auto& meta = action.begin().value();
+            const std::string index = meta.value("_index", "");
+            const std::string id = meta.value("_id", "");
+
+            if (op == "delete")
+            {
+                m_documents.erase(id);
+                items.push_back(nlohmann::json::object(
+                    {{op, nlohmann::json::object({{"_index", index}, {"_id", id}, {"status", 200}})}}));
+                continue;
+            }
+
+            std::string document;
+            std::getline(lines, document);
+            if (op == "create" && !id.empty() && m_documents.count(id) != 0)
+            {
+                errors = true;
+                const auto error =
+                    nlohmann::json::object({{"type", "version_conflict_engine_exception"},
+                                            {"reason", "[" + id + "]: version conflict, document already exists"}});
+                items.push_back(nlohmann::json::object(
+                    {{op,
+                      nlohmann::json::object({{"_index", index}, {"_id", id}, {"status", 409}, {"error", error}})}}));
+                continue;
+            }
+            m_documents[id] = document;
+            items.push_back(nlohmann::json::object(
+                {{op, nlohmann::json::object({{"_index", index}, {"_id", id}, {"status", 201}})}}));
+        }
+        return nlohmann::json::object({{"took", 1}, {"errors", errors}, {"items", items}}).dump();
+    }
 
 public:
     /**
@@ -97,6 +163,19 @@ public:
     }
 
     /**
+     * @brief Number of `GET /_cat/health` requests served since this server started.
+     *
+     * Lets a test assert how many health-check ROUNDS happened, which is the observable difference
+     * between connectors that each build their own monitor and connectors sharing one IndexerSession.
+     *
+     * @return The request count.
+     */
+    int healthRequests() const
+    {
+        return m_healthRequests.load();
+    }
+
+    /**
      * @brief Sets the publish callback.
      *
      * @param callback New callback.
@@ -104,39 +183,6 @@ public:
     void setPublishCallback(std::function<void(const std::string&)> callback)
     {
         m_publishCallback = std::move(callback);
-    }
-
-    /**
-     * @brief Sets the publish response body callback, used to return a custom `_bulk` response body (e.g. to
-     * simulate per-item errors inside an HTTP 200 response).
-     *
-     * @param callback New callback.
-     */
-    void setPublishResponseCallback(std::function<std::string(const std::string&)> callback)
-    {
-        m_publishResponseCallback = std::move(callback);
-    }
-
-    /**
-     * @brief Sets the delete by query response body callback, used to return a custom `_delete_by_query` response
-     * body (e.g. to simulate failures inside an HTTP 200 response).
-     *
-     * @param callback New callback.
-     */
-    void setDeleteByQueryResponseCallback(std::function<std::string(const std::string&)> callback)
-    {
-        m_deleteByQueryResponseCallback = std::move(callback);
-    }
-
-    /**
-     * @brief Makes `_delete_by_query` answer 404 unless the request ignores unavailable indices, as an indexer does
-     * when the index was deleted.
-     *
-     * @param missing True to simulate a missing index.
-     */
-    void setIndexMissing(bool missing)
-    {
-        m_indexMissing = missing;
     }
 
     /**
@@ -180,6 +226,52 @@ public:
     }
 
     /**
+     * @brief Turns on the "unique _id" mode of `/_bulk` (see applyUniqueBulk()).
+     *
+     * @param applyThenUnavailable Number of the next `/_bulk` requests that are applied and then
+     * answered with HTTP 503, as if the response had been lost after the indexer processed the bulk.
+     */
+    void enableUniqueIds(int applyThenUnavailable = 0)
+    {
+        std::scoped_lock lock(m_documentsMutex);
+        m_uniqueIds = true;
+        m_applyThenUnavailable = applyThenUnavailable;
+    }
+
+    /**
+     * @brief Number of documents stored in unique-id mode.
+     *
+     * @return The count.
+     */
+    size_t storedDocuments() const
+    {
+        std::scoped_lock lock(m_documentsMutex);
+        return m_documents.size();
+    }
+
+    /**
+     * @brief Documents stored in unique-id mode, by `_id`.
+     *
+     * @return A copy of the `_id` → document line map.
+     */
+    std::map<std::string, std::string> documents() const
+    {
+        std::scoped_lock lock(m_documentsMutex);
+        return m_documents;
+    }
+
+    /**
+     * @brief Number of `/_bulk` requests received in unique-id mode.
+     *
+     * @return The count.
+     */
+    int bulkRequests() const
+    {
+        std::scoped_lock lock(m_documentsMutex);
+        return m_bulkRequests;
+    }
+
+    /**
      * @brief Returns the indexer initialized flag.
      *
      * @return True if initialized, false otherwise.
@@ -202,6 +294,7 @@ public:
         m_server.Get("/_cat/health",
                      [this](const httplib::Request& req, httplib::Response& res)
                      {
+                         ++m_healthRequests;
                          const auto response = nlohmann::json::array({{{"epoch", "1726271464"},
                                                                        {"timestamp", "23:51:04"},
                                                                        {"cluster", "wazuh-cluster"},
@@ -274,17 +367,28 @@ public:
                               {
                                   m_publishCallback(req.body);
                               }
+                              {
+                                  std::scoped_lock lock(m_documentsMutex);
+                                  if (m_uniqueIds)
+                                  {
+                                      ++m_bulkRequests;
+                                      const auto response = applyUniqueBulk(req.body);
+                                      if (m_applyThenUnavailable > 0)
+                                      {
+                                          --m_applyThenUnavailable;
+                                          res.status = 503;
+                                          res.set_content("Service Unavailable", "text/plain");
+                                      }
+                                      else
+                                      {
+                                          res.status = 200;
+                                          res.set_content(response, "application/json");
+                                      }
+                                      return;
+                                  }
+                              }
                               res.status = 200;
-                              if (m_publishResponseCallback)
-                              {
-                                  res.set_content(m_publishResponseCallback(req.body), "application/json");
-                              }
-                              else
-                              {
-                                  // A realistic default: valid JSON, no per-item errors, matching a real OpenSearch
-                                  // `_bulk` response shape closely enough for onSuccess's response parsing.
-                                  res.set_content(R"({"took":0,"errors":false,"items":[]})", "application/json");
-                              }
+                              res.set_content(R"({"took":1,"errors":false,"items":[]})", "application/json");
                           }
                           catch (const std::exception& e)
                           {
@@ -299,26 +403,12 @@ public:
                       {
                           try
                           {
-                              if (m_indexMissing && req.get_param_value("ignore_unavailable") != "true")
-                              {
-                                  res.status = 404;
-                                  res.set_content(R"({"error":{"type":"index_not_found_exception"},"status":404})",
-                                                  "application/json");
-                                  return;
-                              }
                               if (m_publishCallback)
                               {
                                   m_publishCallback(req.body);
                               }
                               res.status = 200;
-                              if (m_deleteByQueryResponseCallback)
-                              {
-                                  res.set_content(m_deleteByQueryResponseCallback(req.body), "application/json");
-                              }
-                              else
-                              {
-                                  res.set_content(R"({"took":0,"deleted":0,"failures":[]})", "application/json");
-                              }
+                              res.set_content(R"({"deleted":1,"failures":[]})", "application/json");
                           }
                           catch (const std::exception& e)
                           {

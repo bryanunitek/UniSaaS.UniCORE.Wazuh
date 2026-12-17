@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it
 # and/or modify it under the terms of the GNU General Public
@@ -7,16 +7,16 @@
 
 # Tests list and flags
 list(APPEND tests_names "test_wmodules_scheduling")
-list(APPEND tests_flags "-Wl,--wrap=time,--wrap=w_time_delay,--wrap=w_sleep_until,--wrap=_mwarn,--wrap=_minfo,--wrap=_merror")
+list(APPEND tests_flags "-Wl,--wrap=time,--wrap=w_time_delay,--wrap=w_sleep_until,--wrap=_mwarn,--wrap=_minfo,--wrap=_merror -Wl,--wrap=w_query_agentd")
 list(APPEND use_shared_libs 1)
 
 list(APPEND shared_libs "wmodules_scheduling_helpers.h")
 list(APPEND shared_libs "wmodules_scheduling_helpers.c")
 
 # Generate modulesd library
-file(GLOB modulesd_files ../../../wazuh_modules/*.o)
-list(REMOVE_ITEM modulesd_files ../../../wazuh_modules/main.o)
-file(GLOB syscollector_files ../../../wazuh_modules/syscollector/*.o)
+file(GLOB_RECURSE modulesd_files ../../../build/wazuh_modules/CMakeFiles/wazuh_modulesd_lib.dir/src/*.c.o)
+list(REMOVE_ITEM modulesd_files ../../../build/wazuh_modules/CMakeFiles/wazuh_modulesd_lib.dir/src/main.c.o)
+file(GLOB_RECURSE syscollector_files ../../../build/wazuh_modules/syscollector/CMakeFiles/syscollector.dir/src/*.cpp.o)
 
 add_library(SCHEDULING_MODULESD_O STATIC ${modulesd_files})
 
@@ -57,6 +57,7 @@ foreach(counter RANGE ${count})
         ${WAZUHLIB}
         ${WAZUHEXT}
         SCHEDULING_MODULESD_O
+        ${TEST_DEPS}
         -ldl
         -lcmocka
         -fprofile-arcs

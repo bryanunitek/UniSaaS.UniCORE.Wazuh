@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -23,7 +23,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 
-#include "../headers/shared.h"
+#include "shared.h"
 
 #define TEST_DAEMON "test-daemon"
 
@@ -139,6 +139,8 @@ static int test_setup(void **state) {
     sig_received = 0;
     sig_shutdown_func = NULL;
     real_exit = false;
+    /* HandleSIG() raises it, and nothing in the process lowers it */
+    w_shutdown_requested_set(false);
 
     if (pipe(fds) < 0) {
         return -1;
@@ -178,6 +180,7 @@ void test_handler_only_signals(void **state) {
     assert_int_equal(sig_received, SIGTERM);
     assert_int_equal(read(sig_pipe_rd, buf, sizeof(buf)), 1);
     assert_int_equal(shutdown_func_calls, 0);
+    assert_true(w_shutdown_requested());
     assert_int_equal(exit_calls, 0);
     assert_true(pid_file_exists());
 }

@@ -1,41 +1,57 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import asyncio
 import contextlib
-import itertools
 import json
 import logging
-import operator
 import os
 import time
-from collections import defaultdict
 from concurrent.futures import process, ProcessPoolExecutor
 from copy import copy, deepcopy
 from functools import reduce, partial
 from operator import or_
-from typing import Callable, Dict, Tuple, List
+from typing import Callable, Dict, Tuple, List, Optional
 
 from sqlalchemy.exc import OperationalError
 
 import api.configuration as aconf
 import wazuh.core.cluster.cluster
-import wazuh.core.cluster.utils
 import wazuh.core.manager
 import wazuh.core.results as wresults
-from wazuh import agent
 from wazuh.cluster import get_node_wrapper, get_nodes_info
 from wazuh.core import common, exception
 from wazuh.core.cluster import local_client, common as c_common
-from wazuh.core.cluster.cluster import check_cluster_status
+from wazuh.core.cluster.control import get_nodes
 from wazuh.core.exception import WazuhException, WazuhClusterError, WazuhError
 from wazuh.core.pyDaemonModule import spawn_process_pool_worker, API_AUTHENTICATION_PROCESS
 from wazuh.core.wazuh_socket import wazuh_sendsync
 
 
 authentication_funcs = {'check_token', 'check_user_master', 'get_permissions', 'get_security_conf'}
-events_funcs = {'send_event_to_analysisd'}
+
+# Functions that run even while a basic service is down, so that an operator can still log in, see what is
+# wrong and restart the manager through the API. Identified by (module, name) rather than by object, because
+# importing api.authentication or wazuh.security here would be circular, and because a request forwarded
+# through the cluster is rebuilt from exactly these two attributes.
+SERVICE_RECOVERY_FUNCS = frozenset({
+    # Token issuance and validation (login, run_as login, every authenticated request).
+    ('api.authentication', 'check_user_master'),
+    ('api.authentication', 'check_token'),
+    ('api.authentication', 'get_security_conf'),
+    ('wazuh.rbac.preprocessor', 'get_permissions'),
+    # Logout.
+    ('wazuh.security', 'revoke_current_user_tokens'),
+    # Status and health.
+    ('wazuh.core.manager', 'status'),
+    ('wazuh.manager', 'get_status'),
+    ('wazuh.cluster', 'get_status_json'),
+    ('wazuh.cluster', 'get_health_nodes'),
+    # Recovery.
+    ('wazuh.manager', 'restart'),
+    ('wazuh.manager', 'reload'),
+})
 
 node_info = wazuh.core.cluster.cluster.get_node()
 pools = common.mp_pools.get()
@@ -46,6 +62,29 @@ if node_info['type'] == 'master':
             max_workers=aconf.api_conf['authentication_pool_size'],
             initializer=partial(spawn_process_pool_worker, API_AUTHENTICATION_PROCESS)
         )})
+
+
+SECRET_PARAMETERS = frozenset({'password', 'new_conf', 'key', 'key_hash', 'bearer', 'secret', 'token'})
+
+
+def redact_secrets(value):
+    """Copy of a request's parameters fit for a log line: every secret in it, at any depth, is masked.
+
+    Parameters
+    ----------
+    value : any
+        Parameters of a request, or a value nested in them.
+
+    Returns
+    -------
+    any
+        The same structure with the value of each key in SECRET_PARAMETERS replaced by '****'.
+    """
+    if isinstance(value, dict):
+        return {k: '****' if k in SECRET_PARAMETERS else redact_secrets(v) for k, v in value.items()}
+    if type(value) in (list, tuple):
+        return type(value)(redact_secrets(v) for v in value)
+    return value
 
 
 class DistributedAPI:
@@ -113,7 +152,8 @@ class DistributedAPI:
         self.origin_module = 'API'
         self.nodes = nodes if nodes is not None else list()
         if not basic_services:
-            self.basic_services = ('wazuh-modulesd', 'wazuh-analysisd', 'wazuh-execd', 'wazuh-db', 'wazuh-remoted')
+            self.basic_services = ('wazuh-manager-modulesd', 'wazuh-manager-analysisd',
+                                   'wazuh-manager-db', 'wazuh-manager-remoted')
         else:
             self.basic_services = basic_services
 
@@ -146,22 +186,19 @@ class DistributedAPI:
             Dictionary with API response or WazuhException in case of error.
         """
         try:
-            if 'password' in self.f_kwargs:
-                self.debug_log(f"Receiving parameters { {**self.f_kwargs, 'password': '****'} }")
-            elif 'token_nbf_time' in self.f_kwargs:
+            if 'token_nbf_time' in self.f_kwargs:
                 self.logger.debug(f"Decoded token {self.f_kwargs}")
             else:
-                self.debug_log(f"Receiving parameters {self.f_kwargs}")
+                self.debug_log(f"Receiving parameters {redact_secrets(self.f_kwargs)}")
 
             is_dapi_enabled = self.cluster_items['distributed_api']['enabled']
-            is_cluster_disabled = self.node == local_client and not check_cluster_status()
 
             # First case: execute the request locally.
             # If the distributed api is not enabled
             # If the cluster is disabled or the request type is local_any
             # if the request was made in the master node and the request type is local_master
             # if the request came forwarded from the master node and its type is distributed_master
-            if not is_dapi_enabled or is_cluster_disabled or self.request_type == 'local_any' or \
+            if not is_dapi_enabled or self.request_type == 'local_any' or \
                     (self.request_type == 'local_master' and self.node_info['type'] == 'master') or \
                     (self.request_type == 'distributed_master' and self.from_cluster):
 
@@ -220,10 +257,14 @@ class DistributedAPI:
               in failed status.
             * Wazuh must be started before using the API is the services are stopped.
 
-        The basic services wazuh needs to be running are: wazuh-modulesd, wazuh-remoted, wazuh-analysisd, wazuh-execd
-        and wazuh-db
+        The basic services wazuh needs to be running are: wazuh-manager-modulesd, wazuh-manager-remoted,
+        wazuh-manager-analysisd
+        and wazuh-manager-db
+
+        Login, logout, the status and health checks and the restart/reload of the manager are not refused (see
+        SERVICE_RECOVERY_FUNCS): they are what an operator needs to recover a node remotely.
         """
-        if self.f == wazuh.core.manager.status:
+        if (getattr(self.f, '__module__', None), getattr(self.f, '__name__', None)) in SERVICE_RECOVERY_FUNCS:
             return
 
         status = wazuh.core.manager.status()
@@ -284,13 +325,11 @@ class DistributedAPI:
                                           self.nodes, self.current_user, self.origin_module)
 
                 else:
-                    loop = asyncio.get_event_loop()
+                    loop = asyncio.get_running_loop()
                     if 'thread_pool' in pools:
                         pool = pools.get('thread_pool')
                     elif self.f.__name__ in authentication_funcs:
                         pool = pools.get('authentication_pool')
-                    elif self.f.__name__ in events_funcs:
-                        pool = pools.get('events_pool')
                     else:
                         pool = pools.get('process_pool')
 
@@ -410,7 +449,7 @@ class DistributedAPI:
 
     async def send_tmp_file(self, node_name=None):
         # POST/agent/group/:group_id/configuration and POST/agent/group/:group_id/file/:file_name API calls write
-        # a temporary file in /var/ossec/tmp which needs to be sent to the master before forwarding the request
+        # a temporary file in /var/wazuh-manager/tmp which needs to be sent to the master before forwarding the request
         tmp_file = self.f_kwargs.get('tmp_file', '')
         if not tmp_file:
             raise exception.WazuhClusterError(3034, extra_message='tmp_file parameter is required')
@@ -463,27 +502,25 @@ class DistributedAPI:
             Parameters
             ----------
             node_name : tuple
-                Node to forward a request to.
+                Node and its already-resolved f_kwargs to forward a request with.
 
             Returns
             -------
             wresults.AbstractWazuhResult or exception.WazuhException
             """
-            node_name, agent_list = node_name
+            node_name, node_f_kwargs = node_name
             if node_name == self.node_info['node']:
                 # The request will be executed locally if the the node to forward to is unknown, empty or the master
                 # itself
-                if agent_list is not None and set(self.f_kwargs) & {'agent_id', 'agent_list'}:
-                    self.f_kwargs['agent_id' if 'agent_id' in self.f_kwargs else 'agent_list'] = agent_list
+                self.f_kwargs = node_f_kwargs
                 result = await self.distribute_function()
             else:
-                if 'tmp_file' in self.f_kwargs:
+                if 'tmp_file' in node_f_kwargs:
                     await self.send_tmp_file(node_name)
                 client = self.get_client()
                 try:
                     kcopy = deepcopy(self.to_dict())
-                    if agent_list is not None and set(self.f_kwargs) & {'agent_id', 'agent_list'}:
-                        kcopy['f_kwargs']['agent_id' if 'agent_id' in kcopy['f_kwargs'] else 'agent_list'] = agent_list
+                    kcopy['f_kwargs'] = node_f_kwargs
 
                     result = json.loads(await client.execute(b'dapi_fwd',
                                                              "{} {}".format(node_name,
@@ -493,6 +530,7 @@ class DistributedAPI:
                                                              ),
                                         object_hook=c_common.as_wazuh_object)
                 except WazuhClusterError as e:
+                    # 3022 is the node-identity error; any other cluster error is not about the node name.
                     if e.code == 3022:
                         result = e
                     else:
@@ -561,25 +599,91 @@ class DistributedAPI:
             if not nodes:
                 nodes = {node_name['name']: [] for node_name in allowed_nodes.affected_items}
             for node in nodes.items():
-                if node[0] in [node_name['name'] for node_name in allowed_nodes.affected_items] or node[0] == 'unknown':
+                # 'unknown' is the sentinel for an agent whose node is not known, and it makes the
+                # request fall back to the local node. Asked for as a node_id it is a name like any
+                # other, and the cluster does not have it.
+                if node[0] in [node_name['name'] for node_name in allowed_nodes.affected_items] or \
+                        ('node_id' not in self.f_kwargs and node[0] == 'unknown'):
                     valid_nodes.append(node)
+            if 'node_id' in self.f_kwargs and not valid_nodes:
+                # A node_id is a path parameter: a name the cluster does not have is a 404, as a
+                # nonexistent group is. get_nodes_info() classified it and denied unreadable nodes
+                # first. The cluster's node universe is get_connected_nodes(), so a configured node
+                # that is disconnected right now is reported the same way, as the specification states.
+                not_found = next((e for e in allowed_nodes.failed_items if e.code == 1730), None)
+                if not_found is not None:
+                    raise not_found
             del self.f_kwargs['node_id' if 'node_id' in self.f_kwargs else 'node_list']
         else:
             if nodes:
                 valid_nodes = list(nodes.items())
             else:
-                broadcasted_nodes = await get_nodes_info(self.get_client())
-                valid_nodes = [(n['name'], []) for n in broadcasted_nodes.affected_items]
+                # No specific agent/node grouping to route by: broadcast the request, unmodified,
+                # to every cluster node (None leaves the original agent_id/agent_list untouched).
+                # Uses the low-level get_nodes() (not the RBAC-decorated get_nodes_info()) since this
+                # is purely internal request-routing, not a user-facing node listing: get_nodes_info()'s
+                # own 'cluster:read'/'node:id:*' check expands the wildcard from common.cluster_nodes,
+                # which is only populated from self.nodes -- empty here, since agent-targeted requests
+                # (restart/reload/upgrade, etc.) never populate it, making that check circular and always
+                # deny everything.
+                broadcasted_nodes = await get_nodes(self.get_client())
+                valid_nodes = [(n['name'], None) for n in broadcasted_nodes['items']]
             allowed_nodes = wresults.AffectedItemsWazuhResult()
-            allowed_nodes.affected_items = list(nodes)
+            allowed_nodes.affected_items = [node_name for node_name, _ in valid_nodes]
             allowed_nodes.total_affected_items = len(allowed_nodes.affected_items)
 
         cleaned_valid_nodes = await clean_valid_nodes(valid_nodes)
 
-        response = await asyncio.shield(asyncio.gather(*[forward(node) for node in cleaned_valid_nodes]))
+        # Resolve each node's f_kwargs into its own independent dict synchronously, before any
+        # concurrent execution starts. `execute_local_request()` mutates `self.f_kwargs` in place
+        # (e.g. it clears a wildcard '*' agent list), and the local and remote forwards below all run
+        # concurrently via asyncio.gather. Building each node's payload lazily from the shared
+        # `self.f_kwargs` at call time let the local branch's in-flight mutation race ahead of a
+        # remote branch's snapshot of that same dict -- e.g. clearing '*' right before a worker's copy
+        # was taken, making that worker treat the request as unfiltered instead of using the real
+        # agent list. Resolving every node's kwargs up front removes the shared mutable state.
+        resolved_nodes = []
+        for node_name, agent_list in cleaned_valid_nodes:
+            node_f_kwargs = deepcopy(self.f_kwargs)
+            if agent_list is not None and set(node_f_kwargs) & {'agent_id', 'agent_list'}:
+                node_f_kwargs['agent_id' if 'agent_id' in node_f_kwargs else 'agent_list'] = agent_list
+            resolved_nodes.append((node_name, node_f_kwargs))
+
+        response = await asyncio.shield(asyncio.gather(*[forward(node) for node in resolved_nodes]))
+
+        # Record who answered what, before the reduce below merges the answers. An operation
+        # distributed across the cluster can succeed on some nodes and fail on others for reasons
+        # that are genuinely per node -- var/upgrade/ is not replicated, verification_mode is per
+        # node -- and the merge resolves those disagreements in favour of the success, which is
+        # right for the item's outcome and wrong for the operator, who is left without the one
+        # thing they need: which node could not serve it (#39428).
+        #
+        # Exceptions are skipped: they already carry dapi_errors, which is the same information on
+        # the error path and is rendered by the API's own handler.
+        for (node_name, _), node_response in zip(resolved_nodes, response):
+            if isinstance(node_response, wresults.AffectedItemsWazuhResult):
+                node_response.attribute_to_node(node_name)
 
         if allowed_nodes.total_affected_items > 1:
             response = reduce(or_, response)
+            if isinstance(response, wresults.AffectedItemsWazuhResult):
+                # A node asked about an agent that has never connected to it answers 1774, which
+                # says it has nothing to say rather than anything about the agent. Every node the
+                # agent has not connected to answers it, so once the merge above has collected the
+                # nodes that DO know the agent -- an affected item, or a real error such as 1761 --
+                # the placeholder would list that agent a second time and count it a second time.
+                # Dropped here and not in the merge itself: each node's own answer stays untouched
+                # in `nodes`, where "this node has no information about it" is the point. 1816 is
+                # the upgrade endpoints' equivalent, from the Task Manager.
+                #
+                # 1701 goes first. client.keys is replicated, so every node normally agrees on it,
+                # but a worker the latest copy has not reached yet answers 1701 for an agent the
+                # master knows -- and any other node's verdict about an agent proves it exists. It
+                # must yield before the placeholders are judged, or it would be the "real" answer
+                # that removes a 1774 standing alone, and the agent would be reported as missing.
+                response.drop_uninformative_failures(common.AGENT_DOES_NOT_EXIST_ERROR_CODE)
+                response.drop_uninformative_failures(common.AGENT_NOT_IN_LOCAL_DB_ERROR_CODE)
+                response.drop_uninformative_failures(common.UPGRADE_AGENT_NOT_IN_LOCAL_DB_ERROR_CODE)
             if isinstance(response, wresults.AbstractWazuhResult):
                 response = response.limit(limit=self.f_kwargs.get('limit', common.DATABASE_LIMIT),
                                           offset=self.f_kwargs.get('offset', 0)) \
@@ -607,61 +711,21 @@ class DistributedAPI:
         Get the node(s) that have all the necessary information to answer the request. Only called when the request type
         is 'master_distributed' and the node_type is master.
 
+        Agents have no fixed owning node (5.x agents connect over a stateless, load-balanced HTTPS
+        session, so there is no single node to route to), so any request targeting specific agents
+        is broadcast to every cluster node instead. Requests that explicitly target node(s) (not
+        agents) are still routed to those exact nodes.
+
         Returns
         -------
         dict
             Dict with node names with agents.
         """
-        select_node = ['node_name']
-        if 'agent_id' in self.f_kwargs or 'agent_list' in self.f_kwargs:
-            # Group requested agents by node_name
-            requested_agents = self.f_kwargs.get('agent_list', None) or [self.f_kwargs['agent_id']]
-            # Filter by node_name if we receive a node_id
-            if 'node_id' in self.f_kwargs:
-                requested_nodes = self.f_kwargs.get('node_list', None) or [self.f_kwargs['node_id']]
-                filters = {'node_name': requested_nodes}
-            elif requested_agents != '*':
-                filters = {'id': requested_agents}
-            else:
-                filters = None
-
-            system_agents = agent.Agent.get_agents_overview(select=select_node,
-                                                            limit=None,
-                                                            filters=filters)['items']
-            node_name = defaultdict(list)
-            for element in system_agents:
-                node_name[element.get('node_name', '')].append(element['id'])
-
-            # Update node_name in case it is empty or a node has no agents
-            if 'node_id' in self.f_kwargs:
-                if self.f_kwargs['node_id'] not in node_name:
-                    node_name.update({self.f_kwargs['node_id']: []})
-
-            if requested_agents != '*':  # When all agents are requested cannot be non existent ids
-                # Add non existing ids in the master's dictionary entry
-                non_existent_ids = list(set(requested_agents) - set(map(operator.itemgetter('id'), system_agents)))
-                if non_existent_ids:
-                    if self.node_info['node'] in node_name:
-                        node_name[self.node_info['node']].extend(non_existent_ids)
-                    else:
-                        node_name[self.node_info['node']] = non_existent_ids
-
-            return node_name
-
-        elif 'node_id' in self.f_kwargs or ('node_list' in self.f_kwargs and self.f_kwargs['node_list'] != '*'):
+        if 'node_id' in self.f_kwargs or ('node_list' in self.f_kwargs and self.f_kwargs['node_list'] != '*'):
             requested_nodes = self.f_kwargs.get('node_list', None) or [self.f_kwargs['node_id']]
             return {node_id: [] for node_id in requested_nodes}
 
-        else:
-            if self.broadcasting:
-                node_name = {}
-            else:
-                # agents, syscheck and syscollector
-                # API calls that affect all agents. For example, PUT/agents/restart, etc...
-                agents = agent.Agent.get_agents_overview(select=select_node, limit=None,
-                                                         sort={'fields': ['node_name'], 'order': 'desc'})['items']
-                node_name = {k: [] for k, _ in itertools.groupby(agents, key=operator.itemgetter('node_name'))}
-            return node_name
+        return {}
 
 
 class WazuhRequestQueue:
@@ -679,8 +743,53 @@ class WazuhRequestQueue:
         request : bytes
             Request to add.
         """
-        self.logger.debug(f"Received request: {request}")
+        # The size only: a request carries whatever its caller sent (an enrollment's agent key and
+        # re-enrollment bearer, an uploaded configuration with the cluster key).
+        self.logger.debug(f"Received request ({len(request)} bytes)")
         self.request_queue.put_nowait(request.decode())
+
+    @staticmethod
+    def split_request(raw_request: str) -> Optional[Tuple[List[str], str]]:
+        """Split a queued request into its sender names and its payload.
+
+        Parameters
+        ----------
+        raw_request : str
+            Queued request, shaped `<node>[*<origin>] <payload>`.
+
+        Returns
+        -------
+        tuple or None
+            Sender names and payload, or None when the request has no sender or no payload.
+        """
+        names, separator, request = raw_request.partition(' ')
+        if not separator or not names:
+            return None
+        return names.split('*', 1), request
+
+    async def run(self):
+        """Process queued requests forever. A request that fails is logged and dropped; it never ends the loop."""
+        while True:
+            await self.wait_until_ready()
+            raw_request = await self.request_queue.get()
+            try:
+                await self.process(raw_request)
+            except Exception as e:
+                self.logger.error(f"Unexpected error processing a queued request, request discarded: {e}",
+                                  exc_info=True)
+
+    async def wait_until_ready(self):
+        """Block until the queue may take its next request."""
+
+    async def process(self, raw_request: str):
+        """Process one queued request.
+
+        Parameters
+        ----------
+        raw_request : str
+            Queued request, shaped `<node>[*<origin>] <payload>`.
+        """
+        raise NotImplementedError
 
 
 class APIRequestQueue(WazuhRequestQueue):
@@ -694,40 +803,43 @@ class APIRequestQueue(WazuhRequestQueue):
         self.logger = logging.getLogger('wazuh').getChild('dapi')
         self.logger.addFilter(wazuh.core.cluster.utils.ClusterFilter(tag='Cluster', subtag='D API'))
 
-    async def run(self):
-        while True:
-            names, request = (await self.request_queue.get()).split(' ', 1)
-            names = names.split('*', 1)
-            # name    -> node name the request must be sent to. None if called from a worker node.
-            # id      -> id of the request.
-            # request -> JSON containing request's necessary information
-            name_2 = '' if len(names) == 1 else names[1] + ' '
+    async def process(self, raw_request: str):
+        parsed = self.split_request(raw_request)
+        if parsed is None:
+            self.logger.error(f"Discarding malformed DAPI request from '{raw_request.partition('*')[0][:64]}': "
+                              f"no request payload.")
+            return
+        names, request = parsed
+        # name    -> node name the request must be sent to. None if called from a worker node.
+        # id      -> id of the request.
+        # request -> JSON containing request's necessary information
+        name_2 = '' if len(names) == 1 else names[1] + ' '
 
-            # Get reference to MasterHandler or WorkerHandler
-            try:
-                node = self.server.client if names[0] == 'master' else self.server.clients[names[0]]
-            except KeyError as e:
-                self.logger.error(
-                    f"Error in DAPI request. The destination node is not connected or does not exist: {e}.")
-                continue
+        # Get reference to MasterHandler or WorkerHandler
+        try:
+            node = self.server.client if names[0] == 'master' else self.server.clients[names[0]]
+        except KeyError as e:
+            self.logger.error(
+                f"Error in DAPI request. The destination node is not connected or does not exist: {e}.")
+            return
 
+        try:
+            request = json.loads(request, object_hook=c_common.as_wazuh_object)
+            self.logger.info("Receiving request: {} from {}".format(
+                request['f'].__name__, names[0] if not name_2 else '{} ({})'.format(names[0], names[1])))
+            result = await DistributedAPI(**request,
+                                          logger=self.logger,
+                                          node=node).distribute_function()
+            task_id = await node.send_string(json.dumps(result, cls=c_common.WazuhJSONEncoder).encode())
+        except Exception as e:
+            self.logger.error(f"Error in distributed API: {e}", exc_info=True)
+            with contextlib.suppress(Exception):
+                await node.send_request(b"dapi_err", f"{name_2}{str(e)}".encode())
+        else:
             try:
-                request = json.loads(request, object_hook=c_common.as_wazuh_object)
-                self.logger.info("Receiving request: {} from {}".format(
-                    request['f'].__name__, names[0] if not name_2 else '{} ({})'.format(names[0], names[1])))
-                result = await DistributedAPI(**request,
-                                              logger=self.logger,
-                                              node=node).distribute_function()
-                task_id = await node.send_string(json.dumps(result, cls=c_common.WazuhJSONEncoder).encode())
-            except Exception as e:
-                self.logger.error(f"Error in distributed API: {e}", exc_info=True)
-                with contextlib.suppress(Exception):
-                    await node.send_request(b"dapi_err", f"{name_2}{str(e)}".encode())
-            else:
-                try:
-                    await node.send_request(b"dapi_res", name_2.encode() + task_id)
-                except WazuhException as e:
-                    self.logger.error(e.message, exc_info=False)
+                await node.send_request(b"dapi_res", name_2.encode() + task_id)
+            except WazuhException as e:
+                self.logger.error(e.message, exc_info=False)
 
 
 class SendSyncRequestQueue(WazuhRequestQueue):
@@ -741,32 +853,42 @@ class SendSyncRequestQueue(WazuhRequestQueue):
         self.logger = logging.getLogger('wazuh').getChild('sendsync')
         self.logger.addFilter(wazuh.core.cluster.utils.ClusterFilter(tag='Cluster', subtag='SendSync'))
 
-    async def run(self):
-        while True:
-            names, request = (await self.request_queue.get()).split(' ', 1)
-            names = names.split('*', 1)
-            # name    -> node name the request must be sent to. None if called from a worker node.
-            # id      -> id of the request.
-            # request -> JSON containing request's necessary information
-            name_2 = '' if len(names) == 1 else names[1] + ' '
+    async def wait_until_ready(self):
+        if self.server.configuration['node_type'] == 'master':
+            await self.server.tasks_event.wait()
 
-            try:
-                node = self.server.clients[names[0]]
-            except KeyError as e:
-                self.logger.error(f"Error in Sendsync. The destination node is not connected or does not exist: {e}.")
-                continue
+    async def process(self, raw_request: str):
+        parsed = self.split_request(raw_request)
+        if parsed is None:
+            self.logger.error(f"Discarding malformed SendSync request from '{raw_request.partition('*')[0][:64]}': "
+                              f"no request payload.")
+            return
+        names, request = parsed
+        # name    -> node name the request must be sent to. None if called from a worker node.
+        # id      -> id of the request.
+        # request -> JSON containing request's necessary information
+        name_2 = '' if len(names) == 1 else names[1] + ' '
 
+        try:
+            node = self.server.clients[names[0]]
+        except KeyError as e:
+            self.logger.error(f"Error in Sendsync. The destination node is not connected or does not exist: {e}.")
+            return
+
+        try:
+            request = json.loads(request, object_hook=c_common.as_wazuh_object)
+            self.logger.debug(f"Receiving SendSync request ({request['daemon_name']}) from {names[0]} ({names[1]})")
+            result = await wazuh_sendsync(**request)
+            task_id = await node.send_string(result.encode())
+        except Exception as e:
+            # The daemon only, never the message: an enrollment forwarded to authd carries the agent's
+            # key and its re-enrollment bearer.
+            daemon_name = request.get('daemon_name') if isinstance(request, dict) else None
+            self.logger.error(f"Error in SendSync (daemon {daemon_name}): {str(e)}", exc_info=False)
+            with contextlib.suppress(Exception):
+                await node.send_request(b"sendsyn_err", f"{name_2}{str(e)}".encode())
+        else:
             try:
-                request = json.loads(request, object_hook=c_common.as_wazuh_object)
-                self.logger.debug(f"Receiving SendSync request ({request['daemon_name']}) from {names[0]} ({names[1]})")
-                result = await wazuh_sendsync(**request)
-                task_id = await node.send_string(result.encode())
-            except Exception as e:
-                self.logger.error(f"Error in SendSync (parameters {request}): {str(e)}", exc_info=False)
-                with contextlib.suppress(Exception):
-                    await node.send_request(b"sendsyn_err", f"{name_2}{str(e)}".encode())
-            else:
-                try:
-                    await node.send_request(b"sendsyn_res", name_2.encode() + task_id)
-                except WazuhException as e:
-                    self.logger.error(e.message, exc_info=False)
+                await node.send_request(b"sendsyn_res", name_2.encode() + task_id)
+            except WazuhException as e:
+                self.logger.error(e.message, exc_info=False)

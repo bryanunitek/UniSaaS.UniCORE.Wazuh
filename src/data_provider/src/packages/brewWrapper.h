@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * December 14, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,8 +14,8 @@
 #include "ipackageWrapper.h"
 #include "sharedDefs.h"
 #include "stringHelper.h"
-#include "filesystemHelper.h"
-#include "json.hpp"
+#include "packageMetadataFile.hpp"
+#include <filesystem_wrapper.hpp>
 
 class BrewWrapper final : public IPackageWrapper
 {
@@ -39,63 +38,72 @@ class BrewWrapper final : public IPackageWrapper
             const std::string installReceiptPath = packagePath + "/INSTALL_RECEIPT.json";
             const std::string legacyBrewPath = packagePath + "/.brew/" + ctx.package + ".rb";
 
+            const file_system::FileSystemWrapper fs;
+            // PackageMetadataFile skips oversized and non-regular files
+            std::string content;
+
             // Try modern INSTALL_RECEIPT.json format first (Homebrew 2.0+)
-            if (Utils::existsRegular(installReceiptPath))
+            if (fs.is_regular_file(installReceiptPath))
             {
-                try
+                if (PackageMetadataFile::read(installReceiptPath, content))
                 {
-                    const auto jsonContent = Utils::getFileContent(installReceiptPath);
-                    const auto jsonData = nlohmann::json::parse(jsonContent);
-
-                    // Extract architecture (e.g., "arm64", "x86_64")
-                    if (jsonData.contains("arch") && !jsonData["arch"].is_null())
+                    try
                     {
-                        m_architecture = jsonData["arch"].get<std::string>();
-                    }
+                        const auto jsonData = nlohmann::json::parse(content);
 
-                    // Extract install time (Unix timestamp)
-                    if (jsonData.contains("time") && !jsonData["time"].is_null())
-                    {
-                        m_installTime = std::to_string(jsonData["time"].get<int64_t>());
-                    }
-
-                    // Extract vendor/tap information
-                    if (jsonData.contains("source") && jsonData["source"].contains("tap") && !jsonData["source"]["tap"].is_null())
-                    {
-                        m_vendor = jsonData["source"]["tap"].get<std::string>();
-                    }
-
-                    // Extract version from source if available (more accurate than directory name)
-                    if (jsonData.contains("source") && jsonData["source"].contains("version") && !jsonData["source"]["version"].is_null())
-                    {
-                        const auto sourceVersion = jsonData["source"]["version"].get<std::string>();
-
-                        if (!sourceVersion.empty())
+                        // Extract architecture (e.g., "arm64", "x86_64")
+                        if (jsonData.contains("arch") && !jsonData["arch"].is_null())
                         {
-                            m_version = sourceVersion;
+                            m_architecture = jsonData["arch"].get<std::string>();
+                        }
+
+                        // Extract install time (Unix timestamp)
+                        if (jsonData.contains("time") && !jsonData["time"].is_null())
+                        {
+                            m_installTime = std::to_string(jsonData["time"].get<int64_t>());
+                        }
+
+                        // Extract vendor/tap information
+                        if (jsonData.contains("source") && jsonData["source"].contains("tap") && !jsonData["source"]["tap"].is_null())
+                        {
+                            m_vendor = jsonData["source"]["tap"].get<std::string>();
+                        }
+
+                        // Extract version from source if available (more accurate than directory name)
+                        if (jsonData.contains("source") && jsonData["source"].contains("version") && !jsonData["source"]["version"].is_null())
+                        {
+                            const auto sourceVersion = jsonData["source"]["version"].get<std::string>();
+
+                            if (!sourceVersion.empty())
+                            {
+                                m_version = sourceVersion;
+                            }
                         }
                     }
-                }
-                catch (const std::exception& e)
-                {
-                    // If JSON parsing fails, continue with default values
+                    catch (const std::exception& e)
+                    {
+                        // If JSON parsing fails, continue with default values
+                    }
                 }
             }
             // Fallback to legacy .brew/*.rb format for older Homebrew versions
-            else if (Utils::existsRegular(legacyBrewPath))
+            else if (fs.is_regular_file(legacyBrewPath))
             {
-                const auto rows { Utils::split(Utils::getFileContent(legacyBrewPath), '\n')};
-
-                for (const auto& row : rows)
+                if (PackageMetadataFile::read(legacyBrewPath, content))
                 {
-                    auto rowParsed { Utils::trim(row) };
+                    const auto rows { Utils::split(content, '\n')};
 
-                    if (Utils::startsWith(rowParsed, "desc "))
+                    for (const auto& row : rows)
                     {
-                        Utils::replaceFirst(rowParsed, "desc ", "");
-                        Utils::replaceAll(rowParsed, "\"", "");
-                        m_description = rowParsed;
-                        break;
+                        auto rowParsed { Utils::trim(row) };
+
+                        if (Utils::startsWith(rowParsed, "desc "))
+                        {
+                            Utils::replaceFirst(rowParsed, "desc ", "");
+                            Utils::replaceAll(rowParsed, "\"", "");
+                            m_description = rowParsed;
+                            break;
+                        }
                     }
                 }
             }

@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -8,15 +8,13 @@ from typing import Union
 from wazuh.core import common
 from wazuh.core.cluster import local_client
 from wazuh.core.cluster.cluster import get_node
-from wazuh.core.cluster.control import get_health, get_nodes, get_node_ruleset_integrity
-from wazuh.core.cluster.utils import get_cluster_status, read_cluster_config, read_config
+from wazuh.core.cluster.control import get_health, get_nodes
+from wazuh.core.cluster.utils import get_cluster_status, read_config
 from wazuh.core.exception import WazuhError, WazuhResourceNotFound
 from wazuh.core.results import AffectedItemsWazuhResult, WazuhResult
 from wazuh.rbac.decorators import expose_resources, async_list_handler, mask_sensitive_config
 
-cluster_enabled = not read_cluster_config(from_import=True)['disabled']
-node_id = get_node().get('node') if cluster_enabled else None
-node_type = get_node().get('type') if cluster_enabled else 'master'
+node_id = get_node().get('node')
 
 
 @mask_sensitive_config()
@@ -97,9 +95,20 @@ async def get_health_nodes(lc: local_client.LocalClient,
                                       none_msg='No healthcheck information was returned'
                                       )
 
+    non_existent_nodes = set()
+    if filter_node is not None:
+        # A node that is not part of the cluster is reported as such, as GET /cluster/nodes does.
+        filter_node = [filter_node] if isinstance(filter_node, str) else filter_node
+        nodes = set(filter_node).intersection(set(common.cluster_nodes.get()))
+        non_existent_nodes = set(filter_node) - nodes
+        filter_node = list(nodes)
+
     data = await get_health(lc, filter_node=filter_node)
     for v in data['nodes'].values():
         result.affected_items.append(v)
+
+    for node in non_existent_nodes:
+        result.add_failed_item(id_=node, error=WazuhResourceNotFound(1730))
 
     result.affected_items = sorted(result.affected_items, key=lambda i: i['info']['name'])
     result.total_affected_items = len(result.affected_items)
@@ -138,39 +147,5 @@ async def get_nodes_info(lc: local_client.LocalClient, filter_node: Union[str, l
     for node in non_existent_nodes:
         result.add_failed_item(id_=node, error=WazuhResourceNotFound(1730))
     result.total_affected_items = data['totalItems']
-
-    return result
-
-
-@expose_resources(actions=['cluster:read'], resources=[f"node:id:{node_id}"],
-                  post_proc_func=async_list_handler)
-async def get_ruleset_sync_status(master_md5: dict = None):
-    """Compare node's md5 with the master node's to check the custom ruleset synchronization status.
-
-    Parameters
-    ----------
-    master_md5 : dict
-        Master node's ruleset integrity.
-
-    Returns
-    -------
-    AffectedItemsWazuhResult
-        Result with current node's custom ruleset integrity.
-    """
-    result = AffectedItemsWazuhResult(all_msg="Nodes ruleset synchronization status was successfully read",
-                                      some_msg="Could not read ruleset synchronization status in some nodes",
-                                      none_msg="Could not read ruleset synchronization status",
-                                      sort_casting=["str"]
-                                      )
-
-    try:
-        lc = local_client.LocalClient()
-        node_ruleset_integrity = await get_node_ruleset_integrity(lc)
-    except WazuhError as e:
-        result.add_failed_item(id_=node_id, error=e)
-    else:
-        result.affected_items.append({'name': node_id,
-                                      'synced': master_md5 == node_ruleset_integrity})
-    result.total_affected_items = len(result.affected_items)
 
     return result

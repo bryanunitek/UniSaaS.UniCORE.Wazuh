@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -6,6 +6,7 @@ import contextlib
 import asyncio
 import datetime
 import json
+import logging
 import re
 import socket
 import struct
@@ -16,6 +17,38 @@ from wazuh.core.common import MAX_SOCKET_BUFFER_SIZE
 from wazuh.core.exception import WazuhInternalError, WazuhError
 
 DATE_FORMAT = re.compile(r'\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}')
+
+logger = logging.getLogger('wazuh')
+
+# A single-quoted SQL string literal, with '' as the escaped quote (the form _substitute_params renders).
+_SQL_LITERAL = re.compile(r"('(?:[^']|'')*')")
+_GROUP_BY = re.compile(r"group by [^\s']+")
+
+
+def _strip_group_by(query: str) -> str:
+    """Remove the GROUP BY clause from a count query, never touching text inside string literals.
+
+    The query carries user-supplied values rendered as literals, so a value whose text looks like
+    `group by <token>` must stay intact: editing it would break the literal's quoting and let the rest of
+    the value be parsed as SQL. Only the first clause found outside literals is removed, with every other
+    occurrence of the same text outside literals.
+
+    Parameters
+    ----------
+    query : str
+        Count query to rewrite.
+
+    Returns
+    -------
+    str
+        Query without the GROUP BY clause.
+    """
+    # re.split with one capturing group alternates text outside literals (even indexes) and literals (odd ones)
+    parts = _SQL_LITERAL.split(query)
+    clause = next((m.group(0) for m in (_GROUP_BY.search(p) for p in parts[::2]) if m), None)
+    if clause is None:
+        return query
+    return ''.join(p if i % 2 else p.replace(clause, '') for i, p in enumerate(parts))
 
 
 class AsyncWazuhDBConnection:
@@ -50,19 +83,19 @@ class AsyncWazuhDBConnection:
         self.close()
 
     async def _send(self, msg, raw=False):
-        """Format and send message to wazuh-db socket without blocking event loop.
+        """Format and send message to wazuh-manager-db socket without blocking event loop.
 
         Parameters
         ----------
         msg : str
-            Message to be sent to wazuh-db.
+            Message to be sent to wazuh-manager-db.
         raw : bool
-            If `True`, the status message from wazuh-db is included in the response.
+            If `True`, the status message from wazuh-manager-db is included in the response.
 
         Returns
         -------
         str, list
-            Result for the request sent to wazuh-db.
+            Result for the request sent to wazuh-manager-db.
         """
         try:
             if None in [self._writer, self._reader]:
@@ -106,7 +139,7 @@ class AsyncWazuhDBConnection:
         Parameters
         ----------
         command : str
-            Command to be executed inside wazuh-db
+            Command to be executed inside wazuh-manager-db
 
         Returns
         -------
@@ -139,7 +172,7 @@ class WazuhDBConnection:
         Parameters
         ----------
         request_slice : int
-            Maximum number of items to request from wazuh-db on the first call.
+            Maximum number of items to request from wazuh-manager-db on the first call.
         """
         self.socket_path = common.WDB_SOCKET
         self.request_slice = request_slice
@@ -159,8 +192,8 @@ class WazuhDBConnection:
         """Check input queries have the correct format
 
         Accepted query formats:
-        - agent 000 sql sql_sentence
-        - global sql sql_sentence
+        - global sql <select ...>
+        - mitre sql <select ...>
 
         Parameters
         ----------
@@ -173,31 +206,22 @@ class WazuhDBConnection:
             Database query not valid.
         """
         query_elements = query.split(" ")
-        sql_first_index = 2 if query_elements[0] == 'agent' else 1
 
         if query_elements[0] == 'mitre':
             input_val_errors = [
-                (query_elements[sql_first_index] == 'sql',
+                (query_elements[1] == 'sql',
                  'Incorrect WDB request type'),
                 (query_elements[2] == 'select',
                  'Wrong SQL query for Mitre database')
             ]
-        elif query_elements[sql_first_index] == 'rootcheck':
-            input_val_errors = [
-                (query_elements[sql_first_index + 1] == 'delete' or query_elements[sql_first_index + 1] == 'save',
-                 'Only "save" or "delete" requests can be sent to WDB')
-            ]
         else:
             input_val_errors = [
-                (query_elements[sql_first_index] == 'sql', "Incorrect WDB request type."),
-                (query_elements[0] == 'agent' or query_elements[0] == 'global' or query_elements[0] == 'task',
+                (query_elements[1] == 'sql', "Incorrect WDB request type."),
+                (query_elements[0] == 'global',
                  "The {} database is not valid".format(query_elements[0])),
-                (query_elements[1].isdigit() if query_elements[0] == 'agent' else True,
-                 "Incorrect agent ID {}".format(query_elements[1])),
-                (query_elements[sql_first_index + 1] == 'select' or query_elements[sql_first_index + 1] == 'delete' or
-                 query_elements[sql_first_index + 1] == 'update', 'Only "select", "delete" or "update" requests can be '
-                                                                  'sent to WDB'),
-                (not ';' in query, "Found a not valid symbol in database query: ;")
+                (query_elements[2] == 'select',
+                 'Only "select" requests can be sent to WDB'),
+                (';' not in query, "Found a not valid symbol in database query: ;")
             ]
 
         for check, error_text in input_val_errors:
@@ -217,7 +241,9 @@ class WazuhDBConnection:
         Raises
         ------
         WazuhInternalError(2009)
-            Pagination error. Response from wazuh-db was over the maximum socket buffer size.
+            Pagination error. Response from wazuh-manager-db was over the maximum socket buffer size.
+        WazuhInternalError(2010)
+            The response header could not be read in full (connection closed/reset by wazuh-manager-db).
         WazuhError(2003)
             Error in wdb request.
 
@@ -232,8 +258,13 @@ class WazuhDBConnection:
         self.__conn.send(packed_msg)
 
         # Get the data size (4 bytes)
-        data = self.__conn.recv(4)
-        data_size = struct.unpack('<I', data[0:4])[0]
+        try:
+            data = self.__conn.recv(4, socket.MSG_WAITALL)
+            if len(data) < 4:
+                raise OSError("Connection closed by wazuh-manager-db while reading the response header")
+            data_size = struct.unpack('<I', data[0:4])[0]
+        except (OSError, struct.error) as e:
+            raise WazuhInternalError(2010, extra_message=e)
 
         data = self._recvall(data_size).decode(encoding='utf-8', errors='ignore').split(" ", 1)
 
@@ -242,7 +273,8 @@ class WazuhDBConnection:
             raise WazuhInternalError(2009)
 
         if data[0] == "err":
-            raise WazuhError(2003, data[1])
+            logger.error(f"wazuh-db returned an error: {data[1]}")
+            raise WazuhError(2003)
         elif raw:
             return data
         else:
@@ -278,7 +310,7 @@ class WazuhDBConnection:
         Parameters
         ----------
         string : str
-            String response from `wazuh-db`. It must be a dumped JSON.
+            String response from `wazuh-manager-db`. It must be a dumped JSON.
 
         Returns
         -------
@@ -323,33 +355,13 @@ class WazuhDBConnection:
 
         return new_query
 
-    def delete_agents_db(self, agents_id: List[str]) -> dict:
-        """Delete agents db through wazuh-db service.
-
-        Parameters
-        ----------
-        agents_id : List[str]
-            List of agents.
-
-        Returns
-        -------
-        dict
-            Dict received from wazuh db in the form: {"agents": {"ID": "MESSAGE"}}, where MESSAGE may be one of the
-            following:
-                - Ok
-                - Invalid agent ID
-                - DB waiting for deletion
-                - DB not found
-        """
-        return self._send(f"wazuhdb remove {' '.join(agents_id)}")
-
     def send(self, query: str, raw: bool = True) -> Union[str, dict]:
         """Send a message to the wdb socket.
 
         Parameters
         ----------
         query : str
-            Query to be executed in wazuh-db.
+            Query to be executed in wazuh-manager-db.
         raw : bool
             Whether to process the response.
 
@@ -360,7 +372,7 @@ class WazuhDBConnection:
         """
         return self._send(query, raw)
 
-    def execute(self, query, count=False, delete=False, update=False):
+    def execute(self, query, count=False):
         """
         Send a SQL query to wdb socket.
         """
@@ -388,48 +400,27 @@ class WazuhDBConnection:
 
         self.__query_input_validation(query_lower)
 
-        # only for delete queries
-        if delete:
-            regex = re.compile(r"\w+ \d+? (sql delete from ([a-z0-9,_ ]+)|\w+ delete$)")
-            if regex.match(query_lower) is None:
-                raise WazuhError(2004, "Delete query is wrong")
-            return self._send(query_lower)
-
-        # only for update queries
-        if update:
-            regex = re.compile(r"\w+ \d+? sql update ([\w\d,*_ ]+) set value = '([\w\d,*_ ]+)' where key (=|like)?"
-                               r" '([a-z0-9,*_%\- ]+)'")
-            if regex.match(query_lower) is None:
-                raise WazuhError(2004, "Update query is wrong")
-            return self._send(query_lower)
-
         # Remove text inside 'where' clause to prevent finding reserved words (offset/count)
         query_without_where = re.sub(r'where \([^()]*\)', 'where ()', query_lower)
 
         # if the query has already a parameter limit / offset, divide using it
         offset = 0
         if re.search(r'offset \d+', query_without_where):
-            offset = int(re.compile(r".* offset (\d+)").match(query_lower).group(1))
+            offset = int(re.compile(r".* offset (\d+)", re.DOTALL).match(query_lower).group(1))
             # Replace offset with a wildcard
             query_lower = ' :offset'.join(query_lower.rsplit((' offset {}'.format(offset)), 1))
 
         if not re.search(r'.?select count\([\w \*]+\)( as [^,]+)? from', query_without_where):
             lim = 0
             if re.search(r'limit \d+', query_without_where):
-                lim = int(re.compile(r".* limit (\d+)").match(query_lower).group(1))
+                lim = int(re.compile(r".* limit (\d+)", re.DOTALL).match(query_lower).group(1))
                 # Replace limit with a wildcard
                 query_lower = ' :limit'.join(query_lower.rsplit((' limit {}'.format(lim)), 1))
 
             regex = re.compile(r"\w+(?: \d*|)? sql select ([A-Z a-z0-9,*_` \.\-%\(\):\']+?) from")
             select = regex.match(query_lower).group(1)
-            gb_regex = re.compile(r"(group by [^\s]+)")
             countq = query_lower.replace(select, "count(*)", 1).replace(":limit", "").replace(":offset", "")
-            try:
-                group_by = gb_regex.search(query_lower)
-                if group_by:
-                    countq = countq.replace(group_by.group(1), '')
-            except IndexError:
-                pass
+            countq = _strip_group_by(countq)
 
             try:
                 total = list(self._send(countq)[0].values())[0]

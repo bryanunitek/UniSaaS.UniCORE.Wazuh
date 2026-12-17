@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -51,8 +51,17 @@ void expect_wfopen(const char * __filename, const char * __modes, FILE *ret);
 
 FILE *__wrap_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode);
 void expect_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode, FILE *ret);
+void expect_w_fopen_nofollow_errno(const char * basedir, const char * filename, const char * mode, FILE *ret, int error);
 FILE *__wrap_w_fopen_vetted_follow(const char * path, const char * mode);
 void expect_w_fopen_vetted_follow(const char * path, const char * mode, FILE *ret);
+
+FILE *__wrap_w_fopen_regular(const char * pathname, const char * mode);
+void expect_w_fopen_regular(const char * pathname, const char * mode, FILE *ret);
+
+#ifdef WIN32
+FILE *__wrap_w_fopen_r(const char * file, const char * mode, BY_HANDLE_FILE_INFORMATION * lpFileInformation);
+void expect_w_fopen_r(const char * file, const char * mode, FILE *ret);
+#endif
 
 char ** __wrap_wreaddir(const char * name);
 
@@ -78,6 +87,8 @@ void expect_mkdir_ex(const char *path, int ret);
 
 int __wrap_w_ref_parent_folder(const char * path);
 
+int __wrap_w_is_bare_filename(const char * filename);
+
 int __wrap_cldir_ex(const char *name);
 
 int __wrap_cldir_ex_ignore(const char *name, const char ** ignore);
@@ -86,6 +97,22 @@ int __wrap_UnmergeFiles(const char *finalpath, const char *optdir, int mode);
 
 #ifdef WIN32
 long long __wrap_get_UTC_modification_time(const char *file_path);
+
+int __wrap_w_win_path_has_link(const char *path, size_t skip);
+
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret);
+
+void expect_w_win_path_has_link_error(const char *path, size_t skip, int error);
+
+struct w_win_file_id_t;
+
+int __wrap_w_win_dir_id(const char *path, struct w_win_file_id_t *id);
+
+/* Succeeds with the given file index, on the same volume for every call. */
+void expect_w_win_dir_id(const char *path, DWORD index, bool reparse);
+
+void expect_w_win_dir_id_error(const char *path, int error);
+
 #endif
 
 char *__wrap_GetRandomNoise();

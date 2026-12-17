@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -6,7 +6,7 @@ import asyncio
 import logging
 import sys
 import time
-from unittest.mock import MagicMock, patch, call
+from unittest.mock import MagicMock, AsyncMock, patch, call
 
 import pytest
 from freezegun import freeze_time
@@ -184,7 +184,6 @@ def test_ac_init():
     assert abstract_client.name == "name"
     assert abstract_client.loop is None
 
-
 def test_ac_connection_result():
     """Check that once an asyncio.Future object is received, a
        first - connection is established if no problems were found, or
@@ -194,68 +193,87 @@ def test_ac_connection_result():
         def close(self):
             pass
 
-    # Check first condition
-    with patch.object(logging.getLogger('wazuh'), "error") as logger_mock:
-        abstract_client.transport = CloseMock()
+    loop = asyncio.new_event_loop()
+    try:
+        # Check first condition
+        with patch.object(logging.getLogger('wazuh'), "error") as logger_mock:
+            abstract_client.transport = CloseMock()
 
-        with patch.object(abstract_client.transport, "close") as close_mock:
-            # Test when the future is set as a result
-            future = asyncio.Future()
-            future.set_result([WazuhClusterError(3020)])
+            with patch.object(abstract_client.transport, "close") as close_mock:
+                # Test when the future is set as a result
+                future = loop.create_future()
+                future.set_result([WazuhClusterError(3020)])
+                abstract_client.connection_result(future)
+                logger_mock.assert_called_once_with(f"Could not connect to master: {str(WazuhClusterError(3020))}.")
+                close_mock.assert_called_once()
+
+                logger_mock.reset_mock()
+                close_mock.reset_mock()
+
+                # Test when the future is set as an exception
+                future = loop.create_future()
+                future.set_exception(WazuhClusterError(3020))
+                abstract_client.connection_result(future)
+                logger_mock.assert_called_once_with(f"Could not connect to master: {str(WazuhClusterError(3020))}.")
+                close_mock.assert_called_once()
+
+        # Check second condition
+        with patch.object(logging.getLogger('wazuh'), "info") as logger_mock:
+            abstract_client.transport = CloseMock()
+            future = loop.create_future()
+            future.set_result(['OK'])
             abstract_client.connection_result(future)
-            logger_mock.assert_called_once_with(f"Could not connect to master: {str(WazuhClusterError(3020))}.")
-            close_mock.assert_called_once()
+            logger_mock.assert_called_once_with("Successfully connected to master.")
+            assert abstract_client.connected is True
 
-            logger_mock.reset_mock()
-            close_mock.reset_mock()
-
-            # Test when the future is set as an exception
-            future = asyncio.Future()
-            future.set_exception(WazuhClusterError(3020))
-            abstract_client.connection_result(future)
-            logger_mock.assert_called_once_with(f"Could not connect to master: {str(WazuhClusterError(3020))}.")
-            close_mock.assert_called_once()
-
-    # Check second condition
-    with patch.object(logging.getLogger('wazuh'), "info") as logger_mock:
-        abstract_client.transport = CloseMock()
-        future = asyncio.Future()
-        future.set_result(['OK'])
-        abstract_client.connection_result(future)
-        logger_mock.assert_called_once_with("Successfully connected to master.")
-        assert abstract_client.connected is True
-
+    finally:
+        loop.close()
 
 @pytest.mark.asyncio
 async def test_ac_connection_made():
     """Check that the process of connection to the manager is correctly performed.
 
-        1. asyncio.gather must call send_request(b'hello', self.client_data) coroutine
-        2. The done_callback of the future returned by asyncio.gatheris set to
-           connection_made inside connection_made
-        3. In connection_result function, a message to the log is written
-           and abstract_client.connected is set to True
-
+    1. Only the protocol preamble is sent when the connection is made
+    2. A hello request is sent with self.client_data once the session is established
+    3. connection_result ends up setting connected=True
     """
 
     async def check_connected(abs_cli):
-        # coroutine to wait for connected set to True
         while not abs_cli.connected:
             await asyncio.sleep(0.01)
 
-    msg = abstract_client.msg_build(b'return', 1, b'ok')
+    # Ensure a clean state (avoid leaking state from other tests)
+    abstract_client.connected = False
+    assert abstract_client.is_connector is True
 
-    with patch.object(abstract_client, 'send_request', return_value=msg) as g_mock:
-        with patch.object(abstract_client.logger, 'info') as log_mock:
-            abstract_client.connection_made(asyncio.Transport())
+    with patch(
+        "wazuh.core.cluster.client.AbstractClient.send_request",
+        new_callable=AsyncMock,
+        return_value=b"ok",
+    ) as g_mock:
+        transport = MagicMock()
+        abstract_client.connection_made(transport)
 
-            # wait that abstract_client.connected is set to True for 10 seconds
-            await asyncio.wait_for(check_connected(abstract_client), 10)
-            g_mock.assert_awaited_once_with(command=b'hello', data=abstract_client.client_data)
+        transport.write.assert_called_once()
+        assert transport.write.call_args[0][0][:5] == client.common.PROTOCOL_MAGIC + b'\x01'
+        g_mock.assert_not_called()
 
-            # check assertions
-            log_mock.assert_called_with("Successfully connected to master.")
-            assert abstract_client.connected is True
+        abstract_client.session_established()
+
+        # wait that abstract_client.connected is set to True for 10 seconds
+        await asyncio.wait_for(check_connected(abstract_client), 10)
+
+        # Verify send_request was triggered with the expected hello payload
+        g_mock.assert_called_once()
+        args, kwargs = g_mock.call_args
+        if kwargs:
+            assert kwargs["command"] == b"hello"
+            assert kwargs["data"] == abstract_client.client_data
+        else:
+            assert args[0] == b"hello"
+            assert args[1] == abstract_client.client_data
+
+        assert abstract_client.connected is True
 
 @patch('wazuh.core.cluster.client.AbstractClient._cancel_all_tasks')
 def test_ac_connection_lost(cancel_tasks_mock):
@@ -289,6 +307,67 @@ def test_ac_connection_lost(cancel_tasks_mock):
                 warning_logger_mock.assert_called_once_with(f"Connection closed by the peer: {reset_exc}. "
                                                             f"Reconnecting...")
                 error_logger_mock.assert_not_called()
+
+@patch('wazuh.core.cluster.client.handshake_closed_count', 0)
+@patch('wazuh.core.cluster.client.AbstractClient._cancel_all_tasks')
+def test_ac_connection_lost_handshake_warning(cancel_tasks_mock):
+    """Check that repeated connections the master closes before the handshake log a throttled warning.
+
+    clusterd builds a new client manager for every reconnection, so every attempt uses a different manager here: the
+    count must survive them.
+    """
+    logger = logging.getLogger('test_ac_connection_lost_handshake_warning')
+
+    def new_handler():
+        with patch("asyncio.get_running_loop"):
+            manager = client.AbstractClientManager(configuration=configuration, cluster_items=cluster_items,
+                                                   performance_test=0, concurrency_test=0, file="", string=0,
+                                                   logger=logger)
+        return client.AbstractClient(loop=None, on_con_lost=FutureMock(), name="name", fernet_key=fernet_key,
+                                     logger=logger, manager=manager, cluster_items=cluster_items)
+
+    def lose_connection(**attributes):
+        handler = new_handler()
+        for name, value in attributes.items():
+            setattr(handler, name, value)
+        handler.connection_lost(exc=None)
+
+    with patch.object(logger, "warning") as warning_mock, patch.object(logger, "info"):
+        for _ in range(client.HANDSHAKE_CLOSED_FIRST_WARNING - 1):
+            lose_connection()
+        warning_mock.assert_not_called()
+
+        lose_connection()
+        warning_mock.assert_called_once()
+        assert f"{client.HANDSHAKE_CLOSED_FIRST_WARNING} times in a row" in warning_mock.call_args[0][0]
+        assert "cluster key" in warning_mock.call_args[0][0]
+
+        # Throttled: the next warning comes HANDSHAKE_CLOSED_WARNING_EVERY attempts later.
+        warning_mock.reset_mock()
+        for _ in range(client.HANDSHAKE_CLOSED_WARNING_EVERY - 1):
+            lose_connection()
+        warning_mock.assert_not_called()
+        lose_connection()
+        warning_mock.assert_called_once()
+
+        # Closed after the handshake, or by this node with its reason already logged: not counted.
+        count = client.handshake_closed_count
+        lose_connection(connected=True)
+        lose_connection(close_reason_logged=True)
+        assert client.handshake_closed_count == count
+
+    # A successful handshake, on yet another manager, resets the count.
+    handler = new_handler()
+    loop = asyncio.new_event_loop()
+    try:
+        future = loop.create_future()
+        future.set_result(['OK'])
+        with patch.object(logger, "info"):
+            handler.connection_result(future)
+    finally:
+        loop.close()
+    assert client.handshake_closed_count == 0
+
 
 def test_ac_cancel_all_tasks():
     """Check whether all tasks and connections are being properly closed."""

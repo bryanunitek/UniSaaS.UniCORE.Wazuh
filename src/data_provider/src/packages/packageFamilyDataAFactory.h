@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * December 14, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,7 +14,6 @@
 #include <memory>
 #include "json.hpp"
 #include "packageMac.h"
-#include "packageSolaris.h"
 #include "sharedDefs.h"
 
 template <OSPlatformType osType>
@@ -50,16 +48,6 @@ class FactoryPackageFamilyCreator<OSPlatformType::BSDBASED> final
         static std::shared_ptr<IPackage> create(const std::pair<SQLite::IStatement&, const int>& ctx)
         {
             return FactoryBSDPackage::create(ctx);
-        }
-};
-
-template <>
-class FactoryPackageFamilyCreator<OSPlatformType::SOLARIS> final
-{
-    public:
-        static std::shared_ptr<IPackage> create(const std::shared_ptr<IPackageWrapper>& packageWrapper)
-        {
-            return FactorySolarisPackage::create(packageWrapper);
         }
 };
 

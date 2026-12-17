@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -7,10 +7,9 @@ copyright: Copyright (C) 2015-2024, Wazuh Inc.
 
 type: integration
 
-brief: These tests will check if the 'remote enrollment' option of the 'wazuh-authd' daemon
-       settings is working properly. The 'wazuh-authd' daemon can automatically add
+brief: These tests will check if the 'remote enrollment' option of the 'wazuh-manager-authd' daemon
+       settings is working properly. The 'wazuh-manager-authd' daemon can automatically add
        a Wazuh agent to a Wazuh manager and provide the key to the agent.
-       It is used along with the 'agent-auth' application.
 
 components:
     - authd
@@ -19,9 +18,9 @@ targets:
     - manager
 
 daemons:
-    - wazuh-authd
-    - wazuh-db
-    - wazuh-modulesd
+    - wazuh-manager-authd
+    - wazuh-manager-db
+    - wazuh-manager-modulesd
 
 os_platform:
     - linux
@@ -44,13 +43,14 @@ tags:
     - enrollment
 '''
 import pytest
+import socket
+import time
 from pathlib import Path
 
 from wazuh_testing.constants.paths.logs import WAZUH_LOG_PATH
 from wazuh_testing.constants.ports import DEFAULT_SSL_CLUSTER_PORT
 from wazuh_testing.utils import callbacks
 from wazuh_testing.modules.authd import PREFIX
-from wazuh_testing.utils.sockets import wait_for_tcp_port
 from wazuh_testing.tools.socket_controller import SocketController
 from wazuh_testing.tools.monitors import file_monitor
 from wazuh_testing.constants.ports import DEFAULT_SSL_REMOTE_ENROLLMENT_PORT
@@ -71,9 +71,9 @@ test_configuration, test_metadata, test_cases_ids = get_test_cases_data(test_cas
 test_configuration = load_configuration_template(test_configuration_path, test_configuration, test_metadata)
 
 # Variables
-receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'SSL_TLSv1_2')]
+receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'ssl_tls')]
 
-monitored_sockets_params = [(MODULES_DAEMON, None, True), (WAZUH_DB_DAEMON, None, True), (AUTHD_DAEMON, None, True)]
+monitored_sockets_params = [(WAZUH_DB_DAEMON, None, True), (MODULES_DAEMON, None, True), (AUTHD_DAEMON, None, True)]
 
 receiver_sockets, monitored_sockets = None, None  # Set in the fixtures
 
@@ -88,18 +88,44 @@ AGENT_NAME = 'test_agent'
 INPUT_MESSAGE = "OSSEC A:'{}_{}'\n"
 
 
+def wait_for_tcp_port(port, host='localhost', timeout=30, interval=0.5):
+    """Wait until a TCP port accepts connections.
+
+    A daemon can log that it started before it binds its port, so the log line alone is not a
+    reliable readiness signal right after a restart.
+
+    Args:
+        port (int): Port to connect to.
+        host (str): Host to connect to. Default `localhost`.
+        timeout (int): Max seconds to wait for the port to accept connections.
+        interval (float): Seconds between attempts.
+
+    Returns:
+        bool: True if the port accepted a connection before the timeout, False otherwise.
+    """
+    end_time = time.time() + timeout
+    while time.time() < end_time:
+        try:
+            with socket.create_connection((host, int(port)), timeout=1):
+                return True
+        except OSError:
+            time.sleep(interval)
+
+    return False
+
+
 @pytest.mark.parametrize('test_configuration,test_metadata', zip(test_configuration, test_metadata), ids=test_cases_ids)
 def test_remote_enrollment(test_configuration, test_metadata, set_wazuh_configuration,
                            truncate_monitored_files, daemons_handler):
     '''
     description:
-        Checks if the 'wazuh-authd' daemon remote enrollment is enabled/disabled according
+        Checks if the 'wazuh-manager-authd' daemon remote enrollment is enabled/disabled according
         to the configuration. By default, remote enrollment is enabled. When disabled,
         the 'authd' 'TLS' port (1515 by default) won't be listening to new connections,
         but requests to the local socket will still be attended.
 
     wazuh_min_version:
-        4.2.0
+        5.0.0
 
     tier: 0
 
@@ -130,7 +156,7 @@ def test_remote_enrollment(test_configuration, test_metadata, set_wazuh_configur
         to be made, and the expected result.
 
     expected_output:
-        - r'Accepting connections on port 1515. No password required.' (When the 'wazuh-authd' daemon)
+        - r'Accepting connections on port 1515. No password required.' (When the 'wazuh-manager-authd' daemon)
         - r'OSSEC K:' (When the agent has enrolled in the manager)
         - r'.*Port 1515 was set as disabled.*' (When remote enrollment is disabled)
         - r'ERROR: Cannot communicate with the master'
@@ -152,17 +178,16 @@ def test_remote_enrollment(test_configuration, test_metadata, set_wazuh_configur
         expected_log = ".*Port 1515 was set as disabled.*"
         expectation = pytest.raises(ConnectionRefusedError)
 
-    matched_line = file_monitor.FileMonitor(WAZUH_LOG_PATH).start(timeout=30,
-                                     callback=callbacks.generate_callback(f'{PREFIX}{expected_log}'),
-                                     return_matched_line=True)
-    assert matched_line, f"Expected log '{expected_log}' was not found before opening the enrollment socket"
+    log_monitor = file_monitor.FileMonitor(WAZUH_LOG_PATH)
+    log_monitor.start(timeout=30, callback=callbacks.generate_callback(f'{PREFIX}{expected_log}'))
+    assert log_monitor.callback_result, f'Expected log not found: {expected_log}'
     with expectation:
-        ssl_socket = SocketController(remote_enrollment_address, family='AF_INET', connection_protocol='SSL_TLSv1_2')
+        ssl_socket = SocketController(remote_enrollment_address, family='AF_INET', connection_protocol='ssl_tls')
 
         ssl_socket.open()
 
         if test_metadata['node_type'] == 'worker':
-            expected_answer = 'ERROR: Cannot comunicate with master'
+            expected_answer = 'ERROR: Cannot communicate with master'
         global AGENT_ID
         ssl_socket.send(INPUT_MESSAGE.format(AGENT_NAME, AGENT_ID), size=False)
         AGENT_ID = AGENT_ID + 1

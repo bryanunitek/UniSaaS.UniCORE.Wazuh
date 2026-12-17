@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -59,6 +59,48 @@ asyncio.set_event_loop_policy(EventLoopPolicy())
 loop = new_event_loop()
 
 
+class ConnectorHandler(cluster_common.Handler):
+    """Handler on the side that opens the connection."""
+    is_connector = True
+
+
+def established(handler):
+    """Complete the handler's handshake against a random peer nonce, without any transport."""
+    handler.local_nonce = os.urandom(cluster_common.SESSION_NONCE_SIZE)
+    handler._establish_session(os.urandom(cluster_common.SESSION_NONCE_SIZE))
+    return handler
+
+
+def wire(handler):
+    """Attach a mock transport to the handler and return the list collecting every write."""
+    written = []
+    handler.transport = MagicMock()
+    handler.transport.write.side_effect = lambda data: written.append(bytes(data))
+    handler.logger = MagicMock()
+    return written
+
+
+def connected_pair():
+    """Return a connector and an acceptor whose handshake completed through their real preambles.
+
+    The acceptor dispatches into its 'received' list instead of processing requests.
+    """
+    connector, acceptor = ConnectorHandler(fernet_key, cluster_items), cluster_common.Handler(fernet_key, cluster_items)
+    connector.sent, acceptor.sent = wire(connector), wire(acceptor)
+    acceptor.received = []
+    acceptor.dispatch = lambda command, counter, payload: acceptor.received.append((command, counter, payload))
+    connector.start_session()
+    acceptor.start_session()
+    connector.data_received(acceptor.sent.pop())
+    acceptor.data_received(connector.sent.pop())
+    return connector, acceptor
+
+
+def frames(handler, command, counter, data):
+    """Build a message with the handler and return its frames as one byte string."""
+    return b''.join(bytes(frame) for frame in handler.msg_build(command, counter, data))
+
+
 # Test Response class methods
 
 @pytest.mark.asyncio
@@ -108,6 +150,7 @@ def test_inbuffer_init():
     assert in_buffer.cmd == ""
     assert in_buffer.flag_divided == b""
     assert in_buffer.payload == bytearray(bytearray(in_buffer.total))
+    assert in_buffer.header_received is False
 
 
 def test_inbuffer_init_ko():
@@ -127,6 +170,7 @@ def test_inbuffer_get_info_from_header(unpack_mock):
 
     assert in_buffer.counter == 0
     assert in_buffer.total == 2048
+    assert in_buffer.header_received is True
     # Test how the first part of the command is being taken as the command, while the second corresponds to the value.
     # If the flag value is the same as divide_flag, we will forward this value to the flag_divided attribute.
     assert in_buffer.cmd == b"pw"
@@ -527,7 +571,10 @@ def test_handler_init():
         assert handler.in_file == {}
         assert handler.in_str == {}
         assert handler.request_chunk == 5242880
-        assert handler.my_fernet is None
+        assert handler.cluster_key is None
+        assert handler.local_nonce is None
+        assert handler.send_fernet is None and handler.recv_fernet is None
+        assert handler.send_seq == handler.recv_seq == 0
         assert handler.logger == logging.getLogger("wazuh")
         assert handler.tag == "Handler"
         assert handler.cluster_items == cluster_items
@@ -535,8 +582,10 @@ def test_handler_init():
         assert handler.interrupted_tasks == set()
         assert cv.get() == handler.tag
 
-    # Check other logger and my_fernet behaviors
-    assert isinstance(cluster_common.Handler(fernet_key, cluster_items).my_fernet, cryptography.fernet.Fernet)
+    # Check other logger and key behaviors: no session key exists before the handshake
+    keyed = cluster_common.Handler(fernet_key, cluster_items)
+    assert keyed.cluster_key == fernet_key.encode()
+    assert keyed.send_fernet is None and keyed.recv_fernet is None
     assert isinstance(cluster_common.Handler(None, cluster_items, logger=LoggerMock()).logger, LoggerMock)
 
 
@@ -560,7 +609,7 @@ def test_handler_next_counter():
 @patch('struct.pack', return_value=b"v1")
 def test_handler_msg_build_ok(pack_mock):
     """Test if a message is being built with the right header and payload."""
-    handler = cluster_common.Handler(fernet_key, cluster_items)
+    handler = established(cluster_common.Handler(fernet_key, cluster_items))
 
     # Test first if
     assert isinstance(handler.msg_build(b"command", 12345, b"data"), list)
@@ -573,7 +622,10 @@ def test_handler_msg_build_ok(pack_mock):
     assert isinstance(handler.msg_build(b"command", 12345, b"000000000000000000000"), list)
     assert isinstance(handler.msg_build(b"command", 12345, b"data")[0], bytearray)
 
-    assert pack_mock.call_count == 10
+    # One sealed header per message plus one header per frame: 2 + 2 + (1 + 7 divided frames) + 2
+    assert pack_mock.call_count == 14
+    # Every built message consumes one sequence number
+    assert handler.send_seq == 4
 
 
 def test_handler_msg_build_ko():
@@ -597,10 +649,24 @@ def test_handler_msg_parse():
     assert handler.msg_parse() is True
 
     # Test nested else
-    handler.in_msg.received = 1
+    assert handler.in_msg.header_received is True
     handler.in_buffer = b"command"
     assert len(handler.in_buffer) < handler.header_len
     assert handler.msg_parse() is True
+
+
+def test_handler_msg_parse_header_at_read_boundary():
+    """Payload bytes that arrive after a read ending exactly at the header are taken as payload, not as a header."""
+    handler = cluster_common.Handler(None, cluster_items)
+    payload = b"P" * (handler.header_len + 5)
+    message = struct.pack(handler.header_format, 1, len(payload), b"echo -------") + payload
+
+    with patch.object(handler, 'dispatch') as dispatch_mock:
+        handler.data_received(message[:handler.header_len])
+        assert handler.in_msg.header_received is True and handler.in_msg.received == 0
+        handler.data_received(message[handler.header_len:])
+
+        dispatch_mock.assert_called_once_with(b"echo", 1, payload)
 
 
 def test_handler_get_messages_ok():
@@ -608,7 +674,7 @@ def test_handler_get_messages_ok():
     handler = cluster_common.Handler(fernet_key, cluster_items)
     yield_value = None
 
-    with patch('cryptography.fernet.Fernet.decrypt', return_value="decrypted payload"):
+    with patch('wazuh.core.cluster.common.Handler._open', return_value="decrypted payload"):
         with patch('wazuh.core.cluster.common.Handler.msg_parse', return_value=True) as handler_mock:
 
             # Test if
@@ -629,7 +695,7 @@ def test_handler_get_messages_ok():
 @patch('cryptography.fernet.Fernet.decrypt', side_effect=cryptography.fernet.InvalidToken)
 def test_handler_get_messages_ko(decrypt_mock, msg_parse_mock):
     """Test whether the exception were correctly raised."""
-    handler = cluster_common.Handler(fernet_key, cluster_items)
+    handler = established(cluster_common.Handler(fernet_key, cluster_items))
 
     with pytest.raises(exception.WazuhClusterError, match=r'.* 3025 .*'):
         handler.in_msg.total = 0
@@ -685,7 +751,7 @@ def test_handler_data_received_max_concurrent_divided_msgs():
     Validate that error 3051 is raised if the maximum number of
     concurrent divided messages is exceeded (DoS mitigation).
     """
-    handler = cluster_common.Handler(fernet_key, cluster_items)
+    handler = established(cluster_common.Handler(fernet_key, cluster_items))
 
     handler.div_msg_box = {i: b"data" for i in range(cluster_common.MAX_CONCURRENT_DIVIDED_MSGS)}
     handler.logger = MagicMock()
@@ -701,7 +767,7 @@ def test_handler_data_received_payload_limit_warning():
     Validate that if accumulating fragments exceeds MAX_TOTAL_SIZE,
     a warning is logged and the connection is closed (Error 3050).
     """
-    handler = cluster_common.Handler(fernet_key, cluster_items)
+    handler = established(cluster_common.Handler(fernet_key, cluster_items))
     handler.transport = MagicMock()
     handler.logger = MagicMock()
 
@@ -819,11 +885,25 @@ async def test_handler_update_chunks_wdb(send_request_mock):
                                                                                'generic_errors': ['ERR'],
                                                                                'time_spent': 6,
                                                                                'total_updated': 0, 'updated_chunks': 2}
-                    logger_debug_mock.assert_has_calls([call('2/5 chunks updated in wazuh-db in 6.000s.')])
+                    logger_debug_mock.assert_has_calls([call('2/5 chunks updated in wazuh-manager-db in 6.000s.')])
                     logger_debug2_mock.assert_has_calls([call('Chunk 1/5: 0'), call('Chunk 2/5: 1')])
                     logger_error_mock.assert_has_calls([call('other1'), call('other2'),
                                                         call('Wazuh-db response for chunk 1/5 was not "ok": 0'),
                                                         call('Wazuh-db response for chunk 2/5 was not "ok": 1')])
+
+    # Test chunk errors logged with debug level when 'chunk_errors_as_debug' is enabled
+    with patch('wazuh.core.cluster.common.send_data_to_wdb', new_callable=AsyncMock) as send_data_to_wdb_mock:
+        with patch.object(LoggerMock, "debug") as logger_debug_mock:
+            with patch.object(LoggerMock, "error") as logger_error_mock:
+                send_data_to_wdb_mock.return_value = {
+                    'updated_chunks': 2, 'time_spent': 6,
+                    'error_messages': {'chunks': [[0, 0], [1, 1]], 'others': ['other1']}}
+                await handler.update_chunks_wdb(
+                    data={'chunks': [0, 1, 2, 3, 4]}, info_type='agent-groups', logger=logger,
+                    error_command=b'ERROR', timeout=10, chunk_errors_as_debug=True)
+                logger_debug_mock.assert_has_calls([call('Wazuh-db response for chunk 1/5 was not "ok": 0'),
+                                                    call('Wazuh-db response for chunk 2/5 was not "ok": 1')])
+                logger_error_mock.assert_called_once_with('other1')
 
     # Test Exception
     send_request_mock.reset_mock()
@@ -1042,7 +1122,7 @@ async def test_handler_forward_sendsync_response_ko(exception, expected_error):
 
 def test_handler_data_received_ok():
     """Test if the data received from other peers is being properly handled."""
-    handler = cluster_common.Handler(fernet_key, cluster_items)
+    handler = established(cluster_common.Handler(fernet_key, cluster_items))
 
     # Test first if
     with patch('wazuh.core.cluster.common.Handler.get_messages', return_value=[(b"bytes1", 123, b"bytes2", b"d")]):
@@ -1051,13 +1131,13 @@ def test_handler_data_received_ok():
         assert handler.div_msg_box[123] == b'bytes2'
 
         # Test except
-        handler.div_msg_box = {123: b"bytes"}
+        handler.div_msg_box = {123: bytearray(b"bytes")}
         handler.data_received(b"message")
         assert handler.div_msg_box[123] == b'bytesbytes2'
 
     # Test first else and first nested if
     with patch('wazuh.core.cluster.common.Handler.get_messages', return_value=[(b"bytes1", 123, b"bytes2", b"bytes3")]):
-        with patch('cryptography.fernet.Fernet.decrypt', return_value="decrypted payload"):
+        with patch('wazuh.core.cluster.common.Handler._open', return_value="decrypted payload"):
             # Test second nested if and the else inside of it
             with patch('asyncio.WriteTransport.write') as write_mock:
                 handler.box = {123: asyncio.WriteTransport}
@@ -1076,14 +1156,303 @@ def test_handler_data_received_ok():
 
 
 def test_handler_data_received_ko():
-    """Test the 'data_received' function exceptions."""
-    handler = cluster_common.Handler(fernet_key, cluster_items)
+    """Test that a message failing decryption closes the connection instead of being dispatched."""
+    handler = established(cluster_common.Handler(fernet_key, cluster_items))
+    wire(handler)
 
     with patch('wazuh.core.cluster.common.Handler.get_messages', return_value=[(b"bytes1", 123, b"bytes2", b"bytes3")]):
         with patch('cryptography.fernet.Fernet.decrypt', side_effect=cryptography.fernet.InvalidToken):
-            with pytest.raises(exception.WazuhClusterError, match=r'.* 3025 .*'):
-                handler.div_msg_box = {123: b"bytes"}
+            with patch('wazuh.core.cluster.common.Handler.dispatch') as dispatch_mock:
+                handler.div_msg_box = {123: bytearray(b"bytes")}
                 handler.data_received(b"message")
+
+                dispatch_mock.assert_not_called()
+                handler.transport.close.assert_called_once()
+                assert '3025' in handler.logger.error.call_args[0][0]
+                # The reason is logged here, so the server's connection_lost does not log a second line.
+                assert handler.close_reason_logged
+
+    # Any other cluster error is still propagated
+    with patch('wazuh.core.cluster.common.Handler.get_messages',
+               side_effect=exception.WazuhClusterError(3024)):
+        with pytest.raises(exception.WazuhClusterError, match=r'.* 3024 .*'):
+            handler.data_received(b"message")
+
+
+# Test the session protocol (docs/ref/security/cluster-model.md, "Transport Protection")
+
+def test_handler_start_session_sends_preamble():
+    """A keyed handler opens with its preamble and waits; a handler without key is established right away."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+    written = wire(handler)
+    with patch.object(handler, 'session_established') as established_mock:
+        handler.start_session()
+        established_mock.assert_not_called()
+
+    assert written == [struct.pack(cluster_common.PREAMBLE_FORMAT, b'WZCP', 1, handler.local_nonce)]
+    assert len(written[0]) == cluster_common.PREAMBLE_SIZE == 37
+
+    local = cluster_common.Handler('', cluster_items)
+    written = wire(local)
+    with patch.object(local, 'session_established') as established_mock:
+        local.start_session()
+        established_mock.assert_called_once_with()
+    assert written == []
+    assert local.local_nonce is None
+
+
+def test_handler_session_round_trip():
+    """Messages of both directions, including divided ones, are delivered in order after the handshake."""
+    connector, acceptor = connected_pair()
+    assert connector.send_fernet is not None and acceptor.recv_fernet is not None
+
+    # Commands whose header form differs from the name: trailing space, and the full 11 bytes
+    acceptor.data_received(frames(connector, b'hello', 7, b'worker1'))
+    acceptor.data_received(frames(connector, b'ok-m ', 8, b'pong'))
+    acceptor.data_received(frames(connector, b'syn_i_w_m_e', 9, b'x'))
+
+    # A divided message, fed one byte at a time: every frame header ends at a read boundary
+    connector.request_chunk = acceptor.request_chunk = 64
+    divided = frames(connector, b'sendsync', 10, b'B' * 500)
+    assert len(divided) > connector.request_chunk
+    for byte in divided:
+        acceptor.data_received(bytes([byte]))
+
+    assert acceptor.received == [(b'hello', 7, b'worker1'), (b'ok-m', 8, b'pong'), (b'syn_i_w_m_e', 9, b'x'),
+                                 (b'sendsync', 10, b'B' * 500)]
+    assert connector.send_seq == acceptor.recv_seq == 4
+
+    # The other direction uses its own key and sequence
+    connector.received = []
+    connector.dispatch = lambda command, counter, payload: connector.received.append((command, counter, payload))
+    connector.data_received(frames(acceptor, b'dapi', 3, b'request'))
+    assert connector.received == [(b'dapi', 3, b'request')]
+    acceptor.transport.close.assert_not_called()
+    connector.transport.close.assert_not_called()
+
+
+def test_handler_session_divided_before_handshake_refused():
+    """A divided message from a peer that has not proven the key is refused at its first frame header."""
+    connector, acceptor = connected_pair()
+    connector.request_chunk = acceptor.request_chunk = 64
+    divided = frames(connector, b'sendsync', 10, b'B' * 500)
+
+    # Header of the first frame only: nothing of its payload has to arrive to be refused
+    acceptor.data_received(divided[:acceptor.header_len])
+
+    acceptor.transport.close.assert_called_once()
+    assert '3063' in acceptor.logger.error.call_args[0][0]
+    assert acceptor.div_msg_box == {}
+    assert acceptor.received == []
+
+
+def test_handler_session_large_undivided_before_handshake_refused():
+    """A non-divided frame larger than a chunk, before the key is proven, is refused at its header: an
+    unauthenticated peer cannot make the event loop buffer and decrypt a single large frame."""
+    connector, acceptor = connected_pair()
+    assert acceptor.recv_seq == 0
+
+    header = struct.pack(acceptor.header_format, 8, cluster_common.MAX_CHUNK_SIZE + 1,
+                         b'sendsync'.ljust(acceptor.cmd_len))
+    acceptor.data_received(header)
+
+    acceptor.transport.close.assert_called_once()
+    assert '3063' in acceptor.logger.error.call_args[0][0]
+    assert acceptor.div_msg_box == {}
+    assert acceptor.received == []
+
+
+def test_handler_session_divided_chunk_too_large_refused():
+    """After the handshake, a divided frame declaring more than MAX_CHUNK_SIZE is refused at its header."""
+    connector, acceptor = connected_pair()
+    acceptor.data_received(frames(connector, b'hello', 7, b'worker1'))
+    assert acceptor.recv_seq == 1
+
+    header = struct.pack(acceptor.header_format, 8, cluster_common.MAX_CHUNK_SIZE + 1,
+                         b'sendsync --' + cluster_common.InBuffer.divide_flag)
+    acceptor.data_received(header)
+
+    acceptor.transport.close.assert_called_once()
+    assert '3063' in acceptor.logger.error.call_args[0][0]
+    assert acceptor.div_msg_box == {}
+
+
+def test_handler_session_divided_accumulated_in_place():
+    """The chunks of a divided message are appended to one buffer, not copied into a new one per chunk."""
+    connector, acceptor = connected_pair()
+    acceptor.data_received(frames(connector, b'hello', 7, b'worker1'))
+    connector.request_chunk = acceptor.request_chunk = 64
+    divided = frames(connector, b'sendsync', 10, b'B' * 500)
+    frame_len = connector.request_chunk
+
+    acceptor.data_received(divided[:frame_len])
+    buffer = acceptor.div_msg_box[10]
+    assert isinstance(buffer, bytearray)
+    acceptor.data_received(divided[frame_len:2 * frame_len])
+    assert acceptor.div_msg_box[10] is buffer
+
+    acceptor.data_received(divided[2 * frame_len:])
+    assert acceptor.received[-1] == (b'sendsync', 10, b'B' * 500)
+    assert acceptor.div_msg_box == {}
+
+
+def test_handler_session_preamble_split_across_reads():
+    """A preamble and the first frame may arrive in any split of reads."""
+    connector, acceptor = ConnectorHandler(fernet_key, cluster_items), cluster_common.Handler(fernet_key, cluster_items)
+    wire(connector)
+    acceptor_sent = wire(acceptor)
+    acceptor.received = []
+    acceptor.dispatch = lambda command, counter, payload: acceptor.received.append((command, counter, payload))
+    connector.start_session()
+    acceptor.start_session()
+    connector.data_received(acceptor_sent.pop())
+    preamble = bytes(connector.transport.write.call_args_list[0][0][0])
+
+    stream = preamble + frames(connector, b'echo', 1, b'ping')
+    acceptor.data_received(stream[:10])
+    assert acceptor.recv_fernet is None
+    acceptor.data_received(stream[10:40])
+    acceptor.data_received(stream[40:])
+    assert acceptor.received == [(b'echo', 1, b'ping')]
+
+
+@pytest.mark.parametrize('preamble', [
+    struct.pack(cluster_common.PREAMBLE_FORMAT, b'XXXX', 1, bytes(32)),
+    struct.pack(cluster_common.PREAMBLE_FORMAT, b'WZCP', 2, bytes(32)),
+    # A peer that speaks the previous protocol starts with a frame header instead of a preamble
+    struct.pack('!2I12s', 1, 200, b'hello ------') + b'A' * 17,
+])
+def test_handler_session_rejects_unknown_preamble(preamble):
+    """A wrong magic or version closes the connection with 3063 before any frame is parsed."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+    wire(handler)
+    handler.start_session()
+    with patch.object(handler, 'dispatch') as dispatch_mock:
+        handler.data_received(preamble)
+
+    dispatch_mock.assert_not_called()
+    handler.transport.close.assert_called_once()
+    assert '3063' in handler.logger.error.call_args[0][0]
+    assert handler.recv_fernet is None
+
+
+def test_handler_session_rejects_cross_connection_replay():
+    """Frames captured from one connection do not decrypt on another one."""
+    connector, _ = connected_pair()
+    captured = frames(connector, b'hello', 1, b'worker1') + frames(connector, b'dapi', 2, b'delete agents')
+
+    _, acceptor = connected_pair()
+    acceptor.data_received(captured)
+
+    assert acceptor.received == []
+    acceptor.transport.close.assert_called_once()
+    assert '3025' in acceptor.logger.error.call_args[0][0]
+
+
+def test_handler_session_rejects_replay_within_connection():
+    """Delivering a frame a second time on the same connection fails the sequence check."""
+    connector, acceptor = connected_pair()
+    message = frames(connector, b'dapi', 2, b'delete agents')
+    acceptor.data_received(message)
+    acceptor.data_received(message)
+
+    assert acceptor.received == [(b'dapi', 2, b'delete agents')]
+    acceptor.transport.close.assert_called_once()
+    assert '3064' in acceptor.logger.error.call_args[0][0]
+
+
+def test_handler_session_rejects_reordering():
+    """A message delivered before the previous one fails the sequence check."""
+    connector, acceptor = connected_pair()
+    frames(connector, b'echo', 1, b'first')  # built (sequence 0) but never delivered
+    second = frames(connector, b'echo', 2, b'second')
+    acceptor.data_received(second)
+
+    assert acceptor.received == []
+    assert 'expected message 0, got 1' in acceptor.logger.error.call_args[0][0]
+
+
+def test_handler_session_rejects_reflection():
+    """A frame sent back to its sender does not decrypt, because each direction has its own key."""
+    connector, acceptor = connected_pair()
+    acceptor.data_received(frames(acceptor, b'dapi', 5, b'request'))
+
+    assert acceptor.received == []
+    assert '3025' in acceptor.logger.error.call_args[0][0]
+
+
+@pytest.mark.parametrize('header', [
+    struct.pack('!2I12s', 2, 0, b'sendsync ---'),   # relabelled command
+    struct.pack('!2I12s', 99, 0, b'dapi -------'),  # relabelled counter
+])
+def test_handler_session_rejects_relabelled_header(header):
+    """A valid token under another command or counter fails the sealed header check."""
+    connector, acceptor = connected_pair()
+    original = frames(connector, b'dapi', 2, b'request')
+    token = original[connector.header_len:]
+    relabelled = header[:4] + struct.pack('!I', len(token)) + header[8:] + token
+
+    acceptor.data_received(relabelled)
+
+    assert acceptor.received == []
+    acceptor.transport.close.assert_called_once()
+    assert 'header does not match the sealed header' in acceptor.logger.error.call_args[0][0]
+
+
+def test_handler_session_rejects_truncated_sealed_header():
+    """A token whose plaintext is shorter than the sealed header is rejected."""
+    connector, acceptor = connected_pair()
+    token = connector.send_fernet.encrypt(b'short')
+
+    with pytest.raises(exception.WazuhClusterError, match=r'.* 3064 .*'):
+        acceptor._open(token, 1, b'echo')
+
+
+def test_handler_session_not_established():
+    """A keyed handler neither builds nor opens a message before the handshake completes."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+    with pytest.raises(exception.WazuhClusterError, match=r'.* 3063 .*'):
+        handler.msg_build(b'hello', 1, b'worker1')
+    with pytest.raises(exception.WazuhClusterError, match=r'.* 3063 .*'):
+        handler._open(b'token', 1, b'hello')
+    # A peer preamble cannot be accepted before ours is sent
+    with pytest.raises(exception.WazuhClusterError, match=r'.* 3063 .*'):
+        handler._establish_session(bytes(32))
+
+
+def test_handler_session_failed_build_keeps_sequence():
+    """A message whose frames could not be built does not consume a sequence number."""
+    connector, acceptor = connected_pair()
+    with patch('wazuh.core.cluster.common.bytearray', side_effect=MemoryError, create=True):
+        with pytest.raises(MemoryError):
+            connector.msg_build(b'echo', 1, b'lost')
+    assert connector.send_seq == 0
+
+    acceptor.data_received(frames(connector, b'echo', 2, b'kept'))
+    assert acceptor.received == [(b'echo', 2, b'kept')]
+
+
+def test_handler_session_keys_are_per_connection_and_direction():
+    """Both ends derive the same keys for one connection; every connection and direction differs."""
+    first_connector, first_acceptor = connected_pair()
+    second_connector, _ = connected_pair()
+
+    token = first_connector.send_fernet.encrypt(b'x')
+    assert first_acceptor.recv_fernet.decrypt(token) == b'x'
+    for other in (first_connector.recv_fernet, second_connector.send_fernet):
+        with pytest.raises(cryptography.fernet.InvalidToken):
+            other.decrypt(token)
+
+
+def test_handler_without_key_stays_plaintext():
+    """The local socket handler sends and parses frames with no preamble and no encryption."""
+    sender, receiver = cluster_common.Handler('', cluster_items), cluster_common.Handler(None, cluster_items)
+    message = frames(sender, b'dapi', 4, b'{"f": 1}')
+    assert message.endswith(b'{"f": 1}')
+
+    with patch.object(receiver, 'dispatch') as dispatch_mock:
+        receiver.data_received(message)
+        dispatch_mock.assert_called_once_with(b'dapi', 4, b'{"f": 1}')
 
 
 @patch('wazuh.core.cluster.common.Handler.msg_build', return_value=["msg"])
@@ -1205,7 +1574,7 @@ def test_handler_receive_file_rejects_invalid_and_disallowed_paths():
     handler = cluster_common.Handler(fernet_key, cluster_items)
 
     # Disallowed path (attempt to write into /etc)
-    assert handler.receive_file(b"/etc/ossec.conf") == (b"err", b"Write path not allowed")
+    assert handler.receive_file(b"/etc/wazuh-manager.conf") == (b"err", b"Write path not allowed")
 
 
 def test_handler_update_file():
@@ -1806,7 +2175,7 @@ async def test_sync_wazuh_db_retrieve_information(socket_mock):
         with patch.object(sync_object.logger, 'error') as logger_error_mock:
             assert await sync_object.retrieve_information() == []
             logger_error_mock.assert_called_with(
-                'Could not obtain data from wazuh-db: Error 1000 - Wazuh Internal Error')
+                'Could not obtain data from wazuh-manager-db: Error 1000 - Wazuh Internal Error')
 
 
 @patch('wazuh.core.wdb_http.WazuhDBHTTPClient')
@@ -1840,7 +2209,7 @@ async def test_sync_wazuh_db_retrieve_agents_information_ko():
         with patch.object(sync_object.logger, 'error') as logger_error_mock:
             assert await sync_object.retrieve_agents_information() is None
             logger_error_mock.assert_called_with(
-                'Could not obtain data from wazuh-db: Error 1000 - Wazuh Internal Error')
+                'Could not obtain data from wazuh-manager-db: Error 1000 - Wazuh Internal Error')
 
 
 @pytest.mark.asyncio
@@ -1911,6 +2280,21 @@ def test_end_sending_agent_information(perf_counter_mock, json_loads_mock):
                 ) == (b'ok', b'Thanks')
             logger_error_mock.assert_called_once_with(
                 "Finished in 0.000s. Updated 10 chunks. There were 5 chunks with errors: error")
+
+        # A peer that keeps and retries the rejected chunks reports progress, not a failure.
+        with patch.object(logger, "info") as logger_info_mock:
+            with patch.object(logger, "error") as logger_error_mock:
+                json_loads_mock.return_value = {"updated_chunks": 10, "error_messages": "error",
+                                                "retrying_chunks": True}
+                assert cluster_common.end_sending_agent_information(
+                    logger,
+                    datetime.fromtimestamp(0),
+                    "response"
+                    ) == (b'ok', b'Thanks')
+                logger_info_mock.assert_called_once_with(
+                    "Finished in 0.000s. Updated 10 chunks. 5 chunks could not be applied yet and are being "
+                    "retried on the peer.")
+                logger_error_mock.assert_not_called()
 
 
 def test_error_receiving_agent_information():
@@ -2000,9 +2384,7 @@ def test_asyncio_exception_handler(format_tb, mock_loop, mock_logging):
 @patch('wazuh.core.common.os.chmod')
 @patch('wazuh.core.common.os.chown')
 @patch('wazuh.core.common.wazuh_gid', return_value=0)
-@patch('wazuh.core.common.wazuh_uid', return_value=0)
-@patch('wazuh.core.common.INSTALLATION_UID_PATH', os.path.join('/tmp', 'installation_uid'))
-def test_wazuh_json_encoder_default(mock_chmod, mock_chown, mock_gid, mock_uid):
+def test_wazuh_json_encoder_default(mock_gid, mock_chown, mock_chmod):
     """Test if a special JSON encoder is defined for Wazuh."""
 
     wazuh_encoder = cluster_common.WazuhJSONEncoder()
@@ -2026,10 +2408,10 @@ def test_wazuh_json_encoder_default(mock_chmod, mock_chown, mock_gid, mock_uid):
 
     with patch('builtins.callable', return_value=False):
         # Test second condition
-        assert isinstance(wazuh_encoder.default(exception.WazuhException(3012)), dict)
-        assert wazuh_encoder.default(exception.WazuhException(3012)) == \
+        assert isinstance(wazuh_encoder.default(exception.WazuhException(3009)), dict)
+        assert wazuh_encoder.default(exception.WazuhException(3009)) == \
                {'__wazuh_exception__': {'__class__': 'WazuhException',
-                                        '__object__': {'type': 'about:blank', 'title': 'WazuhException', 'code': 3012,
+                                        '__object__': {'type': 'about:blank', 'title': 'WazuhException', 'code': 3009,
                                                        'extra_message': None, 'extra_remediation': None,
                                                        'cmd_error': False, 'dapi_errors': {}}}}
 
@@ -2064,9 +2446,7 @@ def test_wazuh_json_encoder_default(mock_chmod, mock_chown, mock_gid, mock_uid):
 @patch('wazuh.core.common.os.chmod')
 @patch('wazuh.core.common.os.chown')
 @patch('wazuh.core.common.wazuh_gid', return_value=0)
-@patch('wazuh.core.common.wazuh_uid', return_value=0)
-@patch('wazuh.core.common.INSTALLATION_UID_PATH', os.path.join('/tmp', 'installation_uid'))
-def test_as_wazuh_object_ok(mock_chmod, mock_chown, mock_gid, mock_uid):
+def test_as_wazuh_object_ok(mock_gid, mock_chown, mock_chmod):
     """Test the different outputs taking into account the input values."""
 
     # Test the first condition - Wazuh methods without @dapi_allower must be blocked
@@ -2074,11 +2454,16 @@ def test_as_wazuh_object_ok(mock_chmod, mock_chown, mock_gid, mock_uid):
         cluster_common.as_wazuh_object({"__callable__": {"__name__": "to_dict", "__wazuh__": "version"}})
     assert "is not exposed with @dapi_allower decorator" in str(err.value)
 
-    # Test the first condition - non-internal callable must be blocked
+    # Test the first condition and nested else
     with pytest.raises(exception.WazuhInternalError) as err:
-        cluster_common.as_wazuh_object({"__callable__": {"__name__": "path", "__qualname__": "__loader__.value",
-                                                        "__module__": "os"}})
-    assert "Decoding callable from module" in str(err.value)
+        cluster_common.as_wazuh_object({
+            "__callable__": {
+                "__name__": "join",
+                "__qualname__": "path.join",
+                "__module__": "os"
+            }
+        })
+    assert "Decoding callable from module 'os' is not allowed" in str(err.value)
 
     with pytest.raises(exception.WazuhInternalError) as err:
         cluster_common.as_wazuh_object({"__callable__": {"__name__": "__name__", "__qualname__": "value",
@@ -2141,9 +2526,7 @@ def test_as_wazuh_object_ok(mock_chmod, mock_chown, mock_gid, mock_uid):
 @patch('wazuh.core.common.os.chmod')
 @patch('wazuh.core.common.os.chown')
 @patch('wazuh.core.common.wazuh_gid', return_value=0)
-@patch('wazuh.core.common.wazuh_uid', return_value=0)
-@patch('wazuh.core.common.INSTALLATION_UID_PATH', os.path.join('/tmp', 'installation_uid'))
-def test_as_wazuh_object_ko(mock_chmod, mock_chown, mock_gid, mock_uid):
+def test_as_wazuh_object_ko(mock_chmod, mock_chown, mock_gid):
     """Test if the exceptions are correctly raised."""
 
     with pytest.raises(exception.WazuhInternalError, match=r'.* 1000 .*'):
@@ -2348,3 +2731,141 @@ async def test_sync_files_sync_ko(send_request_mock):
                 await sync_files.sync(files_to_sync, files_metadata, 1, task_pool=None)
                 logger_mock.assert_called_with(f"File {compressed_data} could not be removed/not found. "
                                                f"May be due to a lost connection.")
+
+
+@pytest.mark.asyncio
+async def test_manage_indexer_tasks_logs_traceback_on_failure():
+    """A deterministic bug in get_indexer_client() (e.g. a config-shape mismatch) and a
+    transient indexer outage produce the same one-line warning; the traceback has to go
+    with it at a level that reaches cluster.log on a default install."""
+    manager = cluster_common.IndexerTaskManager()
+    manager.logger = MagicMock()
+
+    with (
+        patch(
+            "wazuh.core.cluster.common.get_indexer_client",
+            side_effect=AttributeError("'str' object has no attribute 'get'"),
+        ),
+        patch(
+            "wazuh.core.cluster.common.asyncio.sleep",
+            side_effect=asyncio.CancelledError,
+        ),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await manager.manage_indexer_tasks([])
+
+    manager.logger.warning.assert_called_once_with(
+        "Indexer is not configured or unavailable: 'str' object has no attribute 'get'.",
+        exc_info=True,
+    )
+    manager.logger.debug.assert_not_called()
+
+
+def _indexer_client_ok():
+    """An async context manager standing in for get_indexer_client() when the indexer is reachable."""
+    client = MagicMock()
+    client.healthcheck = AsyncMock(return_value=True)
+    context = MagicMock()
+    context.__aenter__ = AsyncMock(return_value=client)
+    context.__aexit__ = AsyncMock(return_value=False)
+    return context
+
+
+@pytest.mark.asyncio
+async def test_manage_indexer_tasks_reports_a_configuration_error_once_and_does_not_back_off():
+    """A configuration error cannot heal by itself: it is logged once as an error (no traceback), every
+    retry waits base_delay instead of doubling, a different error is logged again, and the tasks start as
+    soon as the configuration is usable."""
+    from wazuh.core.exception import IndexerConfigurationError
+
+    manager = cluster_common.IndexerTaskManager()
+    manager.logger = MagicMock()
+    missing = IndexerConfigurationError(2200, extra_message="indexer.ssl.certificate and indexer.ssl.key must be set together")
+    other = IndexerConfigurationError(2200, extra_message="No hosts specified in indexer configuration")
+    outcomes = [missing, missing, missing, other, _indexer_client_ok()]
+
+    def client():
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    factory = AsyncMock()
+    waits = []
+
+    async def wait_for_retry(delay):
+        waits.append(delay)
+
+    with (
+        patch("wazuh.core.cluster.common.get_indexer_client", side_effect=client),
+        patch.object(manager, "_wait_for_retry", side_effect=wait_for_retry),
+        patch("wazuh.core.cluster.common.asyncio.sleep", side_effect=asyncio.CancelledError),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await manager.manage_indexer_tasks([factory], base_delay=300, max_delay=3600)
+
+    assert waits == [300, 300, 300, 300]
+    errors = [c.args[0] for c in manager.logger.error.call_args_list]
+    assert len(errors) == 2
+    assert "must be set together" in errors[0] and "No hosts specified" in errors[1]
+    assert all("exc_info" not in c.kwargs for c in manager.logger.error.call_args_list)
+    manager.logger.warning.assert_not_called()
+    manager.logger.info.assert_any_call("Indexer is available. Starting indexer tasks.")
+    factory.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_manage_indexer_tasks_keeps_backing_off_on_an_outage():
+    """An outage (anything that is not a configuration error) keeps the doubling backoff, capped."""
+    from wazuh.core.exception import IndexerUnavailableError
+
+    manager = cluster_common.IndexerTaskManager()
+    manager.logger = MagicMock()
+    waits = []
+
+    async def wait_for_retry(delay):
+        waits.append(delay)
+        if len(waits) == 4:
+            raise asyncio.CancelledError
+
+    with (
+        patch("wazuh.core.cluster.common.get_indexer_client",
+              side_effect=IndexerUnavailableError(2200, extra_message="Indexer unavailable after 3 retries")),
+        patch.object(manager, "_wait_for_retry", side_effect=wait_for_retry),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await manager.manage_indexer_tasks([], base_delay=300, max_delay=1000)
+
+    assert waits == [300, 600, 1000, 1000]
+    assert manager.logger.warning.call_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes_at, expected_sleeps", [
+    (None, [10, 10, 5]),
+    (2, [10, 10]),
+], ids=["unchanged", "changed-after-two-polls"])
+async def test_wait_for_retry_returns_early_when_the_configuration_changes(changes_at, expected_sleeps):
+    """The wait polls wazuh-manager.conf's mtime and ends as soon as it changes."""
+    manager = cluster_common.IndexerTaskManager()
+    manager.logger = MagicMock()
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    def fake_stat(_path):
+        mtime = 2 if changes_at is not None and len(sleeps) >= changes_at else 1
+        return MagicMock(st_mtime_ns=mtime)
+
+    with (
+        patch("wazuh.core.cluster.common.asyncio.sleep", side_effect=fake_sleep),
+        patch("wazuh.core.cluster.common.os.stat", side_effect=fake_stat),
+    ):
+        await manager._wait_for_retry(25)
+
+    assert sleeps == expected_sleeps
+    if changes_at is None:
+        manager.logger.info.assert_not_called()
+    else:
+        manager.logger.info.assert_called_once()

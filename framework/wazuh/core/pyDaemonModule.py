@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -14,10 +14,9 @@ import psutil
 from wazuh.core import common
 from wazuh.core.exception import WazuhInternalError
 
-API_MAIN_PROCESS = 'wazuh-apid'
-API_LOCAL_REQUEST_PROCESS = 'wazuh-apid_exec'
-API_SECURITY_EVENTS_PROCESS = 'wazuh-apid_events'
-API_AUTHENTICATION_PROCESS = 'wazuh-apid_auth'
+API_MAIN_PROCESS = 'wazuh-manager-apid'
+API_LOCAL_REQUEST_PROCESS = 'wazuh-manager-apid_exec'
+API_AUTHENTICATION_PROCESS = 'wazuh-manager-apid_auth'
 
 
 def pyDaemon():
@@ -49,6 +48,15 @@ def pyDaemon():
             "fork #2 failed: %d (%s)\n" % (e.errno, e.strerror))
         sys.exit(1)
 
+    # Decouple from parent environment; relative paths resolve against the installation
+    # directory, as in the C daemons. Done before the redirection below so that a failure is
+    # still reported on stderr.
+    try:
+        os.chdir(common.WAZUH_PATH)
+    except OSError as e:
+        sys.stderr.write(f"Cannot change to the installation directory '{common.WAZUH_PATH}': {e}\n")
+        sys.exit(1)
+
     # Redirect standard file descriptors
     sys.stdout.flush()
     sys.stderr.flush()
@@ -58,9 +66,6 @@ def pyDaemon():
     os.dup2(si.fileno(), sys.stdin.fileno())
     os.dup2(so.fileno(), sys.stdout.fileno())
     os.dup2(se.fileno(), sys.stderr.fileno())
-
-    # Decouple from parent environment
-    os.chdir('/')
 
 
 def create_pid(name: str, pid: int):
@@ -120,9 +125,15 @@ def delete_child_pids(name: str, ppid: int, logger: logging.Logger):
         Logger object.
     """
     filenames = glob.glob(path.join(common.WAZUH_PATH, common.OS_PIDFILE_PATH, f'{name}*.pid'))
+    own_uid = os.geteuid()
 
     for process in psutil.Process(ppid).children(recursive=True):
         try:
+            # A descendant running under another user is not ours to stop: the privileged service-control helper
+            # (setuid) and the `systemctl` it becomes. Killing it would abort the restart that stops this daemon.
+            if process.uids().effective != own_uid:
+                logger.debug(f'Process with ID {process.pid} runs as another user; leaving it running.')
+                continue
             process.kill()
         except psutil.NoSuchProcess:
             logger.debug(f'Process with ID {process.pid} had already exited.')

@@ -16,8 +16,8 @@
 #include <errno.h>
 
 #include "shared.h"
-#include "../os_net/os_net.h"
-#include "../os_execd/execd.h"
+#include "os_net.h"
+#include "execd.h"
 
 #define TEST_SOCKET 100
 #define TEST_PEER   101

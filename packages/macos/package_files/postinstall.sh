@@ -97,9 +97,8 @@ harden_tree 750 root:${GROUP} ${DIR}
 chown -R root:wheel ${DIR}/bin
 chown -R root:wheel ${DIR}/lib
 
-# The ossec queue (default for agentd to read). queue/{alerts,sockets} are group-writable, so a
-# hard link the wazuh account plants inside them must be skipped, not chowned/chmodded through.
-harden_tree 770 ${USER}:${GROUP} ${DIR}/queue/alerts
+# The ossec queue (default for agentd to read). queue/sockets is group-writable, so a hard link the
+# wazuh account plants inside it must be skipped, not chowned/chmodded through.
 harden_tree 770 ${USER}:${GROUP} ${DIR}/queue/sockets
 harden_tree 750 ${USER}:${GROUP} ${DIR}/queue/diff
 harden_tree 750 ${USER}:${GROUP} ${DIR}/queue/rids
@@ -140,13 +139,14 @@ if [ -d ${DIR}/etc/shared ] && [ ! -L ${DIR}/etc/shared ]; then
     find ${DIR}/etc/shared ! -type l \( -type d -o -links 1 \) -exec chown root:${GROUP} {} +
     find ${DIR}/etc/shared -type f -links 1 -exec chmod 660 {} +
 fi
-harden_etc_file 660 ${DIR}/etc/ossec.conf
+harden_etc_file 640 ${DIR}/etc/ossec.conf
 harden_etc_file 640 ${DIR}/etc/wpk_root.pem
 
-chmod 770 ${DIR}/.ssh
-
-# For the /var/run. var/{incoming,upgrade} are group-writable, so use the hard-link-safe walk.
+# For the /var/run. var/incoming is group-writable, so use the hard-link-safe walk.
 harden_tree 770 root:${GROUP} ${DIR}/var
+# Only root writes the WPK files root then installs, so the group cannot swap one after the
+# signature check.
+chmod 750 ${DIR}/var/upgrade
 
 # VERSION.json
 chmod -R 440 ${DIR}/VERSION.json
@@ -163,13 +163,13 @@ fi
 if [ -z "${upgrade}" ]; then
     echo "Generating Wazuh configuration for a fresh installation."
 
-    if [ -f "${INSTALLATION_SCRIPTS_DIR}/gen_ossec.sh" ]; then
-        ${INSTALLATION_SCRIPTS_DIR}/gen_ossec.sh conf agent ${DIST_NAME} ${DIST_VER}.${DIST_SUBVER} ${DIR} > ${DIR}/etc/ossec.conf
-        ${INSTALLATION_SCRIPTS_DIR}/add_localfiles.sh ${DIR} >> ${DIR}/etc/ossec.conf
+    if [ -f "${INSTALLATION_SCRIPTS_DIR}/src/init/gen_wazuh.sh" ]; then
+        ${INSTALLATION_SCRIPTS_DIR}/src/init/gen_wazuh.sh conf agent ${DIST_NAME} ${DIST_VER}.${DIST_SUBVER} ${DIR} > ${DIR}/etc/ossec.conf
+        ${INSTALLATION_SCRIPTS_DIR}/src/init/add_localfiles.sh ${DIR} >> ${DIR}/etc/ossec.conf
         chown root:wazuh ${DIR}/etc/ossec.conf
         chmod 0640 ${DIR}/etc/ossec.conf
     else
-        echo "Error: ${INSTALLATION_SCRIPTS_DIR}/gen_ossec.sh script not found."
+        echo "Error: ${INSTALLATION_SCRIPTS_DIR}/src/init/gen_wazuh.sh script not found."
     fi
 fi
 
@@ -243,10 +243,49 @@ if [[ $(dscl . -read /Groups/ossec) ]]; then
     sudo /usr/bin/dscl . -delete "/Groups/ossec"
 fi
 
-# Remove 4.1.5 patch
-if [ -f ${DIR}/queue/alerts/sockets ]; then
-    echo "Removing 4.1.5 patch file socket"
-    rm ${DIR}/queue/alerts/sockets
+# Remove execq folder
+if [ -S ${DIR}/queue/alerts/execq ]; then
+    rm -f ${DIR}/queue/alerts/execq
+fi
+
+# Remove deprecated cfgaq socket
+if [ -S ${DIR}/queue/alerts/cfgaq ]; then
+    rm -f ${DIR}/queue/alerts/cfgaq
+fi
+
+# Remove alerts folder
+if [ -d ${DIR}/queue/alerts ]; then
+    rm -rf ${DIR}/queue/alerts
+fi
+
+# Remove deprecated binaries
+if [ -f ${DIR}/bin/agent-auth ]; then
+  rm -f ${DIR}/bin/agent-auth
+fi
+
+# #39064: drop the fleet-wide enrollment password. It is one secret that enrols any endpoint, left
+# at rest on every one of them; 5.0 replaces it with an enrollment token. An agent that enrols
+# through POST /enroll also receives a per-agent re-enrollment secret; one enrolled before the
+# upgrade holds none, so once the file is gone it has no unattended recovery left. A fresh 5.0
+# install never creates the file, so without this an upgraded host -- the longest-running one in
+# the estate, which is exactly where the exposure matters most -- would keep it for ever.
+#
+# Upgrade only, and once: this is a package decision, not a runtime one, so it must not depend on
+# the agent ever reaching a manager. Overwritten before it is unlinked, because the bytes are a
+# secret. The issue names the DEB and RPM hooks; macOS carries the identical exposure.
+#
+# etc/ belongs to wazuh, which could leave a link at etc/authd.pass for dd to write zeros through.
+# The entry is renamed first into a directory only root can enter, under ${DIR} (a rename moves a
+# link, never its target), and only zeroed there when it is a plain file with no other link.
+if [ -n "${upgrade}" ] && [ -f ${DIR}/etc/authd.pass ] && AUTHD_PASS_STAGE=$(mktemp -d "${DIR}/.authd-pass.XXXXXX"); then
+  AUTHD_PASS="${AUTHD_PASS_STAGE}/authd.pass"
+  if mv -f ${DIR}/etc/authd.pass "${AUTHD_PASS}"; then
+    if [ -f "${AUTHD_PASS}" ] && [ ! -L "${AUTHD_PASS}" ] && [ -n "$(find "${AUTHD_PASS}" -links 1)" ] && [ -s "${AUTHD_PASS}" ]; then
+      dd if=/dev/zero of="${AUTHD_PASS}" bs=1 count=$(wc -c < "${AUTHD_PASS}") conv=notrunc > /dev/null 2>&1 || true
+    fi
+    echo "wazuh-agent: removed the fleet-wide enrollment password at ${DIR}/etc/authd.pass. 5.0 enrols with an enrollment token (WAZUH_ENROLLMENT_TOKEN); an agent enrolled before the upgrade holds no re-enrollment secret and must be re-pointed with a token if the manager stops recognising its key."
+  fi
+  rm -rf "${AUTHD_PASS_STAGE}"
 fi
 
 if [ -n "${upgrade}" ] && [ -n "${restart}" ]; then

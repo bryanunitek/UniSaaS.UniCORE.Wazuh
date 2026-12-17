@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * October 24, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,17 +12,22 @@
 #define _NETWORK_LINUX_WRAPPER_H
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <fstream>
 #include <ifaddrs.h>
+#include <istream>
 #include <map>
 #include <memory>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <optional>
 #include <net/if_arp.h>
 #include <sys/socket.h>
 #include "inetworkWrapper.h"
 #include "networkHelper.h"
+#include <file_io_utils.hpp>
 #include "networkLinuxAddressResolver.h"
-#include "filesystemHelper.h"
 #include "stringHelper.h"
 #include "sharedDefs.h"
 
@@ -113,32 +117,33 @@ static const std::map<std::pair<int, int>, std::string> NETWORK_INTERFACE_TYPE =
     { std::make_pair(ARPHRD_PPP, ARPHRD_PPP),                   "point-to-point"    },
     { std::make_pair(ARPHRD_ATM, ARPHRD_ATM),                   "ATM"               },
     { std::make_pair(ARPHRD_IEEE1394, ARPHRD_IEEE1394),         "firewire"          },
+    { std::make_pair(ARPHRD_LOOPBACK, ARPHRD_LOOPBACK),         "loopback"          },
     { std::make_pair(ARPHRD_TUNNEL, ARPHRD_IRDA),               "tunnel"            },
     { std::make_pair(ARPHRD_FCPP, ARPHRD_FCFABRIC),             "fibrechannel"      },
     { std::make_pair(ARPHRD_IEEE802_TR, ARPHRD_IEEE802154_PHY), "wireless"          },
 };
 
-static const std::map<std::string, std::string> DHCP_STATUS =
+static const std::map<std::string, uint32_t> DHCP_STATUS =
 {
-    { "dhcp",                   "enabled"           },
-    { "yes",                    "enabled"           },
-    { "static",                 "disabled"          },
-    { "none",                   "disabled"          },
-    { "no",                     "disabled"          },
-    { "manual",                 "disabled"          },
-    { "bootp",                  "BOOTP"             },
+    { "dhcp",                   1           },
+    { "yes",                    1           },
+    { "static",                 0           },
+    { "none",                   0           },
+    { "no",                     0           },
+    { "manual",                 0           },
+    { "bootp",                  1           },
     // SUSE (wicked) BOOTPROTO values that start a DHCPv4 client
-    { "dhcp4",                  "enabled"           },
-    { "dhcp+autoip",            "enabled"           },
+    { "dhcp4",                  1           },
+    { "dhcp+autoip",            1           },
     // Boolean spellings that ifcfg-rh accepts for DHCPV6C
-    { "1",                      "enabled"           },
-    { "true",                   "enabled"           },
-    { "y",                      "enabled"           },
-    { "t",                      "enabled"           },
-    { "0",                      "disabled"          },
-    { "false",                  "disabled"          },
-    { "n",                      "disabled"          },
-    { "f",                      "disabled"          },
+    { "1",                      1           },
+    { "true",                   1           },
+    { "y",                      1           },
+    { "t",                      1           },
+    { "0",                      0           },
+    { "false",                  0           },
+    { "n",                      0           },
+    { "f",                      0           },
 };
 
 namespace GatewayFileFields
@@ -159,6 +164,15 @@ namespace GatewayFileFields
         Size
     };
 }
+
+// IPv4 gateway and metric of an interface, as read from /proc/net/route.
+struct IPv4Gateway
+{
+    std::string gateway { UNKNOWN_VALUE };
+    std::string metric;
+};
+
+using IPv4Gateways = std::map<std::string, IPv4Gateway>;
 
 namespace GatewayV6FileFields
 {
@@ -229,10 +243,21 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 {
         ifaddrs* m_interfaceAddress;
         std::string m_interfaceName;
-        std::string m_gateway;
-        std::string m_metrics;
         std::shared_ptr<const IPv4AddressFlags> m_addressFlags;
+        std::shared_ptr<const IPv4Gateways> m_gatewaysV4;
         std::shared_ptr<const IPv6Gateways> m_gatewaysV6;
+
+        IPv4Gateway routeV4() const
+        {
+            if (!m_gatewaysV4)
+            {
+                return {};
+            }
+
+            const auto it { m_gatewaysV4->find(this->name()) };
+
+            return m_gatewaysV4->end() != it ? it->second : IPv4Gateway {};
+        }
 
         // Prefix length of an IPv4 entry, counted from its netmask; 0 without one.
         unsigned int prefixLength() const
@@ -264,9 +289,9 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
             return retVal.get();
         }
 
-        static std::string getDebianDHCPStatus(const std::string& family, const std::vector<std::string>& fields)
+        static uint32_t getDebianDHCPStatus(const std::string& family, const std::vector<std::string>& fields)
         {
-            std::string retVal { "enabled" };
+            uint32_t retVal { 1 };
 
             if (fields.at(DebianInterfaceConfig::Family).compare(family) == 0)
             {
@@ -285,49 +310,104 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
     public:
         // interfaceName is the link holding the entry; for IPv4 entries ifa_name is the address label.
-        NetworkLinuxInterface(ifaddrs* addrs, const std::string& interfaceName, std::shared_ptr<const IPv4AddressFlags> addressFlags = nullptr,
+        // gatewaysV4 is the listing's shared /proc/net/route map; without it, the entry has no IPv4 gateway or metric.
+        // Both maps are required so that a caller cannot drop them by accident.
+        NetworkLinuxInterface(ifaddrs* addrs, const std::string& interfaceName, std::shared_ptr<const IPv4AddressFlags> addressFlags,
+                              std::shared_ptr<const IPv4Gateways> gatewaysV4,
                               std::shared_ptr<const IPv6Gateways> gatewaysV6 = nullptr)
             : m_interfaceAddress{ addrs }
             , m_interfaceName{ interfaceName }
-            , m_gateway{UNKNOWN_VALUE}
             , m_addressFlags{ std::move(addressFlags) }
+            , m_gatewaysV4{ std::move(gatewaysV4) }
             , m_gatewaysV6{ std::move(gatewaysV6) }
         {
             if (!addrs)
             {
                 throw std::runtime_error { "Nullptr instances of network interface" };
             }
-            else
+        }
+
+        // Gateway and metric of each interface in /proc/net/route format, in one pass over the table.
+        // For each interface, rows set the metric in file order until one has a non-zero gateway, which
+        // sets the gateway and that row's metric. Rows without 11 fields or a hex gateway are skipped.
+        static IPv4Gateways parseGatewaysV4(std::istream& routeTable)
+        {
+            constexpr size_t MAX_GATEWAY_DIGITS { 8 };
+            // One slot more than the row has, to detect lines with too many fields.
+            constexpr size_t FIELD_SLOTS { GatewayFileFields::Size + 1 };
+            constexpr auto SEPARATORS { " \t\r" };
+            const auto isHex
             {
-                auto fileData { Utils::getFileContent(std::string(WM_SYS_NET_DIR) + "route") };
-                const auto ifName { this->name() };
-
-                if (!fileData.empty())
+                [](const std::string & value)
                 {
-                    auto lines { Utils::split(fileData, '\n') };
-
-                    for (auto& line : lines)
+                    return std::all_of(value.begin(), value.end(), [](const unsigned char c)
                     {
-                        line = Utils::rightTrim(line);
-                        Utils::replaceAll(line, "\t", " ");
-                        line = Utils::trimRepeated(line, ' ');
-                        const auto fields { Utils::split(line, ' ') };
+                        return std::isxdigit(c) != 0;
+                    });
+                }
+            };
+            // Start and length of each field of the current line.
+            std::array<std::pair<size_t, size_t>, FIELD_SLOTS> fields;
+            IPv4Gateways retVal;
+            std::string line;
 
-                        if (GatewayFileFields::Size == fields.size() &&
-                                fields.at(GatewayFileFields::Iface).compare(ifName) == 0)
-                        {
-                            auto address { static_cast<uint32_t>(std::stol(fields.at(GatewayFileFields::Gateway), 0, 16)) };
-                            m_metrics = fields.at(GatewayFileFields::Metric);
+            const auto field
+            {
+                [&line, &fields](const size_t index)
+                {
+                    return line.substr(fields[index].first, fields[index].second);
+                }
+            };
 
-                            if (address)
-                            {
-                                m_gateway = Utils::NetworkHelper::IAddressToBinary(AF_INET, reinterpret_cast<in_addr*>(&address));
-                                break;
-                            }
-                        }
-                    }
+            while (std::getline(routeTable, line))
+            {
+                size_t count { 0 };
+                auto start { line.find_first_not_of(SEPARATORS) };
+
+                while (std::string::npos != start && count < FIELD_SLOTS)
+                {
+                    const auto end { std::min(line.find_first_of(SEPARATORS, start), line.size()) };
+                    fields[count++] = { start, end - start };
+                    start = line.find_first_not_of(SEPARATORS, end);
+                }
+
+                if (GatewayFileFields::Size != count)
+                {
+                    continue;
+                }
+
+                const auto gatewayField { field(GatewayFileFields::Gateway) };
+
+                if (gatewayField.size() > MAX_GATEWAY_DIGITS || !isHex(gatewayField))
+                {
+                    continue;
+                }
+
+                auto& entry { retVal[field(GatewayFileFields::Iface)] };
+
+                if (UNKNOWN_VALUE != entry.gateway)
+                {
+                    continue;
+                }
+
+                // stoul: the value can exceed a 32-bit long, e.g. FE00000A for 10.0.0.254.
+                auto address { static_cast<uint32_t>(std::stoul(gatewayField, nullptr, 16)) };
+                entry.metric = field(GatewayFileFields::Metric);
+
+                if (address)
+                {
+                    entry.gateway = Utils::NetworkHelper::IAddressToBinary(AF_INET, reinterpret_cast<in_addr*>(&address));
                 }
             }
+
+            return retVal;
+        }
+
+        static IPv4Gateways loadGatewaysV4()
+        {
+            std::ifstream routeTable { std::string(WM_SYS_NET_DIR) + "route" };
+
+            return routeTable.is_open() ? parseGatewaysV4(routeTable) : IPv4Gateways {};
         }
 
         std::string name() const override
@@ -395,13 +475,13 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
         std::string gateway() const override
         {
-            return m_gateway;
+            return routeV4().gateway;
         }
 
         std::string gatewayV6() const override
         {
             // Without the listing's shared map, read the whole table for this call.
-            const auto gateways { m_gatewaysV6 ? m_gatewaysV6 : std::make_shared<const IPv6Gateways>(parseGatewaysV6(Utils::getFileContent(std::string(WM_SYS_NET_DIR) + "ipv6_route"))) };
+            const auto gateways { m_gatewaysV6 ? m_gatewaysV6 : std::make_shared<const IPv6Gateways>(parseGatewaysV6(file_io::FileIOUtils().getFileContent(std::string(WM_SYS_NET_DIR) + "ipv6_route"))) };
             const auto it { gateways->find(this->name()) };
 
             return gateways->end() != it ? it->second : UNKNOWN_VALUE;
@@ -488,7 +568,7 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
             }
             catch (...)
             {
-                return parseGatewaysV6(Utils::getFileContent(std::string(WM_SYS_NET_DIR) + "ipv6_route"));
+                return parseGatewaysV6(file_io::FileIOUtils().getFileContent(std::string(WM_SYS_NET_DIR) + "ipv6_route"));
             }
         }
 
@@ -506,10 +586,10 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
         }
 
         // Values are compared case-insensitively, as NetworkManager's ifcfg-rh plugin does. A value
-        // outside the table says nothing, so the runtime check can still answer.
-        static std::string getRedHatDHCPStatus(const std::vector<std::string>& fields)
+        // outside the table says nothing (std::nullopt), so the runtime check can still answer.
+        static std::optional<uint32_t> getRedHatDHCPStatus(const std::vector<std::string>& fields)
         {
-            std::string retVal { "unknown" };
+            std::optional<uint32_t> retVal;
             const auto value { Utils::toLowerCase(stripQuotes(fields.at(RHInterfaceConfig::Value))) };
 
             const auto it { DHCP_STATUS.find(value) };
@@ -524,15 +604,20 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
         // The configuration files win. Without an answer from them, an address that is not permanent
         // was installed with a lifetime, which is what a DHCP client does. A permanent address, or no
-        // flags, says nothing either way.
-        static std::string resolveDhcp(const std::string& fileResult, const bool flagsKnown, const uint32_t flags)
+        // flags, says nothing either way, which is reported as disabled.
+        static uint32_t resolveDhcp(const std::optional<uint32_t>& fileResult, const bool flagsKnown, const uint32_t flags)
         {
-            return ("unknown" == fileResult && flagsKnown && !(flags & IFA_F_PERMANENT)) ? "enabled" : fileResult;
+            if (fileResult.has_value())
+            {
+                return fileResult.value();
+            }
+
+            return (flagsKnown && !(flags & IFA_F_PERMANENT)) ? 1 : 0;
         }
 
         std::string metrics() const override
         {
-            return m_metrics;
+            return routeV4().metric;
         }
 
         std::string metricsV6() const override
@@ -540,10 +625,11 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
             return "";
         }
 
-        std::string dhcp() const override
+        uint32_t dhcp() const override
         {
-            auto fileData { Utils::getFileContent(WM_SYS_IF_FILE) };
-            std::string retVal { "unknown" };
+            const file_io::FileIOUtils ioUtils;
+            auto fileData { ioUtils.getFileContent(WM_SYS_IF_FILE) };
+            std::optional<uint32_t> retVal;
             const auto family { this->family() };
             const auto ifName { this->name() };
 
@@ -577,8 +663,8 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
             else
             {
                 const auto fileName { "ifcfg-" + ifName };
-                fileData = Utils::getFileContent(WM_SYS_IF_DIR_RH + fileName);
-                fileData = fileData.empty() ? Utils::getFileContent(WM_SYS_IF_DIR_SUSE + fileName) : fileData;
+                fileData = ioUtils.getFileContent(WM_SYS_IF_DIR_RH + fileName);
+                fileData = fileData.empty() ? ioUtils.getFileContent(WM_SYS_IF_DIR_SUSE + fileName) : fileData;
 
                 if (!fileData.empty())
                 {
@@ -632,7 +718,8 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
         uint32_t mtu() const override
         {
             uint32_t retVal { 0 };
-            const auto mtuFileContent { Utils::getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/mtu") };
+            const file_io::FileIOUtils ioUtils;
+            const auto mtuFileContent {ioUtils.getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/mtu")};
 
             if (!mtuFileContent.empty())
             {
@@ -648,7 +735,8 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
             try
             {
-                const auto devData { Utils::getFileContent(std::string(WM_SYS_NET_DIR) + "dev") };
+                const file_io::FileIOUtils ioUtils;
+                const auto devData {ioUtils.getFileContent(std::string(WM_SYS_NET_DIR) + "dev")};
 
                 if (!devData.empty())
                 {
@@ -691,7 +779,8 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
         std::string type() const override
         {
-            const auto networkTypeCode { Utils::getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/type") };
+            const file_io::FileIOUtils ioUtils;
+            const auto networkTypeCode {ioUtils.getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/type")};
             std::string type { UNKNOWN_VALUE };
 
             if (!networkTypeCode.empty())
@@ -704,13 +793,24 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
         std::string state() const override
         {
-            const std::string operationalState { Utils::getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/operstate") };
+            const file_io::FileIOUtils ioUtils;
+            const std::string operationalState
+            {
+                ioUtils.getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/operstate")};
 
             std::string state { UNKNOWN_VALUE };
 
             if (!operationalState.empty())
             {
                 state = Utils::splitIndex(operationalState, '\n', 0);
+
+                // Drivers that do not implement carrier detection, loopback among them, report
+                // "unknown" instead of an operational state; resolve those from the administrative
+                // flag. Every remaining value means the interface is not carrying traffic.
+                if ("up" != state && "down" != state)
+                {
+                    state = ("unknown" == state && (m_interfaceAddress->ifa_flags & IFF_UP)) ? "up" : "down";
+                }
             }
 
             return state;
@@ -718,7 +818,10 @@ class NetworkLinuxInterface final : public INetworkInterfaceWrapper
 
         std::string MAC() const override
         {
-            const std::string macContent { Utils::getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/address")};
+            const file_io::FileIOUtils ioUtils;
+            const std::string macContent
+            {
+                ioUtils.getFileContent(std::string(WM_SYS_IFDATA_DIR) + this->name() + "/address")};
 
             std::string mac { UNKNOWN_VALUE };
 

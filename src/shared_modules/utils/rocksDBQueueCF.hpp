@@ -1,12 +1,13 @@
 /*
  * Wazuh Utils - rocksDB queue.
- * Copyright (C) 2015, Wazuh Inc.
- * April 9, 2024.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _ROCKSDB_QUEUE_CF_HPP
@@ -86,6 +87,7 @@ private:
 
 public:
     explicit RocksDBQueueCF(const std::string& path, bool useSharedBuffers = false)
+        : m_logFn(makeLibLogFn("rocksdb"))
     {
         // RocksDB initialization.
         // Read cache is used to cache the data read from the disk.
@@ -133,7 +135,7 @@ public:
                         throw std::runtime_error("Failed to open RocksDB database after repairing. Reason: " +
                                                  std::string {status.getState()});
                     }
-                    logWarn(LOGGER_DEFAULT_TAG, "Database '%s' was repaired because it was corrupt.", path.c_str());
+                    LOGFN_WARN(m_logFn, "Database '%s' was repaired because it was corrupt.", path.c_str());
                 }
             }
             else
@@ -155,11 +157,11 @@ public:
         if (!scanStatus.ok())
         {
             m_unreliableBounds = "the scan failed: " + scanStatus.ToString();
-            logError(LOGGER_DEFAULT_TAG,
-                     "Queue '%s': the bounds could not be established (%s). New elements are rejected until the "
-                     "queue directory is removed with the manager stopped.",
-                     path.c_str(),
-                     m_unreliableBounds.c_str());
+            LOGFN_ERROR(m_logFn,
+                        "Queue '%s': the bounds could not be established (%s). New elements are rejected until the "
+                        "queue directory is removed with the manager stopped.",
+                        path.c_str(),
+                        m_unreliableBounds.c_str());
         }
     }
 
@@ -382,7 +384,8 @@ private:
     std::shared_ptr<rocksdb::Cache> m_readCache;
     std::shared_ptr<rocksdb::WriteBufferManager> m_writeManager;
     std::map<std::string, QueueMetadata> m_queueMetadata; ///< Map queue.
-    std::string m_unreliableBounds;                       ///< Why the bounds are not trustworthy; empty when they are.
+    LogFn m_logFn;
+    std::string m_unreliableBounds; ///< Why the bounds are not trustworthy; empty when they are.
 };
 
 #endif // _ROCKSDB_QUEUE_CF_HPP

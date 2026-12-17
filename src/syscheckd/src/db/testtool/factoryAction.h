@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck - Test tool
- * Copyright (C) 2015, Wazuh Inc.
- * January 23, 2022.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -38,14 +37,6 @@ class FactoryAction
             else if (0 == actionCode.compare("SearchFile"))
             {
                 return std::make_unique<SearchFileAction>();
-            }
-            else if (0 == actionCode.compare("RunIntegrity"))
-            {
-                return std::make_unique<RunIntegrityAction>();
-            }
-            else if (0 == actionCode.compare("PushMessage"))
-            {
-                return std::make_unique<PushMessageAction>();
             }
             else if (0 == actionCode.compare("StartTransaction"))
             {
